@@ -1,0 +1,80 @@
+### Also: Address Greptile Review Findings (cross-repo)
+
+This PR (gptme/gptme-contrib#1234) has a Greptile review that is stale or below
+the score floor. The confidence score is driven by the **summary-comment body**,
+not the inline P2 nits — fixing only inline threads leaves the score unchanged.
+
+**STEP 1 — Read the score-DRIVING findings in the summary comment (do this FIRST):**
+```bash
+# The Greptile SUMMARY comment is an ISSUE comment containing "Confidence Score",
+# the confirmed-errors prose, and the per-file "Important Files Changed" notes.
+gh api repos/gptme/gptme-contrib/issues/1234/comments --paginate \
+  --jq '.[] | select(.user.login | test("greptile"; "i"))
+            | select(.body | test("Confidence Score"; "i")) | .body'
+```
+
+**STEP 2 — Read the inline review threads (usually P2 nits, a SUBSET):**
+```bash
+gh api repos/gptme/gptme-contrib/pulls/1234/comments \
+  --jq '.[] | select(.user.login | test("greptile"; "i")) | {id, path, line, body}'
+```
+
+**Fix the substantive errors from the summary body FIRST**, then the inline
+findings (P1/P2/P3). **Closing the loop — required, and NOT the same thing as a PR comment.**
+
+An inline finding lives on a *review thread*. Posting to the PR conversation
+(`issues/1234/comments`) does not touch it: the thread stays open, and the
+self-merge gate counts unresolved threads. Every finding you address needs a
+reply **on its own thread**, and then a resolution.
+
+For each prior finding, including summary-only findings, record **fixed**,
+**refuted/accepted**, **still present**, or **unknown** against the fix delta
+and pushed head. Omission from a re-review or an auto-resolved thread does not
+verify a fix. Leave still-present or unknown findings unclaimed as fixes.
+This closeout does not replace normal full review for new defects or override
+an explicit maintainer request.
+
+- **Fixed in code** — cite the fix SHA or commit series and a regression test or code-path
+  check. For an open thread from our own reviewer, use
+  `python3 /home/bob/bob/scripts/github/ai-review-dispose.py gptme/gptme-contrib 1234 --fingerprint FP --reason fixed --reply-file /tmp/fix-evidence.md`
+  to reply and resolve; if the evidence reply already exists, use
+  `--resolve-only` instead. Do not interleave disposition with review
+  publication. For other reviewers, reply on the thread with the same evidence.
+  For summary-only findings, cite the evidence in the PR summary instead.
+- **False positive, won't-fix, or an accepted trade-off** — no code change will
+  ever settle it, so reply AND resolve in one step. A reasoned rejection with
+  code citations IS a resolution; it is not a reason to leave the thread open.
+  ```bash
+  python3 /home/bob/bob/scripts/github/ai-review-dispose.py gptme/gptme-contrib 1234 --list
+  python3 /home/bob/bob/scripts/github/ai-review-dispose.py gptme/gptme-contrib 1234 \
+      --fingerprint FP --reason rejected --reply-file /tmp/why.md
+  ```
+  It is idempotent (a second run is a no-op) and can only ever touch threads our
+  own reviewer opened — never a human's.
+
+⚠️ Never resolve a human's review thread. Burying a person's comment is far
+worse than leaving a thread open.
+
+After fixing the findings, push via the in-band AI review wrapper (runs local review before pushing, max 2 iterations):
+```bash
+uv run python3 /home/bob/bob/scripts/github/pm-review-and-push.py
+```
+If it reports P0/P1 findings, fix them and re-run. Once clean, close the loop on every finding as described above.
+Then re-trigger Greptile (required for cross-repo PRs — pr-address-wait-and-merge.sh does not trigger it internally):
+```bash
+# ONLY call this AFTER pushing fix commits — NEVER trigger without actual fixes
+bash /home/bob/bob/scripts/github/greptile-helper.sh trigger gptme/gptme-contrib 1234
+```
+Then run `POLL_BUDGET_SEC=1800 bash /home/bob/bob/scripts/github/pr-address-wait-and-merge.sh --repo gptme/gptme-contrib 1234` to wait for the Greptile re-review.
+- Exit 0: merged — done
+- Exit 2: new findings — address them, push, close their threads, re-run once more
+- Exit 3: poll budget exhausted — stop; next monitoring cycle will continue
+
+⚠️ **If you cannot fix the issues this session, do NOT re-trigger Greptile.**
+**NEVER post raw `@greptileai review` directly — ALWAYS use the helper script (has spam guards).**
+Multiple sessions may see the same state; the helper's flock+age guards prevent concurrent spam.
+
+**Do NOT loop to chase 5/5.** Address the summary-body findings, re-review
+**once**, and if the score still does not clear the floor after the findings are
+genuinely addressed, **stop and leave it for human review** (the self-merge gate
+correctly blocks below-floor merges; don't auto-merge below floor).

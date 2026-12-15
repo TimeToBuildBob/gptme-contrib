@@ -4,8 +4,6 @@ match:
     - "gepa-lesson-optimizer"
     - "gepa optimizer"
     - "bottom performing lesson"
-    - "lesson mutation"
-    - "mutate lesson"
   session_categories: [monitoring]
 status: active
 description: "Use GEPA-inspired mutation to fix underperforming lessons: diagnose first, mutate content/keywords, validate with LLM-as-judge before applying."
@@ -52,4 +50,3 @@ python3 scripts/gepa-lesson-optimizer.py --bottom 5 --apply
 ## Related
 - Agent-workspace: `scripts/gepa-lesson-optimizer.py` — mutation + judge tooling
 - Agent-workspace: `scripts/lesson-loo-analysis.py` — effectiveness signal
-- `knowledge/lessons/` — companion docs with full detail

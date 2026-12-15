@@ -2,7 +2,83 @@
 
 Scripts for integrating GitHub context and repository management into AI agent workflows.
 
+## ⚠️ Self-merge / Greptile / PR-monitoring toolchain — READ BEFORE BUILDING
+
+If you're about to build PR monitoring, a Greptile review loop ("greploop"), self-merge logic,
+a stale-PR sweep, or a Greptile score check — **it already exists here.** This toolchain is shared
+across agents (Alice, Bob) and is hardened for scale. Don't rebuild a parallel; use or extend these.
+(Origin of this note: 2026-06 an agent rebuilt greploop + a sweep + a score parser that all already
+existed. See `scripts/workflow/read-the-task-before-reinvestigating` patterns.)
+
+**The canonical flow — drive a PR to merge ("greploop"):**
+
+| Step | Tool | Notes |
+|------|------|-------|
+| Discover stalled PRs | `activity-gate.sh` (has a Greptile score sweep) · `pr-queue-health.py` | event-driven; surfaces low-scored / stuck PRs |
+| Trigger / re-trigger review | `greptile-helper.sh` (anti-spam: flock, ack-detect, max-retriggers) · `pr-greptile-trigger.py` (batch) | NEVER post raw `@greptileai review` |
+| Read the score signal | `greptile-merge-signal.py` (summary score ≥ threshold + "Safe to merge") | reusable; default 5/5 |
+| Address findings, push | (agent session) | fix the code |
+| **Wait for the next event** | `pr-watch.py` | reviews, comments, CI failures, pushes as one line each, written as one batch once a poll of every PR finds nothing new (`--settle`), plus every unresolved review thread at start; arm it as a `watch` stream (gptme) / Monitor (Claude Code) instead of a CI-only wait; ETag polling, free while idle |
+| **Resolve addressed threads** | `resolve-greptile-threads.py` | the `resolveReviewThread` mutation; fix-first; resolves Greptile-bot threads only |
+| Gate the merge | `self-merge-check.py` | CI green + a clean machine review + no unresolved threads + **score floor** (`SELF_MERGE_MIN_GREPTILE_SCORE`, default 5/5) + category/sensitive-path filter |
+| Merge | `self-merge-if-eligible.sh` / `pr-address-wait-and-merge.sh` *(Bob)* | bounded poll-budget wait → merge |
+
+**Greptile is not the only accepted reviewer.** On repos Greptile does not cover, the gate was
+unsatisfiable ("Greptile review not found"). `self-merge-check.py` now also accepts the self-hosted
+reviewer's `<!-- bob-ai-review {…} -->` summary marker — but only at full strength: 5/5, at the
+current head SHA, with an undegraded consensus record, non-abstaining, and posted by the
+authenticated user. Anything less falls back to requiring Greptile. It is an OR, never a
+replacement: when Greptile has reviewed, the path is byte-for-byte what it always was and the
+marker is not even fetched. Kill switch: `SELF_MERGE_ACCEPT_AI_REVIEW=0`. The strictness is tuned
+for **recall**, not precision — a false finding only lowers the score and costs a wasted round,
+whereas a missed bug produces a clean score and an unreviewed merge.
+
+**Robustness patterns (tuned at scale — reuse, don't reinvent):**
+- **Rate limits**: gate on `github-rate-limit-health.sh` (`GH_RATE_LIMIT_HELPER`; `self-merge-check.py`
+  defers with exit 76). Re-check before expensive sub-steps, not just at cycle start.
+- **Fewer API calls**: fetch Greptile review data ONCE per PR and reuse (see `self-merge-check.py`'s
+  `_fetch_greptile_review_data` passed to both helpers). Don't spawn a per-PR subprocess that re-fetches.
+- **Caching**: key Greptile status by PR head-SHA — unchanged PRs skip the fetch.
+- **Pagination**: paginate `reviewThreads` (avoids silently undercounting unresolved threads).
+- **GraphQL attribution**: wrap GraphQL calls for consumption accounting.
+
+See also: `knowledge/research/2026-06-12-monitoring-robustness-alice-vs-bob.md` (Alice repo) and the
+greploop skill (greptileai/skills, MIT) for the upstream pattern this implements.
+
 ## Scripts
+
+### pr-watch.py
+
+Streams the events on one or more PRs that should wake an agent: new or edited reviews, PR comments and
+inline comments, failed or cancelled checks (one line per PR per poll), all checks done, a new head commit,
+merge/close. Skips your own comments, codecov's, and comments that only ask a bot for a review
+(`@greptileai review`): the review itself is reported.
+
+A burst (a reviewer's several comments, a push re-triggering many checks, one agent touching several
+watched PRs) is written as one batch: lines are held until a poll of every PR finds nothing new
+(re-polling every `--settle` seconds, default 10, capped by `--settle-max`, default 60), so a Monitor or
+`watch` stream wakes once instead of once per PR per poll. `--settle 0` restores line-at-a-time.
+
+It also prints every unresolved review thread at start (`THREAD by <login> [path:line]: <excerpt>  <url>`),
+then re-checks every 5 minutes and reports any thread it hasn't reported yet. Without this, a reviewer
+bot's inline finding was missed when it predated the watch, or when REST already had the comment in the
+starting baseline before GraphQL listed its thread. Each thread is reported once per run; one already
+reported live as `INLINE` isn't repeated. The startup list includes threads you opened yourself (a human
+reviewing from the same account still needs to see them); later sweeps skip them unless `--include-self`.
+`--status` lists the threads too, and `--once` exits right after the startup list when there is one.
+
+```bash
+scripts/github/pr-watch.py gptme/gptme#123                 # stream, one line per event
+scripts/github/pr-watch.py gptme/gptme#123 gptme/gptme#124 # several PRs, lines prefixed with the ref
+scripts/github/pr-watch.py gptme/gptme#123 --once          # exit after the first event
+scripts/github/pr-watch.py gptme/gptme#123 --status        # print current state
+scripts/github/pr-watch.py gptme/gptme#123 --threads-interval 0  # no thread list or sweep
+```
+
+Polls REST with `If-None-Match`; 304 responses don't count against the rate limit, so the 20 s default
+costs nothing while a PR is quiet. GraphQL has no ETags, so the thread sweep is slow: one query (1 point
+of the 5000/hour GraphQL budget) per open PR every `--threads-interval` seconds (default 300). Merged and
+closed PRs are not swept.
 
 ### context-gh.sh
 
@@ -285,6 +361,40 @@ python3 scripts/github/self-merge-check.py --workspace-repo myorg/myrepo <pr-url
 **Requirements:**
 - `gh` (GitHub CLI) installed and authenticated
 - Greptile installed on the target repo for review checking
+
+### greptile-merge-signal.py
+
+Evaluates whether a Greptile **summary comment** is strong enough for fast-path merge use:
+allowlisted bot login + "Safe to merge" + score ≥ threshold (default 5/5). A reusable score signal —
+`self-merge-check.py` wires it in as the **score floor** so resolving threads alone can't merge a
+low-scored PR. Parse failure does not block (the thread/category gates still apply).
+
+```bash
+python3 scripts/github/greptile-merge-signal.py --repo owner/repo 123   # JSON; exit 0 eligible, 1 not
+```
+
+### resolve-greptile-threads.py
+
+Resolves **addressed** Greptile review threads via the `resolveReviewThread` GraphQL mutation —
+the gap that blocks `self-merge-check.py` (it requires *no unresolved threads*, but we reply to
+nitpicks rather than resolve them, so the deterministic merge path never fires on nitpick-laden
+PRs). Call it **after** addressing findings (fix-first), or with `--outdated-only` for the
+conservative "code changed since the comment" heuristic. **Safety:** only ever resolves
+Greptile-bot-authored threads — never touches human threads. Paginates `reviewThreads` so it
+can't silently undercount; per-thread resolve failures are non-fatal (the loop continues).
+
+```bash
+# Dry-run first — list what would be resolved
+python3 scripts/github/resolve-greptile-threads.py owner/repo#123 --dry-run
+
+# Resolve all addressed Greptile threads (JSON summary on stdout, progress on stderr)
+python3 scripts/github/resolve-greptile-threads.py owner/repo#123 --json
+
+# Conservative: only resolve threads whose code changed since the comment
+python3 scripts/github/resolve-greptile-threads.py owner/repo 123 --outdated-only
+```
+
+**Exit codes:** 0 = ok (prints count resolved), 2 = arg/gh error.
 
 ## Related
 

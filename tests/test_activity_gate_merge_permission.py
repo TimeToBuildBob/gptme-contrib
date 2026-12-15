@@ -1,0 +1,407 @@
+"""Regression tests for merge-permission suppression in activity-gate.sh.
+
+A merge-ready PR on a repo where the bot has pull-only access (e.g. an external
+upstream contributed to via a fork) can NEVER be self-merged, so dispatching a
+monitoring session for it is always a NOOP. check_merge_ready must instead post a
+one-time maintainer-waiting comment (surfacing the ready PR to a human and arming
+has_maintainer_waiting_comment) and suppress the emit. On a repo the bot CAN
+merge, merge_ready must still emit as normal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "github" / "activity-gate.sh"
+
+TEST_REPO = "testorg/testrepo"
+TEST_PR = 42
+TEST_HEAD_SHA = "deadbeef1234"
+
+# Fake gh: drives check_merge_ready. Permission is env-controlled (TEST_CAN_MERGE),
+# the PR is CLEAN/MERGEABLE, there are no prior bot comments (so the existing
+# comment-suppression does not fire), and `pr comment` records to COMMENT_MARKER.
+FAKE_GH = r"""#!/usr/bin/env python3
+from __future__ import annotations
+import os, sys, json, subprocess
+
+argv = sys.argv[1:]
+repo = os.environ.get("TEST_REPO", "testorg/testrepo")
+pr_number = int(os.environ.get("TEST_PR_NUMBER", "42"))
+head_sha = os.environ.get("TEST_HEAD_SHA", "abc123")
+can_merge = os.environ.get("TEST_CAN_MERGE", "true")
+marker = os.environ.get("COMMENT_MARKER", "")
+
+if not argv:
+    sys.exit(2)
+
+# `gh pr comment <n> --repo R --body ...` — record that a comment was posted.
+if argv[0] == "pr" and len(argv) > 1 and argv[1] == "comment":
+    if marker:
+        with open(marker, "a") as fh:
+            fh.write("comment:%s\n" % (argv[2] if len(argv) > 2 else "?"))
+            fh.write(argv[argv.index("--body") + 1] + "\n")
+    sys.exit(0)
+
+if argv[0] == "pr" and len(argv) > 1 and argv[1] == "list":
+    pr = [{
+        "number": pr_number,
+        "title": "Test PR #%d" % pr_number,
+        "updatedAt": os.environ.get("TEST_UPDATED_AT", "2026-06-12T00:00:00Z"),
+        "comments": [],
+        "latestReviews": [],
+        "statusCheckRollup": json.loads(os.environ.get("TEST_ROLLUP_JSON", "null")),
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "headRefOid": head_sha,
+        "isDraft": False,
+    }]
+    print(json.dumps(pr))
+    sys.exit(0)
+
+if argv[0] == "repo" and len(argv) > 1 and argv[1] == "list":
+    sys.exit(0)
+
+if argv[0] in ("issue", "run") and len(argv) > 1 and argv[1] == "list":
+    print("[]")
+    sys.exit(0)
+
+if argv[0] == "api" and len(argv) > 1 and argv[1] == "notifications":
+    sys.exit(0)
+
+if argv[0] == "api" and len(argv) > 1:
+    path = argv[1]
+    jq = argv[argv.index("--jq") + 1] if "--jq" in argv else ""
+    # Permission probe: `gh api repos/<repo> --jq '.permissions | ...'`
+    if path == "repos/" + repo and "permissions" in jq:
+        print(can_merge)
+        sys.exit(0)
+    # Bot comment history (has_maintainer_waiting_comment). Default: no prior
+    # comments. TEST_COMMENTS_JSON serves a real list through real jq, so a
+    # filter error surfaces exactly as gh's --jq would surface it.
+    if "comments" in path:
+        comments = os.environ.get("TEST_COMMENTS_JSON")
+        if comments is None:
+            sys.exit(0)
+        r = subprocess.run(["jq", "-r", jq], input=comments, capture_output=True, text=True)
+        sys.stdout.write(r.stdout)
+        sys.stderr.write(r.stderr)
+        sys.exit(1 if r.returncode else 0)
+    if "--jq" in argv:
+        sys.exit(0)
+    print("[]")
+    sys.exit(0)
+
+sys.exit(0)
+"""
+
+
+def _run_gate(
+    tmp: Path,
+    state_dir: Path,
+    *,
+    can_merge: str,
+    marker: Path,
+    fmt: str = "jsonl",
+    comments: list[dict] | None = None,
+    updated_at: str | None = None,
+    rollup: list[dict] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    fake_gh = tmp / "gh"
+    fake_gh.write_text(FAKE_GH)
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
+
+    env = os.environ.copy()
+    env["TEST_REPO"] = TEST_REPO
+    env["TEST_PR_NUMBER"] = str(TEST_PR)
+    env["TEST_HEAD_SHA"] = TEST_HEAD_SHA
+    env["TEST_CAN_MERGE"] = can_merge
+    env["COMMENT_MARKER"] = str(marker)
+    if comments is not None:
+        env["TEST_COMMENTS_JSON"] = json.dumps(comments)
+    if updated_at is not None:
+        env["TEST_UPDATED_AT"] = updated_at
+    if rollup is not None:
+        env["TEST_ROLLUP_JSON"] = json.dumps(rollup)
+    env["PATH"] = f"{tmp}:{env['PATH']}"
+
+    return subprocess.run(
+        [
+            str(SCRIPT),
+            "--author",
+            "test-author",
+            "--org",
+            "testorg",
+            "--repo",
+            TEST_REPO,
+            "--state-dir",
+            str(state_dir),
+            "--format",
+            fmt,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def test_pull_only_repo_suppresses_merge_ready_and_posts_comment() -> None:
+    """Bot lacks merge permission → no merge_ready emit, one maintainer comment."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        marker = tmp / "comment_marker"
+
+        result = _run_gate(tmp, state_dir, can_merge="false", marker=marker)
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" not in result.stdout, result.stdout
+        assert marker.exists(), "expected a maintainer-waiting comment to be posted"
+        assert marker.read_text().count("comment:") == 1, marker.read_text()
+
+
+def test_mergeable_repo_still_emits_merge_ready() -> None:
+    """Bot has merge permission → merge_ready emits, no comment posted."""
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        marker = tmp / "comment_marker"
+
+        result = _run_gate(tmp, state_dir, can_merge="true", marker=marker)
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" in result.stdout, result.stdout
+        assert not marker.exists(), "no maintainer comment should be posted"
+
+
+def test_markdown_mode_does_not_write_state_file() -> None:
+    """In markdown preview mode, pull-only repos must NOT write the state file.
+
+    If the state file were written during a markdown pass, the subsequent jsonl
+    dispatch pass (the one that actually posts comments and emits items) would
+    see the state file within its 12 h cooldown window and skip the PR entirely
+    — the maintainer-waiting comment would never be posted.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        marker = tmp / "comment_marker"
+
+        # First pass: markdown mode (preview) — pull-only repo
+        result = _run_gate(
+            tmp, state_dir, can_merge="false", marker=marker, fmt="markdown"
+        )
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" not in result.stdout
+
+        # No comment should be posted in markdown mode
+        assert not marker.exists(), "no comment should be posted in markdown mode"
+
+        # No state file should be written — the next jsonl pass must still fire
+        state_files = list(state_dir.glob("*-merge-ready.state"))
+        assert not state_files, f"state file written during markdown pass; next jsonl run would skip the PR: {state_files}"
+
+        # Second pass: jsonl mode — NOW the comment should be posted
+        result2 = _run_gate(
+            tmp, state_dir, can_merge="false", marker=marker, fmt="jsonl"
+        )
+        assert result2.returncode in (0, 1), result2.stderr
+        assert "merge_ready" not in result2.stdout
+        assert marker.exists(), "jsonl run must post the maintainer-waiting comment"
+        assert marker.read_text().count("comment:") == 1, marker.read_text()
+
+
+def test_deleted_account_comment_does_not_repost_waiting_handoff() -> None:
+    """A `"user": null` comment must not hide the existing handoff.
+
+    gptme/gptme-contrib#2384 (#1811): `.user.login | ascii_downcase` errored
+    on a deleted account's comment, `|| return 1` read that as "no handoff",
+    and the gate re-posted the maintainer-waiting comment every cycle.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = Path(tmp_str)
+        state_dir = tmp / "state"
+        state_dir.mkdir()
+        marker = tmp / "comment_marker"
+        comments: list[dict] = [
+            {"user": None, "body": "Comment by a deleted account."},
+            {
+                "user": {"login": "test-author", "type": "User"},
+                "body": "CI-green and mergeable — waiting only on a maintainer click.",
+            },
+        ]
+
+        result = _run_gate(
+            tmp, state_dir, can_merge="false", marker=marker, comments=comments
+        )
+        assert result.returncode in (0, 1), result.stderr
+        assert "merge_ready" not in result.stdout, result.stdout
+        assert not marker.exists(), marker.read_text()
+
+
+# GitHub App check (e.g. Greptile): no Actions run behind it.
+APP_CHECK = {
+    "name": "Greptile Review",
+    "status": "COMPLETED",
+    "conclusion": "SUCCESS",
+    "checkSuite": {"workflowRun": None},
+}
+# The two shapes of an Actions check, and a commit status.
+ACTIONS_GRAPHQL = {
+    "name": "test",
+    "conclusion": "SUCCESS",
+    "checkSuite": {"workflowRun": {"workflow": {"id": "W", "name": "Test"}}},
+}
+ACTIONS_PR_LIST = {"name": "test", "conclusion": "SUCCESS", "workflowName": "Test"}
+COMMIT_STATUS = {"context": "ci/build", "state": "SUCCESS"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.parametrize("can_merge", ["false", "true"])
+def test_fresh_head_with_only_an_app_check_is_deferred(
+    tmp_path: Path, can_merge: str
+) -> None:
+    """CLEAN before any CI registers is not "CI green".
+
+    ActivityWatch/aw-webui#1387: the handoff was posted while Greptile was the
+    only check on the head; the first Actions job started 23 seconds later.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    result = _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge=can_merge,
+        marker=marker,
+        updated_at=_now(),
+        rollup=[APP_CHECK],
+    )
+    assert result.returncode in (0, 1), result.stderr
+    assert "merge_ready" not in result.stdout, result.stdout
+    assert not marker.exists(), "no handoff before CI reports"
+    # No cooldown state: the next cycle must re-read the rollup.
+    assert not list(state_dir.glob("*-merge-ready.state"))
+
+
+@pytest.mark.parametrize("check", [ACTIONS_GRAPHQL, ACTIONS_PR_LIST, COMMIT_STATUS])
+def test_fresh_head_with_ci_is_handed_over(tmp_path: Path, check: dict) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    _run_gate(
+        tmp_path,
+        state_dir,
+        can_merge="false",
+        marker=marker,
+        updated_at=_now(),
+        rollup=[APP_CHECK, check],
+    )
+    assert "CI-green and mergeable" in marker.read_text()
+
+
+def test_quiet_head_without_ci_is_handed_over_without_claiming_green(
+    tmp_path: Path,
+) -> None:
+    """A repo without CI must still reach its maintainer."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    _run_gate(tmp_path, state_dir, can_merge="false", marker=marker, rollup=[APP_CHECK])
+    text = marker.read_text()
+    assert "CI-green" not in text
+    assert "waiting only on a maintainer click" in text
+
+
+@pytest.mark.parametrize(
+    ("reviewed_sha", "expect_score"),
+    [("0ldhead00000", False), (TEST_HEAD_SHA, True), ("", True)],
+)
+def test_maintainer_note_cites_greptile_only_for_current_head(
+    tmp_path: Path, reviewed_sha: str, expect_score: bool
+) -> None:
+    """aw-android#387: a pre-rebase 5/5 was posted as if it covered the head.
+
+    The score is cached against the current head (field 3) with a fresh TTL,
+    exactly as production held it; field 6 is the commit Greptile reviewed.
+    An empty field 6 (state written before this field existed) keeps the old
+    behaviour.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    repo_safe = TEST_REPO.replace("/", "-")
+    now = int(datetime.now(timezone.utc).timestamp())
+    (state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state").write_text(
+        f"5:{now}:{TEST_HEAD_SHA}:clean::{reviewed_sha}\n"
+    )
+
+    result = _run_gate(tmp_path, state_dir, can_merge="false", marker=marker)
+    assert result.returncode in (0, 1), result.stderr
+    body = marker.read_text()
+    assert "waiting only on a maintainer click" in body, body
+    assert ("Greptile 5/5" in body) is expect_score, body
+    # The cache hit must carry field 6 forward, not drop it.
+    state = (state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state").read_text()
+    assert state.strip().split(":")[5] == reviewed_sha, state
+
+
+@pytest.mark.parametrize("can_merge", ["false", "true"])
+@pytest.mark.parametrize("already_dark", [False, True])
+@pytest.mark.parametrize(
+    ("reviewed_sha", "expect_score"),
+    [("abcdef01234", False), (TEST_HEAD_SHA, True), ("", True)],
+)
+def test_dark_cache_preserves_reviewed_commit_for_handoff(
+    tmp_path: Path,
+    can_merge: str,
+    already_dark: bool,
+    reviewed_sha: str,
+    expect_score: bool,
+) -> None:
+    """Losing the review SHA must not turn a known stale score into legacy data."""
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    marker = tmp_path / "comment_marker"
+    repo_safe = TEST_REPO.replace("/", "-")
+    state_file = state_dir / f"{repo_safe}-pr-{TEST_PR}-greptile.state"
+    now = int(datetime.now(timezone.utc).timestamp())
+    score, preserved = ("", "5") if already_dark else ("5", "")
+    state_file.write_text(
+        f"{score}:{now - 7200}:{TEST_HEAD_SHA}:clean:{preserved}:{reviewed_sha}\n"
+    )
+
+    # No Greptile score in the response: transition to dark, then stay dark.
+    for _ in range(2):
+        result = _run_gate(
+            tmp_path, state_dir, can_merge=can_merge, marker=marker, comments=[]
+        )
+        assert result.returncode in (0, 1), result.stderr
+        fields = state_file.read_text().strip().split(":")
+        assert fields[0] == "", fields  # force a fresh AI verdict next cycle
+        assert fields[4:] == ["5", reviewed_sha], fields
+        if can_merge == "false":
+            body = marker.read_text()
+            assert "waiting only on a maintainer click" in body
+            assert ("Greptile 5/5" in body) is expect_score, body
+            marker.unlink()
+        else:
+            items = [json.loads(line) for line in result.stdout.splitlines()]
+            ready = next(item for item in items if item["type"] == "merge_ready")
+            assert ("Greptile 5/5" in ready["detail"]) is expect_score, ready
+        # Allow another handoff so the second dark write is exercised too.
+        for cooldown in state_dir.glob("*-merge-ready.state"):
+            cooldown.unlink()

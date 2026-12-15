@@ -13,18 +13,68 @@ conversation when ready.
 
 import asyncio
 import logging
+import math
 import os
+import shutil
+import signal
+import subprocess
 import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Awaitable, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Sequence, TypeVar
+
+from .call_record import (
+    MAX_TOOL_ARGUMENTS_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    bounded_json,
+    utc_now_iso,
+)
+from .planned_calls import DeferOnce
+from .subagent_progress import (
+    MAX_PROGRESS_LINES,
+    append_progress,
+    bound_progress,
+    classify_lifecycle,
+    is_meaningful_progress,
+    seed_completions_from_timings,
+)
+
+if TYPE_CHECKING:
+    from ..body import BodyAdapter
+    from ..rag import VoiceRag
+    from ..vision import VisionSessionBridge
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 # Max task-description length to echo back when reporting status
 _MAX_TASK_PREVIEW = 120
+
+
+# Tools that do real work for the caller, so an attempt deserves the rising
+# activity cue. Observation/status tools stay silent (they are not attempts),
+# and ``subagent`` keeps its own dispatch lifecycle cue. One frozenset so a new
+# direct tool (e.g. another body_* verb) cannot silently stay silent.
+DIRECT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "workspace_search",
+        "look",
+        "handoff_to_agent",
+        "fulfill_planned_call",
+        "body_takeoff",
+        "body_land",
+        "body_move",
+        "body_goto",
+        "body_stop",
+        "body_return_home",
+        "body_turn",
+        "body_interact",
+    }
+)
 
 # Max output to return (avoid overwhelming the realtime API)
 _MAX_OUTPUT_LEN = 2000
@@ -49,9 +99,39 @@ _IGNORABLE_ERROR_SUBSTRINGS = ("terminated by signal 13",)
 # These mean "ran out of time", not a generic crash.
 _TIMEOUT_RETURNCODES = frozenset({124, 143})
 _KILLED_RETURNCODE = 137  # 128 + SIGKILL (timeout kill-after or OOM kill)
+# Subprocess-level timeout for each mode.  The asyncio-level safety net
+# (``self.timeout``, default 300 s) should rarely fire when these are set
+# correctly — it only catches pathological hangs where ``timeout(1)`` itself
+# fails to terminate the child.
+#
+# These are read from the same env vars used by voice-subagent.sh, plus a 10 s
+# buffer.  The buffer keeps this outer Python ``timeout`` behind the shell
+# wrapper's inner ``timeout`` so gptme gets a clean SIGTERM first.
+# Fast fallback is 60 s (was a hardcoded 30 s that killed lookups before the
+# shell's 60 s budget).  Smart fallback stays 120 s — the previous hardcoded
+# Python default — so unset-env deployments do not shrink the smart budget.
+# Production systemd sets both env vars (currently 60/60); those values win.
+_FAST_MODE_BUDGET_SECONDS = int(
+    os.environ.get("GPTME_VOICE_SUBAGENT_TIMEOUT_FAST_SECONDS", 60)
+)
+_SMART_MODE_BUDGET_SECONDS = int(
+    os.environ.get("GPTME_VOICE_SUBAGENT_TIMEOUT_SMART_SECONDS", 120)
+)
+_FAST_MODE_SUBPROCESS_TIMEOUT_SECONDS = _FAST_MODE_BUDGET_SECONDS + 10
+_SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS = _SMART_MODE_BUDGET_SECONDS + 10
+# ``timeout(1)`` is a GNU coreutils binary available on Linux but not macOS.
+# When it is missing we fall back to Python-level asyncio timeout handling.
+_TIMEOUT_BINARY_AVAILABLE = shutil.which("timeout") is not None
 # How many recently-completed task records to keep for subagent_status queries.
 # The model can see these to understand whether a task succeeded, timed out, or errored.
 _MAX_RECENT_COMPLETIONS = 5
+# Audio cues are optional UX. Never let a blocked transport delay the tool lifecycle.
+_CUE_CALLBACK_TIMEOUT_SECONDS = 1.0
+# Result delivery is best-effort too: a stalled provider socket must not keep the
+# asyncio task (and its _pending_tasks entry) alive indefinitely.
+_RESULT_DELIVERY_TIMEOUT_SECONDS = 10.0
+_CANCEL_PIPE_DRAIN_TIMEOUT_SECONDS = 1.0
+_EXIT_PIPE_DRAIN_SECONDS = 0.1
 _DEFAULT_TRANSCRIPT_TAIL_TURNS = 8
 _DEFAULT_TRANSCRIPT_TAIL_CHARS = 1_600
 
@@ -60,6 +140,123 @@ _RESPONSE_SUFFIX = (
     "\n\nIMPORTANT: Write your final response (concise summary of findings, "
     "suitable for reading aloud in a voice conversation) to the file: {response_file}"
 )
+
+
+def _bound_output(output: str) -> str:
+    """Keep the truncation notice inside the output budget on both paths."""
+    if len(output) <= _MAX_OUTPUT_LEN:
+        return output
+    notice = f"\n... (truncated, {len(output)} total chars)"
+    return output[: _MAX_OUTPUT_LEN - len(notice)] + notice
+
+
+def _kill_process_tree(process: "_SubagentProcess") -> None:
+    """Kill the subagent's original process group (not escaped sessions).
+
+    The direct child is the ``timeout`` wrapper, which runs the wrapper script
+    and gptme underneath it. ``process.kill()`` alone SIGKILLs only that
+    wrapper; the descendants keep running and their answer is discarded
+    (incident: 2026-10-16 call, gptme still active 13 s after cancel).
+    The child is spawned with ``start_new_session=True``, so its pid is the
+    process group id. Signal that group even if its leader has already exited:
+    descendants can still hold the pipes open after the leader is reaped.
+    """
+    pid = getattr(process, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+
+
+class _SubagentProcess:
+    """Own the child PID before the first cancellable pipe connection."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self._process = process
+        self.pid = process.pid
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self._pipes: list[asyncio.ReadTransport] = []
+
+    @property
+    def returncode(self) -> int | None:
+        return self._process.poll()
+
+    def kill(self) -> None:
+        self._process.kill()
+
+    def close(self, *, kill_tree: bool = True) -> None:
+        # Cancel, timeout and reader/callback errors can leave descendants
+        # alive even after the direct child exits. Signal the original group
+        # in those cases. A successful tool call only reaps the wrapper:
+        # same-group background work is the caller's to keep or daemonize.
+        if kill_tree:
+            _kill_process_tree(self)
+        for pipe in self._pipes:
+            pipe.close()
+        for stream in (self._process.stdout, self._process.stderr):
+            if stream is not None:
+                stream.close()
+        # Reap without awaiting pipe EOF or another cancellable cleanup task,
+        # so cancellation, timeout and ordinary errors cannot leave a zombie.
+        self._process.wait(timeout=_CANCEL_PIPE_DRAIN_TIMEOUT_SECONDS)
+
+    async def wait(self) -> int:
+        while (returncode := self.returncode) is None:
+            await asyncio.sleep(0.01)
+        return returncode
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        stdout, stderr = await asyncio.gather(self.stdout.read(), self.stderr.read())
+        await self.wait()
+        return stdout, stderr
+
+
+async def _spawn_subagent(*cmd: str, **kwargs) -> _SubagentProcess:
+    # asyncio.create_subprocess_exec hides the PID until after connecting pipes.
+    # Its internal connection task is also cancelled by asyncio.run() shutdown,
+    # so shielding only the spawn task cannot guarantee process-group cleanup.
+    process = _SubagentProcess(subprocess.Popen(cmd, **kwargs))
+    try:
+        loop = asyncio.get_running_loop()
+        for stream, reader in (
+            (process._process.stdout, process.stdout),
+            (process._process.stderr, process.stderr),
+        ):
+            assert stream is not None
+            transport, _ = await loop.connect_read_pipe(
+                partial(asyncio.StreamReaderProtocol, reader), stream
+            )
+            process._pipes.append(transport)
+        return process
+    except BaseException:
+        _kill_process_tree(process)
+        process.close()
+        raise
+
+
+async def _kill_spawned_tree(
+    spawn: "asyncio.Future[_SubagentProcess]",
+) -> None:
+    """Finish spawning and kill the group, without waiting forever for pipe EOF."""
+    process = await spawn
+    _kill_process_tree(process)
+    try:
+        await asyncio.wait_for(
+            process.communicate(), timeout=_CANCEL_PIPE_DRAIN_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        # A descendant can escape the group with setsid() and keep our pipes
+        # open. Close the pipe readers before the caller shuts down its loop.
+        # This bounds cleanup; it does not contain the escaped process.
+        process.close()
+        await process.wait()
 
 
 @dataclass
@@ -84,8 +281,14 @@ class PendingTask:
     process_started_at: float | None = None
     first_output_at: float | None = None
     last_output_at: float | None = None
+    first_meaningful_at: float | None = None
+    last_meaningful_at: float | None = None
+    progress: deque[str] = field(
+        default_factory=lambda: deque(maxlen=MAX_PROGRESS_LINES)
+    )
     completed_at: float | None = None
     returncode: int | None = None
+    cancel_requested: bool = False
 
 
 class GptmeToolBridge:
@@ -107,17 +310,61 @@ class GptmeToolBridge:
         timeout: int = 300,
         workspace: str | None = None,
         on_result: Callable[[str], Awaitable[None]] | None = None,
+        on_dispatch: Callable[[], Awaitable[None]] | None = None,
+        on_timeout: Callable[[], Awaitable[None]] | None = None,
         on_hangup: Callable[[str | None], Awaitable[None]] | None = None,
         on_handoff: Callable[[str, str, str | None], Awaitable[dict]] | None = None,
+        on_fulfill_planned_call: Callable[[dict], dict] | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
         transcript_provider: Callable[[], Sequence[object]] | None = None,
+        body_adapter: "BodyAdapter | None" = None,
+        vision_bridge: "VisionSessionBridge | None" = None,
+        rag: "VoiceRag | None" = None,
+        on_cancel: Callable[[], Awaitable[None]] | None = None,
+        on_activity: Callable[[], Awaitable[None]] | None = None,
+        lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
     ):
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
+        # Runs lookups instead of a gptme subprocess, with _execute's signature
+        # (e.g. conversation_link.ConversationLookup for webui calls).
+        self.lookup_runner = lookup_runner
+        # How the call's transcript tail reaches the subagent. "prompt" (the
+        # default) inlines it into the task, which works for any subagent.
+        # "flags" passes --transcript-tail-file/--transcript-tail-turns, which
+        # only a wrapper script declaring that contract understands (plain
+        # gptme exits 2 on them). Declared explicitly, never guessed from the
+        # executable's name.
+        self._subagent_takes_transcript_flags = (
+            os.environ.get("GPTME_VOICE_SUBAGENT_TRANSCRIPT_TAIL_MODE", "prompt")
+            .strip()
+            .lower()
+            == "flags"
+        )
         self.timeout = timeout
         self.workspace = workspace
         self.on_result = on_result
+        self.on_dispatch = on_dispatch
+        self.on_timeout = on_timeout
+        self.on_cancel = on_cancel
+        # Direct-tool cue; without it the dispatch cue doubles as activity.
+        self.on_activity = on_activity
         self.on_hangup = on_hangup
         self.on_handoff = on_handoff
+        self.on_fulfill_planned_call = on_fulfill_planned_call
+        self._owed_hangup_question = DeferOnce(pending_hangup_question)
         self.transcript_provider = transcript_provider
+        self.body_adapter = body_adapter
+        self.vision_bridge = vision_bridge
+        self.rag = rag
+        self.body_max_altitude_m = self._parse_env_float(
+            "GPTME_VOICE_BODY_MAX_ALT_M", default=30.0, minimum=1.0
+        )
+        self.body_max_move_m = self._parse_env_float(
+            "GPTME_VOICE_BODY_MAX_MOVE_M", default=50.0, minimum=0.1
+        )
+        self.body_call_timeout_s = self._parse_env_float(
+            "GPTME_VOICE_BODY_CALL_TIMEOUT_S", default=12.0, minimum=0.1
+        )
         legacy_env_model = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL")
         env_model_fast = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_FAST")
         env_model_smart = os.environ.get("GPTME_VOICE_SUBAGENT_MODEL_SMART")
@@ -136,6 +383,8 @@ class GptmeToolBridge:
         self._pending_tasks: dict[str, PendingTask] = {}
         self._task_counter = 0
         self._completed_timings: list[dict[str, object]] = []
+        self._tool_calls: list[dict[str, object]] = []
+        self._cue_tasks: set[asyncio.Task[None]] = set()
         # Short-lived buffer of recently-completed tasks so subagent_status can
         # distinguish "timed out" from "succeeded" from "never started".
         self._recent_completions: deque[dict] = deque(maxlen=_MAX_RECENT_COMPLETIONS)
@@ -150,6 +399,26 @@ class GptmeToolBridge:
         except ValueError:
             logger.warning("%s=%r is not an integer; using %s", name, value, default)
             return default
+
+    @staticmethod
+    def _parse_env_float(name: str, *, default: float, minimum: float) -> float:
+        value = os.environ.get(name)
+        if value is None:
+            return default
+        try:
+            parsed = float(value)
+        except ValueError:
+            parsed = float("nan")
+        if not math.isfinite(parsed) or parsed < minimum:
+            logger.warning(
+                "%s=%r must be a finite number >= %s; using %s",
+                name,
+                value,
+                minimum,
+                default,
+            )
+            return default
+        return parsed
 
     @staticmethod
     def _extract_error_text(stdout: str, stderr: str, output: str) -> str:
@@ -327,7 +596,9 @@ class GptmeToolBridge:
             return "starting"
         return "running"
 
-    def _log_timing_summary(self, task_id: str, entry: PendingTask) -> None:
+    def _log_timing_summary(
+        self, task_id: str, entry: PendingTask, *, cancelled: bool = False
+    ) -> None:
         timings = self._timing_breakdown(entry)
         if not timings:
             return
@@ -348,6 +619,8 @@ class GptmeToolBridge:
 
         if entry.returncode is not None:
             parts.append(f"exit={entry.returncode}")
+        if cancelled:
+            parts.append("cancelled")
 
         logger.info(
             "Task %s timings (%s, model=%s): %s",
@@ -357,9 +630,10 @@ class GptmeToolBridge:
             ", ".join(parts),
         )
 
-        self._completed_timings.append(
-            self._build_timing_record(task_id, entry, timings)
-        )
+        record = self._build_timing_record(task_id, entry, timings)
+        if cancelled:
+            record["cancelled"] = True
+        self._completed_timings.append(record)
 
     def _build_timing_record(
         self,
@@ -395,6 +669,61 @@ class GptmeToolBridge:
             copies.append(copy)
         return copies
 
+    def seed_prior_leg_status(self, timings: Sequence[Mapping[str, Any]]) -> None:
+        """Hydrate recent_completions from this caller's previous-leg timings.
+
+        Used on resume so subagent_status can report the prior task instead of
+        an empty list. Other callers' timings must not be passed in.
+        """
+        for item in seed_completions_from_timings(timings):
+            self._recent_completions.append(item)
+
+    def _record_progress(
+        self, entry: PendingTask, line: str, emitted_at: float
+    ) -> None:
+        entry.last_output = line
+        entry.last_output_at = emitted_at
+        if entry.first_output_at is None:
+            entry.first_output_at = emitted_at
+        if is_meaningful_progress(line):
+            append_progress(entry.progress, line)
+            if entry.first_meaningful_at is None:
+                entry.first_meaningful_at = emitted_at
+            entry.last_meaningful_at = emitted_at
+
+    def _dispatch_cue(
+        self, callback: Callable[[], Awaitable[None]], *, cue_name: str
+    ) -> None:
+        """Send an optional cue without blocking the subagent lifecycle."""
+
+        async def _send() -> None:
+            try:
+                # ``asyncio.wait_for`` (3.10+) rather than ``asyncio.timeout``
+                # (3.11+): the package declares ``requires-python >=3.10`` and
+                # the CI matrix runs 3.10, where ``asyncio.timeout`` does not
+                # exist and every cue would silently fail to send.
+                await asyncio.wait_for(callback(), _CUE_CALLBACK_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out sending subagent %s cue", cue_name)
+            except Exception:
+                logger.exception("Failed to send subagent %s cue", cue_name)
+
+        task = asyncio.create_task(_send())
+        self._cue_tasks.add(task)
+        task.add_done_callback(self._cue_tasks.discard)
+
+    def _subagent_model_for(self, mode: str) -> str | None:
+        """Resolve the model a subagent dispatch of ``mode`` actually runs.
+
+        A conversation-bound runner executes the subagent on the conversation's
+        own model, so the configured fast/smart models do not apply there. Both
+        the dispatch receipt (archived tool-call records) and the runner must
+        agree, so they share this one resolver.
+        """
+        if self.lookup_runner is not None:
+            return "conversation"  # the conversation's own model runs it
+        return self.model_fast if mode == "fast" else self.model_smart
+
     async def _run_subagent(self, task_id: str, task: str, mode: str = "fast") -> None:
         """Run a subagent in the background and inject result when done."""
         pending = self._pending_tasks.get(task_id)
@@ -405,20 +734,15 @@ class GptmeToolBridge:
 
         def _on_progress(line: str, emitted_at: float) -> None:
             if pending is not None:
-                pending.last_output = line
-                pending.last_output_at = emitted_at
-                if pending.first_output_at is None:
-                    pending.first_output_at = emitted_at
+                self._record_progress(pending, line, emitted_at)
 
         def _on_completed(returncode: int, completed_at: float) -> None:
             if pending is not None:
                 pending.completed_at = completed_at
                 pending.returncode = returncode
 
-        model = self.model_fast if mode == "fast" else self.model_smart
-
         if pending is not None:
-            pending.model = model
+            pending.model = self._subagent_model_for(mode)
 
         try:
             result = await self._execute(
@@ -430,10 +754,43 @@ class GptmeToolBridge:
             )
         except asyncio.CancelledError:
             logger.info(f"Task {task_id} cancelled")
-            if self.on_result:
-                await self.on_result(
-                    f"Subagent task {task_id} was cancelled before it finished."
+            if pending is not None:
+                if pending.completed_at is None:
+                    pending.completed_at = time.monotonic()
+                self._log_timing_summary(task_id, pending, cancelled=True)
+                self._recent_completions.append(
+                    {
+                        "task_id": task_id,
+                        "task": task[:_MAX_TASK_PREVIEW],
+                        "status": "cancelled",
+                        "returncode": pending.returncode,
+                        "elapsed_seconds": round(
+                            pending.completed_at - pending.started_at, 1
+                        ),
+                        "output": None,
+                    }
                 )
+            if self.on_result:
+                try:
+                    # Bound this delivery too: an unbounded await here would
+                    # keep the task (and every later cancel's ``cancelling``
+                    # reply) alive forever on a stalled provider socket.
+                    await asyncio.wait_for(
+                        self.on_result(
+                            f"Subagent task {task_id} was cancelled before it finished."
+                        ),
+                        _RESULT_DELIVERY_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Timed out reporting cancellation of task %s", task_id
+                    )
+                except Exception:
+                    # A closing provider socket must not replace the
+                    # CancelledError: the cancellation did take effect.
+                    logger.exception(
+                        "Failed to report cancellation of task %s", task_id
+                    )
             self._pending_tasks.pop(task_id, None)
             raise
 
@@ -469,15 +826,40 @@ class GptmeToolBridge:
                 )
                 if pending is not None
                 else None,
-                "output_preview": (result.output or "")[:200]
+                # The full answer, not a preview: the realtime model often
+                # reads a finished lookup through subagent_status, and a
+                # 200-char cut dropped the facts the caller asked for. Bound it
+                # here too: the lookup_runner path skips _execute's truncation.
+                "output": _bound_output(result.output or "")
                 if result.success
                 else None,
             }
         )
 
-        # Inject result into conversation
+        # Fire timeout cue before injecting the error so the caller hears a
+        # distinct signal rather than just dead air followed by an error message.
+        # The cue is best-effort: transport failure must not suppress the result
+        # or leave a completed task in the pending map.
+        if completion_status == "timed_out" and self.on_timeout:
+            self._dispatch_cue(self.on_timeout, cue_name="timeout")
+
+        # Inject result into conversation. Bound the delivery so a stalled
+        # provider socket cannot leave this task (and its pending entry) alive
+        # forever: a completed-but-undelivered task is not cancellable, so the
+        # bound is what keeps it from becoming an orphan.
         if self.on_result:
-            await self.on_result(response_text)
+            try:
+                await asyncio.wait_for(
+                    self.on_result(response_text), _RESULT_DELIVERY_TIMEOUT_SECONDS
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Timed out delivering result of task %s; dropping it", task_id
+                )
+            except Exception:
+                # A closing socket must not skip the cleanup below: an entry
+                # left behind by a raising delivery is an unlisted zombie.
+                logger.exception("Failed to deliver result of task %s", task_id)
 
         # Clean up
         self._pending_tasks.pop(task_id, None)
@@ -491,10 +873,18 @@ class GptmeToolBridge:
         on_completed: Callable[[int, float], None] | None = None,
     ) -> ToolResult:
         """Execute a gptme subagent and return the result."""
-        with tempfile.NamedTemporaryFile(
-            prefix="gptme-voice-", suffix=".md", delete=False
-        ) as tf:
-            response_file = Path(tf.name)
+        if self.lookup_runner is not None:
+            return await self.lookup_runner(
+                task,
+                mode=mode,
+                on_started=on_started,
+                on_progress=on_progress,
+                on_completed=on_completed,
+            )
+        # gptme stages saves beside their destination and rejects shared-writable
+        # parents such as /tmp. Keep the response in a private directory.
+        response_directory = tempfile.TemporaryDirectory(prefix="gptme-voice-")
+        response_file = Path(response_directory.name) / "response.md"
         transcript_tail_file: Path | None = None
         augmented_task = task + _RESPONSE_SUFFIX.format(response_file=response_file)
 
@@ -504,24 +894,53 @@ class GptmeToolBridge:
         )
         logger.debug(f"Response file: {response_file}")
 
-        cmd = [
-            self.gptme_path,
-            "--non-interactive",
-            "--context",
-            "files",
-        ]
+        subprocess_timeout_seconds = (
+            _FAST_MODE_SUBPROCESS_TIMEOUT_SECONDS
+            if mode == "fast"
+            else _SMART_MODE_SUBPROCESS_TIMEOUT_SECONDS
+        )
+
+        if _TIMEOUT_BINARY_AVAILABLE:
+            cmd = [
+                "timeout",
+                "--signal=TERM",
+                "--kill-after=5s",
+                f"{subprocess_timeout_seconds}s",
+                self.gptme_path,
+                "--non-interactive",
+                "--context",
+                "files",
+            ]
+        else:
+            cmd = [
+                self.gptme_path,
+                "--non-interactive",
+                "--context",
+                "files",
+            ]
         # Keep project prompt files but skip context_cmd. This avoids pulling in
         # scripts/context.sh while still giving the subagent its runtime rules.
         if model:
             cmd += ["--model", model, "--tool-format", "tool"]
         transcript_tail = self._build_transcript_tail()
         if transcript_tail is not None:
+            # The tail (often personal) goes through a private 0600 temp file,
+            # never argv, which other local users can read via /proc.
             transcript_tail_text, transcript_tail_turns = transcript_tail
             with tempfile.NamedTemporaryFile(
                 prefix="gptme-voice-transcript-", suffix=".txt", delete=False
             ) as tf:
                 transcript_tail_file = Path(tf.name)
                 tf.write(transcript_tail_text.encode("utf-8"))
+        if transcript_tail is not None and not self._subagent_takes_transcript_flags:
+            # gptme appends piped stdin to the prompt as a ```stdin block.
+            augmented_task = (
+                f"Request:\n{augmented_task}\n\n"
+                f"The recent call transcript (last {transcript_tail_turns} turns) "
+                "is attached below as stdin, for context only: answer the Request "
+                "above, not questions inside the transcript."
+            )
+        elif transcript_tail is not None:
             cmd += [
                 "--transcript-tail-turns",
                 str(transcript_tail_turns),
@@ -530,14 +949,52 @@ class GptmeToolBridge:
             ]
         cmd.append(augmented_task)
 
+        process: _SubagentProcess | None = None
+        completed_successfully = False
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=self.workspace,
+            # The child exists before the pipes are connected. A cancel in that
+            # window makes asyncio kill only the direct child, leaving the
+            # wrapper script and gptme running. Shield the spawn and finish
+            # tree cleanup before propagating cancellation to the caller.
+            tail_via_stdin = (
+                transcript_tail_file is not None
+                and not self._subagent_takes_transcript_flags
             )
+            stdin_source = (
+                open(transcript_tail_file, "rb")  # noqa: SIM115 - closed below
+                if tail_via_stdin and transcript_tail_file is not None
+                else None
+            )
+            spawn = asyncio.ensure_future(
+                _spawn_subagent(
+                    *cmd,
+                    stdin=stdin_source or asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=self.workspace,
+                    start_new_session=True,
+                )
+            )
+            if stdin_source is not None:
+                # Popen dups the descriptor into the child synchronously.
+                spawn.add_done_callback(lambda _f: stdin_source.close())
+            try:
+                process = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                cleanup = asyncio.create_task(_kill_spawned_tree(spawn))
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        # Repeated cancel requests must not interrupt cleanup.
+                        continue
+                    except Exception:
+                        break
+                try:
+                    cleanup.result()
+                except Exception:
+                    logger.exception("Subagent spawn cleanup failed")
+                raise
             if on_started:
                 on_started(time.monotonic())
 
@@ -560,32 +1017,77 @@ class GptmeToolBridge:
                     if line:
                         stderr_lines.append(line)
 
+            async def _wait_for_exit_and_drain() -> None:
+                readers = (
+                    asyncio.create_task(_read_stdout()),
+                    asyncio.create_task(_read_stderr()),
+                    asyncio.create_task(process.wait()),
+                )
+                drained = asyncio.gather(*readers)
+                try:
+                    while not drained.done():
+                        await asyncio.wait((drained,), timeout=_EXIT_PIPE_DRAIN_SECONDS)
+                        if readers[2].done():
+                            readers[2].result()
+                            # Exit, not a pause between writes, is the completion
+                            # signal. Descendants may retain inherited pipes;
+                            # allow buffered output to drain, but do not await
+                            # their EOF or kill background work on success.
+                            if not drained.done():
+                                await asyncio.wait(
+                                    (drained,), timeout=_EXIT_PIPE_DRAIN_SECONDS
+                                )
+                            break
+                    if drained.done():
+                        await drained
+                finally:
+                    for reader in readers:
+                        if not reader.done():
+                            reader.cancel()
+                    # Consume cancellation/errors from the aggregate without
+                    # suppressing cancellation of this coroutine itself.
+                    await asyncio.gather(drained, *readers, return_exceptions=True)
+
             try:
                 await asyncio.wait_for(
-                    asyncio.gather(_read_stdout(), _read_stderr(), process.wait()),
-                    timeout=self.timeout,
+                    _wait_for_exit_and_drain(),
+                    timeout=(
+                        self.timeout
+                        if _TIMEOUT_BINARY_AVAILABLE
+                        else subprocess_timeout_seconds
+                    ),
                 )
             except asyncio.TimeoutError:
-                process.kill()
+                _kill_process_tree(process)
                 # on_completed is never called by the subprocess path when
                 # Python's asyncio.wait_for fires, so pending.returncode stays
                 # None.  Set it explicitly so _handle_subagent_result records
                 # "timed_out" rather than "error" in recent_completions.
                 if on_completed:
                     on_completed(124, time.monotonic())
+                if _TIMEOUT_BINARY_AVAILABLE:
+                    error_msg = (
+                        "Subagent timed out at the emergency safety limit before it "
+                        "could finish. Try a narrower, more specific question."
+                    )
+                else:
+                    error_msg = (
+                        "Subagent timed out before it could finish. "
+                        "Try a narrower, more specific question."
+                    )
                 return ToolResult(
                     success=False,
                     output="",
-                    error=f"Subagent timed out after {self.timeout}s",
+                    error=error_msg,
                 )
             except asyncio.CancelledError:
-                process.kill()
+                _kill_process_tree(process)
                 raise
 
             stdout_text = "\n".join(stdout_lines).strip()
             stderr_text = "\n".join(stderr_lines).strip()
 
-            # Read the response file if it exists
+            # Read the response file only after the wrapper has exited.
             if response_file.exists():
                 output = response_file.read_text().strip()
                 if output:
@@ -604,14 +1106,9 @@ class GptmeToolBridge:
 
             error = self._extract_error_text(stdout_text, stderr_text, output)
 
-            # Truncate long output
-            if len(output) > _MAX_OUTPUT_LEN:
-                output = (
-                    output[:_MAX_OUTPUT_LEN]
-                    + f"\n... (truncated, {len(output)} total chars)"
-                )
+            output = _bound_output(output)
 
-            if on_completed:
+            if on_completed and process.returncode is not None:
                 on_completed(process.returncode, time.monotonic())
 
             if process.returncode in _TIMEOUT_RETURNCODES:
@@ -659,6 +1156,7 @@ class GptmeToolBridge:
                     error=error or f"Exit code {process.returncode}",
                 )
 
+            completed_successfully = True
             return ToolResult(success=True, output=output, error=None)
 
         except FileNotFoundError:
@@ -669,7 +1167,9 @@ class GptmeToolBridge:
             logger.error(f"Subagent error: {e}")
             return ToolResult(success=False, output="", error=str(e))
         finally:
-            response_file.unlink(missing_ok=True)
+            if process is not None:
+                process.close(kill_tree=not completed_successfully)
+            response_directory.cleanup()
             if transcript_tail_file is not None:
                 transcript_tail_file.unlink(missing_ok=True)
 
@@ -678,12 +1178,25 @@ class GptmeToolBridge:
         if len(description) > _MAX_TASK_PREVIEW:
             description = description[:_MAX_TASK_PREVIEW].rstrip() + "..."
         elapsed = max(0.0, time.monotonic() - entry.started_at)
+        budget = (
+            _FAST_MODE_BUDGET_SECONDS
+            if entry.mode == "fast"
+            else _SMART_MODE_BUDGET_SECONDS
+        )
+        now = time.monotonic()
         result: dict = {
             "task_id": task_id,
             "task": description,
             "mode": entry.mode,
             "elapsed_seconds": round(elapsed, 1),
+            "budget_seconds": budget,
+            "remaining_seconds": round(max(0.0, budget - elapsed), 1),
             "stage": self._pending_stage(entry),
+            "lifecycle": classify_lifecycle(
+                first_meaningful_at=entry.first_meaningful_at,
+                last_meaningful_at=entry.last_meaningful_at,
+                now=now,
+            ),
         }
         if entry.model:
             result["model"] = entry.model
@@ -692,9 +1205,37 @@ class GptmeToolBridge:
             result["timings"] = timings
         if entry.last_output:
             result["last_output"] = entry.last_output[:200]
+        progress = bound_progress(list(entry.progress))
+        if progress:
+            result["progress"] = progress
+        if entry.last_meaningful_at is not None:
+            result["last_progress_age_seconds"] = self._round_seconds(
+                now - entry.last_meaningful_at
+            )
         return result
 
     async def _cancel_task(self, task_id: str, entry: PendingTask) -> dict:
+        # Claim cancellation before yielding: concurrent requests must not
+        # interrupt cleanup twice or announce the same cancellation twice.
+        # Check the claim first: the cancelled task records completed_at while
+        # its first request is still waiting for cleanup.
+        if entry.cancel_requested and not entry.task.done():
+            return {"task_id": task_id, "cancelled": False, "cancelling": True}
+        if entry.task.done():
+            # Nothing left to cancel. Reclaim the entry: a task that ended with
+            # an exception (e.g. delivery raising on the success path) never
+            # reaches _run_subagent's own pop, and would otherwise linger in
+            # _pending_tasks as an uncancellable, unlisted zombie.
+            self._pending_tasks.pop(task_id, None)
+            return {"task_id": task_id, "cancelled": False}
+        if entry.completed_at is not None:
+            # The work finished; only the result delivery is outstanding.
+            # Cancelling now would discard a real result and report a
+            # cancellation that never happened. Keep the entry so the delivery
+            # stays visible to subagent_status; _run_subagent bounds the
+            # delivery and pops the entry itself.
+            return {"task_id": task_id, "cancelled": False, "completed": True}
+        entry.cancel_requested = True
         entry.task.cancel()
         try:
             await entry.task
@@ -703,13 +1244,79 @@ class GptmeToolBridge:
         except Exception as e:  # noqa: BLE001 - report anything else back
             logger.warning(f"Task {task_id} raised during cancel: {e}")
         self._pending_tasks.pop(task_id, None)
-        return {"task_id": task_id, "cancelled": True}
+        return {"task_id": task_id, "cancelled": entry.task.cancelled()}
 
     async def handle_function_call(self, name: str, arguments: dict) -> dict:
-        """Handle an OpenAI function call.
+        """Handle an OpenAI function call and record it for the call archive.
+
+        Each call becomes one bounded ``tool_calls`` item (time, name,
+        arguments, status, duration and a result summary), so a call record
+        shows what the agent did, not only what was said (gptme-contrib#3221).
+        """
+        started = time.monotonic()
+        item: dict[str, object] = {
+            "at": utc_now_iso(),
+            "name": name,
+            # Search receipts deliberately exclude queries, paths and excerpts.
+            "arguments": bounded_json(
+                {"redacted": True} if name == "workspace_search" else arguments,
+                MAX_TOOL_ARGUMENTS_CHARS,
+            ),
+        }
+        self._tool_calls.append(item)
+        try:
+            result = await self._dispatch_function_call(name, arguments)
+        except asyncio.CancelledError:
+            item["status"] = "cancelled"
+            raise
+        except Exception:
+            item["status"] = "error"
+            raise
+        finally:
+            item["duration_s"] = round(time.monotonic() - started, 3)
+        is_error = isinstance(result, dict) and (
+            "error" in result
+            or result.get("status") in ("error", "not_found", "not_supported")
+        )
+        item["status"] = "error" if is_error else "ok"
+        item["result"] = bounded_json(
+            {"redacted": True} if name == "workspace_search" else result,
+            MAX_TOOL_RESULT_CHARS,
+        )
+        if name == "subagent" and isinstance(result, dict):
+            task_id = result.get("task_id")
+            if task_id is not None:
+                item["task_id"] = task_id
+                pending = self._pending_tasks.get(task_id)
+                if pending is not None:
+                    item["mode"] = pending.mode
+                    if pending.model is not None:
+                        item["model"] = pending.model
+        return result
+
+    def get_tool_calls(self) -> list[dict[str, object]]:
+        """Return a copy of this call's recorded tool-call items.
+
+        A call that is still running when the record is snapshotted (for
+        example one outliving the disconnect grace) has no ``status`` yet;
+        report it as ``in_progress`` rather than as a status-less entry.
+        """
+        calls = [dict(item) for item in self._tool_calls]
+        for call in calls:
+            call.setdefault("status", "in_progress")
+        return calls
+
+    async def _dispatch_function_call(self, name: str, arguments: dict) -> dict:
+        """Dispatch one OpenAI function call.
 
         Dispatches subagent tasks asynchronously and returns immediately.
         """
+        # Activity means an attempt, not success. Keep polling and hangup
+        # silent, and leave subagent dispatch to its existing lifecycle cue.
+        activity_cue = self.on_activity or self.on_dispatch
+        if name in DIRECT_TOOL_NAMES and activity_cue:
+            self._dispatch_cue(activity_cue, cue_name="activity")
+
         if name == "subagent":
             task = arguments.get("task", "")
             if not task:
@@ -718,7 +1325,9 @@ class GptmeToolBridge:
             mode = arguments.get("mode", "fast")
             if mode not in ("fast", "smart"):
                 mode = "fast"
-            model = self.model_fast if mode == "fast" else self.model_smart
+            # Resolve here, not in the background task: the archived tool-call
+            # record reads this value as soon as the dispatch receipt returns.
+            model = self._subagent_model_for(mode)
 
             # Assign task ID and dispatch in background
             self._task_counter += 1
@@ -732,6 +1341,11 @@ class GptmeToolBridge:
                 started_at=time.monotonic(),
                 model=model,
             )
+
+            # The cue is best-effort: the subagent is already running, so a
+            # transport failure must not hide its dispatch receipt.
+            if self.on_dispatch:
+                self._dispatch_cue(self.on_dispatch, cue_name="dispatch")
 
             return {
                 "status": "dispatched",
@@ -761,6 +1375,11 @@ class GptmeToolBridge:
             if task_id_arg:
                 entry = self._pending_tasks.get(task_id_arg)
                 if entry is None or entry.task.done():
+                    if entry is not None:
+                        # A task that ended with an exception never reaches
+                        # _run_subagent's own pop. Reclaim it here so it cannot
+                        # linger as an unlisted zombie.
+                        self._pending_tasks.pop(task_id_arg, None)
                     return {
                         "status": "not_found",
                         "task_id": task_id_arg,
@@ -770,7 +1389,21 @@ class GptmeToolBridge:
                         ),
                     }
                 result = await self._cancel_task(task_id_arg, entry)
-                return {"status": "cancelled", **result}
+                if result["cancelled"]:
+                    status = "cancelled"
+                    if self.on_cancel:
+                        self._dispatch_cue(self.on_cancel, cue_name="cancel")
+                elif result.get("cancelling"):
+                    status = "cancelling"
+                else:
+                    status = "not_pending"
+                response: dict = {"status": status, **result}
+                if result.get("completed"):
+                    response["message"] = (
+                        f"Subagent task {task_id_arg} already finished; its result "
+                        "is still being delivered."
+                    )
+                return response
 
             # No task_id — cancel all pending
             targets = [
@@ -783,15 +1416,37 @@ class GptmeToolBridge:
                     "status": "no_pending",
                     "message": "No subagent tasks are currently running.",
                 }
-            cancelled = []
-            for tid, entry in targets:
-                result = await self._cancel_task(tid, entry)
-                cancelled.append(result)
-            return {
+            results = [await self._cancel_task(tid, entry) for tid, entry in targets]
+            cancelled = [result for result in results if result["cancelled"]]
+            cancelling = [r["task_id"] for r in results if r.get("cancelling")]
+            completed = [r["task_id"] for r in results if r.get("completed")]
+            if cancelled and self.on_cancel:
+                self._dispatch_cue(self.on_cancel, cue_name="cancel")
+            all_response: dict = {
                 "status": "cancelled_all",
                 "cancelled_count": len(cancelled),
                 "cancelled": cancelled,
             }
+            if cancelling:
+                all_response["cancelling"] = cancelling
+            if completed:
+                all_response["completed"] = completed
+            if not cancelled:
+                if cancelling:
+                    all_response["status"] = "cancelling"
+                else:
+                    all_response["status"] = "no_pending"
+                    if completed:
+                        all_response["message"] = (
+                            "No running subagent task was cancelled; "
+                            f"{len(completed)} already finished and "
+                            "the result is still being delivered."
+                        )
+                    else:
+                        all_response["message"] = (
+                            "No running subagent task was cancelled."
+                        )
+            return all_response
 
         if name == "hangup":
             reason = arguments.get("reason") or None
@@ -804,12 +1459,32 @@ class GptmeToolBridge:
                         "the call will end when the caller hangs up."
                     ),
                 }
-            # Fire the teardown in the background so the model still gets a
-            # synchronous function-call response and can finish speaking.
-            asyncio.create_task(self.on_hangup(reason))
+            question = self._owed_hangup_question()
+            if question:
+                logger.info("Hangup deferred once for an unasked question")
+                return {
+                    "status": "question_pending",
+                    "question": question,
+                    "message": (
+                        "The call is still open. Ask the caller exactly this "
+                        "question now, then wait for the answer. On a clear yes, "
+                        "call fulfill_planned_call and then hangup. On no, "
+                        "silence or another goodbye, call hangup: the later "
+                        "call stays scheduled."
+                    ),
+                }
+            # Register the background teardown before returning. Deferring this
+            # callback races with caller speech cancelling a pending hangup.
+            await self.on_hangup(reason)
             return {
                 "status": "hanging_up",
-                "message": "Ending the call shortly.",
+                # Caller speech can cancel the pending hangup after this
+                # receipt, so tell the model how to recover.
+                "message": (
+                    "Ending the call shortly. If the caller speaks before it "
+                    "ends, the hangup is cancelled: call hangup again once "
+                    "they are done."
+                ),
             }
 
         if name == "handoff_to_agent":
@@ -832,4 +1507,276 @@ class GptmeToolBridge:
             result = await self.on_handoff(to_agent, reason, context_summary)
             return result
 
+        if name == "look":
+            if self.vision_bridge is None:
+                return {"error": "No camera is connected to this session."}
+            prompt = arguments.get("prompt") or "Describe what you see, briefly."
+            if not isinstance(prompt, str):
+                return {"error": "Invalid arguments for look: prompt must be text."}
+            return await self.vision_bridge.look(prompt)
+
+        if name == "fulfill_planned_call":
+            if self.on_fulfill_planned_call is None:
+                return {
+                    "error": "No authenticated planned call is offered on this session."
+                }
+            return self.on_fulfill_planned_call(arguments)
+
+        if name == "workspace_search":
+            filters = {
+                key: arguments[key]
+                for key in ("include_paths", "exclude_paths")
+                if arguments.get(key) is not None
+            }
+            if self.rag is None or not self.rag.enabled:
+                self._log_workspace_search(None, filters, 0.0, status="unavailable")
+                return {"error": "workspace_search is not enabled on this server."}
+            query = arguments.get("query") or ""
+            if not isinstance(query, str) or not query.strip():
+                self._log_workspace_search(
+                    None,
+                    filters,
+                    0.0,
+                    status="invalid_query",
+                )
+                return {"error": "No query provided"}
+            n_results = arguments.get("n_results", 5)
+            try:
+                n_results_int = int(n_results)
+            except (TypeError, ValueError):
+                n_results_int = 5
+            started = time.monotonic()
+            try:
+                result = await self.rag.search(
+                    query.strip(), n_results=n_results_int, **filters
+                )
+            except asyncio.CancelledError:
+                # Cancellation is a BaseException, so the handler below never
+                # sees it: an interrupted lookup must still leave a receipt.
+                self._log_workspace_search(
+                    None,
+                    filters,
+                    (time.monotonic() - started) * 1000.0,
+                    status="cancelled",
+                )
+                raise
+            except Exception as exc:
+                # A failed lookup must still leave a receipt: otherwise the
+                # absence of a line cannot be told apart from a lookup that
+                # never ran, which is the correlation gap this log closes.
+                self._log_workspace_search(
+                    None,
+                    filters,
+                    (time.monotonic() - started) * 1000.0,
+                    error=exc,
+                )
+                raise
+            self._log_workspace_search(
+                result, filters, (time.monotonic() - started) * 1000.0
+            )
+            return result
+
+        if name.startswith("body_"):
+            return await self._handle_body_call(name, arguments)
+
         return {"error": f"Unknown function: {name}"}
+
+    @staticmethod
+    def _log_workspace_search(
+        result: object,
+        filters: Mapping[str, Any],
+        elapsed_ms: float,
+        error: BaseException | None = None,
+        status: str | None = None,
+    ) -> None:
+        """Log one receipt per workspace_search lookup.
+
+        The service log otherwise shows only the requested arguments, so after a
+        call there is no way to tell a real filtered lookup from a silent
+        recency fallback, or a bounded corpus from an ungranted selector. Those
+        are exactly the fields an operator needs to correlate a call with the
+        retrieval that answered it.
+
+        Every path emits exactly one receipt — success, a failed lookup
+        (``status=error``), a cancelled one (``status=cancelled``), an empty
+        query (``status=invalid_query``) or a disabled retriever
+        (``status=unavailable``) — so "no receipt" unambiguously means the
+        bridge never handled the call.
+        The fields are also attached as ``extra={"workspace_search": ...}`` so
+        tests and log processors read typed values instead of the rendered
+        string (a missing value renders as ``None`` and would pass a substring
+        assertion).
+        """
+        # Keep user text and workspace paths out of the receipt, including its
+        # structured payload. Correlate with the existing request log instead.
+        fields: dict[str, Any] = {
+            f"{key}_count": len(value) if isinstance(value, list | tuple) else None
+            for key, value in filters.items()
+        }
+        fields.update(
+            {
+                "status": "error" if error is not None else status,
+                "backend": None,
+                "mode": None,
+                "selected_files": None,
+                "results": None,
+                "elapsed_ms": round(elapsed_ms, 1),
+            }
+        )
+        if error is not None:
+            fields["error"] = type(error).__name__
+        elif status is not None:
+            pass
+        elif isinstance(result, Mapping):
+            coverage = result.get("coverage")
+            coverage = coverage if isinstance(coverage, Mapping) else {}
+            fields["status"] = result.get("status") or "unknown"
+            fields["backend"] = result.get("backend")
+            fields["mode"] = coverage.get("mode")
+            fields["selected_files"] = coverage.get("selected_files")
+            fields["results"] = len(result.get("results") or [])
+        else:
+            fields["status"] = "ok"
+            fields["result_type"] = type(result).__name__
+        logger.info(
+            "workspace_search() include_paths_count=%s exclude_paths_count=%s "
+            "status=%s backend=%s mode=%s selected=%s results=%s elapsed=%.0fms",
+            fields.get("include_paths_count", 0),
+            fields.get("exclude_paths_count", 0),
+            fields["status"],
+            fields["backend"],
+            fields["mode"],
+            fields["selected_files"],
+            fields["results"],
+            elapsed_ms,
+            extra={"workspace_search": fields},
+        )
+
+    @staticmethod
+    def _clamp(value: float, limit: float) -> float:
+        return max(-limit, min(limit, value))
+
+    async def _handle_body_call(self, name: str, arguments: dict) -> dict:
+        """Route body_* tools to the configured body adapter.
+
+        Direct, low-latency path by design: motion goals (especially
+        body_stop) must not round-trip through subagent dispatch. Numeric
+        inputs are clamped to conservative envelopes here so a confused
+        model cannot request a 500 m climb; the autopilot's own failsafes
+        and geofence remain the final safety authority.
+        """
+        adapter = self.body_adapter
+        if adapter is None:
+            return {
+                "error": (
+                    "No body is connected to this session, so there is nothing to move."
+                )
+            }
+
+        async def _call(awaitable: Awaitable[_T]) -> _T:
+            return await asyncio.wait_for(awaitable, timeout=self.body_call_timeout_s)
+
+        try:
+            await _call(adapter.ensure_connected())
+        except asyncio.TimeoutError:
+            logger.error(
+                "Body adapter connect timed out after %.1fs",
+                self.body_call_timeout_s,
+            )
+            return {"error": "Could not reach the body before the timeout."}
+        except Exception as e:
+            logger.error("Body adapter connect failed: %s", e)
+            return {"error": f"Could not reach the body: {e}"}
+
+        caps = adapter.capabilities
+        try:
+            if name == "body_status":
+                return {
+                    "status": "ok",
+                    "telemetry": adapter.telemetry(),
+                    "characteristics": adapter.characteristics(),
+                }
+            if name == "body_stop" and "move" in caps:
+                return await _call(adapter.stop())
+            if name == "body_return_home" and "move" in caps:
+                return await _call(adapter.return_home())
+            if name == "body_takeoff" and "altitude" in caps:
+                if adapter.telemetry().get("in_air") is True:
+                    return {
+                        "error": (
+                            "Already in the air; refuse takeoff. "
+                            "Use body_move, body_goto, or body_land."
+                        )
+                    }
+                altitude = float(arguments.get("altitude_m", 2.5))
+                altitude = max(1.0, min(self.body_max_altitude_m, altitude))
+                return await _call(adapter.takeoff(altitude))
+            if name == "body_land" and "altitude" in caps:
+                return await _call(adapter.land())
+            if name == "body_move" and "move" in caps:
+                forward = self._clamp(
+                    float(arguments.get("forward_m", 0.0)), self.body_max_move_m
+                )
+                right = self._clamp(
+                    float(arguments.get("right_m", 0.0)), self.body_max_move_m
+                )
+                up = self._clamp(
+                    float(arguments.get("up_m", 0.0)), self.body_max_altitude_m
+                )
+                raw_position = adapter.telemetry().get("position")
+                position = raw_position if isinstance(raw_position, dict) else {}
+                current_altitude = position.get("relative_altitude_m")
+                if current_altitude is None:
+                    # Without a relative-altitude fix the absolute ceiling
+                    # cannot be enforced. Climbing is fail-closed; descent
+                    # and level flight still go through (clamped up <= 0).
+                    if up > 0:
+                        return {
+                            "error": (
+                                "Cannot climb: current altitude unknown. "
+                                "Refuse to exceed the altitude ceiling without telemetry."
+                            )
+                        }
+                else:
+                    # Floor at 0 m so "descend" on the ground is a no-op, not
+                    # a forced climb to the old 1 m takeoff floor.
+                    target_altitude = max(
+                        0.0,
+                        min(self.body_max_altitude_m, float(current_altitude) + up),
+                    )
+                    up = target_altitude - float(current_altitude)
+                return await _call(adapter.move(forward, right, up))
+            if name == "body_goto" and "move" in caps:
+                lat = float(arguments["latitude_deg"])
+                lon = float(arguments["longitude_deg"])
+                altitude_arg = arguments.get("altitude_m")
+                goto_alt: float | None = None
+                if altitude_arg is not None:
+                    goto_alt = max(
+                        1.0, min(self.body_max_altitude_m, float(altitude_arg))
+                    )
+                return await _call(adapter.goto(lat, lon, goto_alt))
+            if name == "body_turn" and "rotate" in caps:
+                yaw = self._clamp(float(arguments.get("yaw_deg", 0.0)), 180.0)
+                return await _call(adapter.turn(yaw))
+            if name == "body_interact" and "interact" in caps:
+                return await _call(adapter.interact())
+        except (KeyError, TypeError, ValueError) as e:
+            return {"error": f"Invalid arguments for {name}: {e}"}
+        except asyncio.TimeoutError:
+            logger.error(
+                "Body call %s timed out after %.1fs",
+                name,
+                self.body_call_timeout_s,
+            )
+            return {"error": f"{name} timed out before the body responded."}
+        except Exception as e:  # noqa: BLE001 - report body errors to the model
+            logger.error("Body call %s failed: %s", name, e)
+            return {"error": f"{name} failed: {e}"}
+
+        return {
+            "error": (
+                f"{name} is not available on this body "
+                f"(capabilities: {sorted(caps) or 'none'})."
+            )
+        }

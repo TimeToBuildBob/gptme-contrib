@@ -31,12 +31,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .core import build_repo_map, format_repo_map
+from .core import _SOURCE_EXTENSIONS, build_repo_map, format_repo_map
 
 DEFAULT_OUTPUT_FILE = ".gptme-codegraph-map.json"
 DEFAULT_STALE_DAYS = 1
 ARTIFACT_VERSION = 2
-SOURCE_PATTERNS = ("*.py", "*.ts", "*.tsx", "*.js", "*.rs")
+# Derived from the builder's own extension list (``core._LANG_MAP``) so the
+# cache fingerprint can never cover a narrower set than ``build_repo_map``
+# consumes: a hand-maintained subset silently skipped .go/.java/.cs/.rb/.c/...
+# and left a stale outline cached for them.
+SOURCE_PATTERNS: tuple[str, ...] = tuple(f"*{ext}" for ext in _SOURCE_EXTENSIONS)
 
 # Stat-fingerprint cache: avoids re-running tree-sitter when source is unchanged.
 # Located outside the repo so it never shows up in git status / committed artifacts.
@@ -92,6 +96,14 @@ def _tracked_source_files(directory: Path) -> tuple[list[Path], Path] | None:
                 "ls-files",
                 "-z",
                 "--full-name",
+                # The builder (``core._iter_source_files``) consumes untracked
+                # files too, so the cache fingerprint must cover exactly the
+                # same set: otherwise adding an untracked source leaves the
+                # cached outline missing it, and editing one never invalidates
+                # the cache.
+                "--cached",
+                "--others",
+                "--exclude-standard",
                 "--",
                 *SOURCE_PATTERNS,
             ],
@@ -104,13 +116,19 @@ def _tracked_source_files(directory: Path) -> tuple[list[Path], Path] | None:
         return None
 
     files: list[Path] = []
-    for rel_path in result.stdout.decode("utf-8", errors="ignore").split("\0"):
-        if not rel_path:
+    seen: set[Path] = set()
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
             continue
-        path = repo_root / rel_path
-        if path.is_file():
-            files.append(path)
-    return files, repo_root
+        # Raw bytes: os.fsdecode maps a name that is not valid in the
+        # filesystem encoding the way ``core._iter_source_files`` does, so the
+        # cache and the builder resolve the same path.
+        path = repo_root / os.fsdecode(raw)
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        files.append(path)
+    return sorted(files), repo_root
 
 
 def _source_digest(directory: Path) -> tuple[str | None, int]:
@@ -125,7 +143,8 @@ def _source_digest(directory: Path) -> tuple[str | None, int]:
     for path in tracked:
         try:
             rel_path = path.relative_to(repo_root).as_posix()
-            digest.update(rel_path.encode("utf-8"))
+            # fsencode round-trips names that are not valid UTF-8.
+            digest.update(os.fsencode(rel_path))
             digest.update(b"\0")
             digest.update(path.read_bytes())
             digest.update(b"\0")
@@ -136,7 +155,9 @@ def _source_digest(directory: Path) -> tuple[str | None, int]:
     return digest.hexdigest(), count
 
 
-def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
+def _stat_fingerprint(
+    directory: Path, *, taken_at: float | None = None
+) -> tuple[str | None, int]:
     """Return a stat-only fingerprint of tracked source files + file count.
 
     Uses (relative_path, mtime_ns, size) tuples — no file content reads.
@@ -155,18 +176,44 @@ def _stat_fingerprint(directory: Path) -> tuple[str | None, int]:
     for path in tracked:
         try:
             stat_info = path.stat()
+            if (
+                taken_at is not None
+                and _RACY_WINDOW_S > 0
+                and stat_info.st_mtime >= taken_at - _RACY_WINDOW_S
+            ):
+                return (
+                    None,
+                    0,
+                )  # verdict uses the exact stat included in the fingerprint
             rel_path = path.relative_to(repo_root).as_posix()
             # Canonicalise: path + mtime_ns + size — no content read.
             fingerprint_line = (
                 f"{rel_path}\0{stat_info.st_mtime_ns}\0{stat_info.st_size}"
             )
-            digest.update(fingerprint_line.encode("utf-8"))
+            digest.update(os.fsencode(fingerprint_line))
             digest.update(b"\0")
             count += 1
         except OSError:
             return None, 0
 
     return digest.hexdigest(), count
+
+
+#: Source files are edited in place or by atomic replace, so (mtime_ns, size) can
+#: stay the same across a same-size edit that lands in the same timestamp tick as
+#: the previous write. Like git's "racily clean" rule, a map is not cached while
+#: any tracked file's mtime is within this window of (or after) the moment its
+#: fingerprint was taken: that file may be rewritten again in the same tick.
+#: A later hit has the same fingerprint, so the same (mtime_ns, size) for every
+#: file, and the verdict cannot change; deciding it once at write time keeps the
+#: hit path to a single ``git ls-files``. Entries carry ``_stat_taken_at`` to
+#: mark that they were written under this rule.
+_RACY_WINDOW_S = 2.0
+
+
+def _written_under_racy_rule(entry: dict[str, object]) -> bool:
+    """False for entries cached before the racily-clean rule; they miss once."""
+    return _RACY_WINDOW_S <= 0 or isinstance(entry.get("_stat_taken_at"), int | float)
 
 
 def _repo_cache_key(directory: Path) -> str:
@@ -232,8 +279,9 @@ def generate_map(
     # mtime values).
     stat_fp: str | None = None
     cache_key: str | None = None
+    stat_taken_at = time.time()
     if use_cache:
-        stat_fp, _ = _stat_fingerprint(directory)
+        stat_fp, _ = _stat_fingerprint(directory, taken_at=stat_taken_at)
         if stat_fp is not None:
             cache_key = _repo_cache_key(directory)
             cached = _read_cache(cache_key)
@@ -242,6 +290,7 @@ def generate_map(
                 and cached.get("_stat_fingerprint") == stat_fp
                 and cached.get("max_files") == max_files
                 and cached.get("max_symbols_per_file") == max_symbols_per_file
+                and _written_under_racy_rule(cached)
             ):
                 # Cache hit: stat fingerprint and generation parameters matched.
                 # Return cached tree-sitter result + metadata, with a refreshed
@@ -258,6 +307,9 @@ def generate_map(
                 return {
                     **{k: v for k, v in cached.items() if not k.startswith("_")},
                     "generated": datetime.now(timezone.utc).isoformat(),
+                    # A commit leaves source mtimes alone, so the fingerprint can
+                    # match after HEAD moved; report the current commit.
+                    "git_sha": _git_sha(directory),
                 }
 
     # Slow path: full content digest + tree-sitter build.
@@ -295,7 +347,11 @@ def generate_map(
         try:
             _write_cache(
                 cache_key,
-                {**result, "_stat_fingerprint": stat_fp},
+                {
+                    **result,
+                    "_stat_fingerprint": stat_fp,
+                    "_stat_taken_at": stat_taken_at,
+                },
             )
         except OSError:
             pass  # cache write is optional; caller still gets the computed result
@@ -428,7 +484,10 @@ def cmd_refresh(args: argparse.Namespace) -> int:
         output=args.output,
         stale_after_days=args.stale_after_days,
     )
-    if cmd_check(check_args) == 0 and not args.force:
+    if args.force:
+        print("Forced regeneration (--force), regenerating...")
+        return cmd_generate(args)
+    if cmd_check(check_args) == 0:
         print("Map is fresh, no refresh needed (use --force to override)")
         return 0
 

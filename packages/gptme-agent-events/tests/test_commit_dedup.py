@@ -1,0 +1,676 @@
+"""One commit is reported once, whichever source arrives first (gptme/gptme-contrib#2547)."""
+
+from __future__ import annotations
+
+import hashlib
+
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+
+from gptme_agent_events import Follower
+from gptme_agent_events.event import AgentEvent
+from gptme_agent_events.gitwatch import GitWatcher
+
+NOW = 1_794_484_800.0  # 2026-11-12T12:00:00Z
+
+ENV = {
+    **os.environ,
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_DEFAULT_HASH": "sha1",
+    "GIT_AUTHOR_NAME": "t",
+    "GIT_AUTHOR_EMAIL": "t@example.com",
+    "GIT_COMMITTER_NAME": "t",
+    "GIT_COMMITTER_EMAIL": "t@example.com",
+}
+
+
+class Clock:
+    def __init__(self, t: float = NOW) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="milliseconds")
+
+
+def git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def commit(repo: Path, msg: str, session: str | None = None) -> str:
+    (repo / "f.txt").write_text(msg)
+    git("add", "f.txt", cwd=repo)
+    body = msg + (f"\n\nGit-Session-Id: {session}" if session else "")
+    git("commit", "-q", "-m", body, cwd=repo)
+    return git("rev-parse", "HEAD", cwd=repo)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git("init", "-q", "-b", "main", cwd=r)
+    remote = tmp_path / "remote.git"
+    git("init", "-q", "--bare", str(remote), cwd=tmp_path)
+    git("remote", "add", "origin", str(remote), cwd=r)
+    return r.resolve()
+
+
+def test_ambiguous_commit_prefix_does_not_hide_distinct_commit(repo):
+    """An ambiguous shell abbreviation is not proof of commit identity."""
+    tree = git("mktree", cwd=repo)
+    seen: dict[str, tuple[str, bytes]] = {}
+    for i in range(100_000):
+        body = (
+            f"tree {tree}\nauthor t <t@example.com> 100 +0000\n"
+            f"committer t <t@example.com> 100 +0000\n\ncollision {i}\n"
+        ).encode()
+        sha = hashlib.sha1(f"commit {len(body)}\0".encode() + body).hexdigest()
+        prefix = sha[:7]
+        if prefix in seen:
+            other_sha, other_body = seen[prefix]
+            for data in (other_body, body):
+                subprocess.run(
+                    ["git", "hash-object", "-w", "-t", "commit", "--stdin"],
+                    input=data,
+                    cwd=repo,
+                    env=ENV,
+                    check=True,
+                    capture_output=True,
+                )
+            break
+        seen[prefix] = (sha, body)
+    else:
+        pytest.fail("deterministic collision search exhausted")
+
+    assert git("rev-parse", "--verify", f"{sha}^{{commit}}", cwd=repo) == sha
+    assert git("rev-parse", "--verify", f"{other_sha}^{{commit}}", cwd=repo) == other_sha
+    ambiguous = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{prefix}^{{commit}}"],
+        cwd=repo,
+        env=ENV,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+    assert ambiguous.returncode != 0
+
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+
+    def event(value):
+        return AgentEvent(
+            kind="commit",
+            ts=iso(NOW),
+            harness="claude-code",
+            session="s",
+            detail={"dir": str(repo), "sha": value},
+        )
+
+    events = follower._with_git([event(prefix)], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    events += follower._with_git([event(sha), event(other_sha)], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    assert [e.detail["sha"] for e in events] == [prefix, sha, other_sha]
+
+
+def _write_collision_pair(repo) -> tuple[str, str]:
+    """Write two distinct commits sharing a 7-hex prefix; return (sha, other_sha)."""
+    tree = git("mktree", cwd=repo)
+    seen: dict[str, tuple[str, bytes]] = {}
+    for i in range(100_000):
+        body = (
+            f"tree {tree}\nauthor t <t@example.com> 100 +0000\n"
+            f"committer t <t@example.com> 100 +0000\n\ncollision {i}\n"
+        ).encode()
+        sha = hashlib.sha1(f"commit {len(body)}\0".encode() + body).hexdigest()
+        prefix = sha[:7]
+        if prefix in seen:
+            other_sha, other_body = seen[prefix]
+            for data in (other_body, body):
+                subprocess.run(
+                    ["git", "hash-object", "-w", "-t", "commit", "--stdin"],
+                    input=data,
+                    cwd=repo,
+                    env=ENV,
+                    check=True,
+                    capture_output=True,
+                )
+            return sha, other_sha
+        seen[prefix] = (sha, body)
+    pytest.fail("deterministic collision search exhausted")
+
+
+def test_pairing_survives_ambiguous_shell_prefix(repo):
+    """An ambiguous shell abbreviation still pairs with the reflog event it
+    names: the reflog sha is authoritative, a prefix of it is sound evidence."""
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    base = git("rev-parse", "HEAD", cwd=repo)
+    sha, other_sha = _write_collision_pair(repo)
+    prefix = sha[:7]
+    assert prefix == other_sha[:7]
+    # A reflog entry for the collision commit, with the watcher's own clock so
+    # the registration-time filter keeps it.
+    reflog = repo / ".git" / "logs" / "HEAD"
+    reflog.write_text(f"{base} {sha} t <t@example.com> {int(NOW)} +0000\tcommit: collision\n")
+
+    now = [100.0]
+    watcher = GitWatcher(clock=lambda: NOW)
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": prefix},
+    )
+    events = follower._with_git([shell], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [(e.session, e.detail.get("sha")) for e in commits]
+    assert commits[0].session == "s"
+
+
+def test_pairing_survives_unresolvable_reflog_sha(repo):
+    """An unresolvable reflog sha (transient git failure) still pairs with the
+    shell event that names the same commit by prefix."""
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    base = git("rev-parse", "HEAD", cwd=repo)
+    # 40 hex chars that git cannot resolve: the object does not exist.
+    missing = ("deadbeefcafe" * 3 + "dead")[:40]
+    reflog = repo / ".git" / "logs" / "HEAD"
+    reflog.write_text(f"{base} {missing} t <t@example.com> {int(NOW)} +0000\tcommit: missing\n")
+
+    now = [100.0]
+    watcher = GitWatcher(clock=lambda: NOW)
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    shell = AgentEvent(
+        kind="commit",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": missing[:7]},
+    )
+    events = follower._with_git([shell], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [(e.session, e.detail.get("sha")) for e in commits]
+    assert commits[0].session == "s"
+
+
+def test_duplicate_shell_commits_in_same_batch_are_emitted_once(repo):
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "one commit")
+    (repo / ".git" / "logs" / "HEAD").write_bytes(b"")
+    events = follower._with_git(
+        [
+            AgentEvent(
+                kind="commit",
+                ts=iso(NOW),
+                harness="claude-code",
+                session="s",
+                detail={"dir": str(repo), "sha": value},
+            )
+            for value in (sha[:7], sha)
+        ],
+        False,
+    )
+    now[0] += 6
+    events += follower._with_git([], False)
+    assert len(events) == 1
+
+
+# -- R1-1 ---------------------------------------------------------------------
+
+
+def test_r1_5_commit_double_reported_when_tool_result_lags_reflog(repo):
+    """`git commit && git push` (or a slow post-commit/pre-push hook) writes the tool
+    result well after the reflog entry. The git event is flushed after 5s, then the
+    shell event, carrying the very same sha, is flushed too: two commit chimes."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "then push", None)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # git commit flushed, unmatched
+    now[0] += 20  # push / pre-push hook finishes, tool result arrives
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [
+        (e.session, e.detail.get("source"), e.detail.get("sha")) for e in commits
+    ]
+
+
+def test_r1_5b_shell_commit_flushed_without_reflog_not_repeated_when_reflog_lands(repo):
+    """A shell commit released after 5s with no reflog (core.logAllRefUpdates=false
+    or a late reflog) must count as reported: when the reflog entry for that same
+    sha shows up later, it is not a second landing."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "late reflog", None)
+    log = repo / ".git" / "logs" / "HEAD"
+    saved = log.read_bytes()
+    log.write_bytes(b"")  # the reflog entry is not visible yet
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events = f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from shell evidence alone
+    assert [e.session for e in events] == ["s"]
+    log.write_bytes(saved)
+    now[0] += 20
+    events += f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [
+        (e.session, e.detail.get("source"), e.detail.get("sha")) for e in commits
+    ]
+
+
+def test_r1_5c_reflog_commit_not_repeated_when_tool_result_lags_past_two_minutes(repo):
+    """Review finding on gptme/gptme-contrib#2371: a reflog commit flushed unmatched
+    stays reported when the shell evidence arrives minutes later (a slow push or a
+    pre-push hook running the full suite), not only within 120s."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "slow hook", None)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from the reflog alone
+    now[0] += 150
+    shell = AgentEvent(
+        kind="commit",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": sha[:7]},
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    commits = [e for e in events if e.kind == "commit"]
+    assert len(commits) == 1, [
+        (e.session, e.detail.get("source"), e.detail.get("sha")) for e in commits
+    ]
+
+
+# -- pushes -------------------------------------------------------------------
+
+
+def test_late_shell_push_not_reported_twice(repo):
+    """A push reflog flushed before the slow push's tool result is one landing."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    sha = commit(repo, "slow push", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)  # released from the reflog alone
+    now[0] += 150  # pre-push hook still running
+    shell = AgentEvent(
+        kind="push",
+        ts="2099-01-01T00:00:00+00:00",
+        harness="claude-code",
+        session="s",
+        tool="Bash",
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
+    )
+    events += f._with_git([shell], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    pushes = [e for e in events if e.kind == "push"]
+    assert len(pushes) == 1, [
+        (e.session, e.detail.get("source"), e.detail.get("sha")) for e in pushes
+    ]
+
+
+def test_commit_and_push_of_one_sha_are_distinct_landings(repo):
+    """Dedupe is keyed by kind: a commit and its push are both reported."""
+    now = [100.0]
+    w = GitWatcher()
+    w.watch(str(repo))
+    f = Follower([], git=w, clock=lambda: now[0])
+    commit(repo, "both", None)
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = f._with_git([], False)
+    now[0] += 6
+    events += f._with_git([], False)
+    kinds = [e.kind for e in events]
+    assert kinds.count("commit") == 1
+    assert kinds.count("push") == 1
+
+
+@pytest.mark.parametrize("same_batch", [True, False])
+def test_distinct_push_refs_with_same_tip_are_preserved(repo, tmp_path, same_batch):
+    """One tip pushed to two branches and two remotes is three landings."""
+    other = tmp_path / "other.git"
+    git("init", "-q", "--bare", str(other), cwd=tmp_path)
+    git("remote", "add", "upstream", str(other), cwd=repo)
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "shared tip")
+    events = []
+    for remote, branch in [("origin", "main"), ("origin", "release"), ("upstream", "main")]:
+        git("push", "-q", remote, f"HEAD:{branch}", cwd=repo)
+        if not same_batch:
+            events += follower._with_git([], True)
+            now[0] += 6
+            events += follower._with_git([], True)
+    events += follower._with_git([], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert sorted(e.detail["ref"] for e in events if e.kind == "push") == [
+        "origin/main",
+        "origin/release",
+        "upstream/main",
+    ]
+
+
+def test_shell_push_receipt_consumed_by_only_one_reflog(repo):
+    """A shell-first push may suppress one reflog, never every push of its tip."""
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
+    )
+    events = follower._with_git([shell], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    for branch in ["main", "release"]:
+        git("push", "-q", "origin", f"HEAD:{branch}", cwd=repo)
+        events += follower._with_git([], True)
+        now[0] += 6
+        events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 2
+
+
+def test_paired_push_does_not_hide_later_push_of_same_tip(repo):
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    git("push", "-q", "origin", "HEAD:main", cwd=repo)
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
+    )
+    events = follower._with_git([shell], True)
+    git("push", "-q", "origin", "HEAD:release", cwd=repo)
+    shell.detail["ref"] = "origin/release"
+    events += follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 2
+
+
+def test_reflog_push_receipt_consumed_by_only_one_shell(repo):
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    sha = commit(repo, "shared tip")
+    git("push", "-q", "origin", "main", cwd=repo)
+    events = follower._with_git([], False)
+    now[0] += 6
+    events += follower._with_git([], False)
+    for _ in range(2):
+        shell = AgentEvent(
+            kind="push",
+            ts=iso(NOW),
+            harness="claude-code",
+            session="s",
+            detail={"dir": str(repo), "sha": sha[:7], "ref": "origin/main"},
+        )
+        events += follower._with_git([shell], False)
+        now[0] += 6
+        events += follower._with_git([], False)
+    assert len([e for e in events if e.kind == "push"]) == 2
+
+
+@pytest.mark.parametrize("shell_first", [True, False])
+@pytest.mark.parametrize("delay", [0, 20])
+def test_push_to_untracked_url_does_not_consume_named_remote_push(
+    repo, tmp_path, shell_first, delay
+):
+    """The same tip sent to a URL and origin is two pushes, in either order."""
+    from gptme_agent_events.extractors import landing_detail
+
+    other = tmp_path / "url.git"
+    git("init", "-q", "--bare", str(other), cwd=tmp_path)
+    now = [100.0]
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("push", "-q", str(other), "main", cwd=repo)
+    # Ignore the initial pushes, so both later updates print a range.
+    watcher.poll()
+    commit(repo, "shared tip")
+
+    def shell_push():
+        output = subprocess.run(
+            ["git", "push", str(other), "HEAD:main"],
+            cwd=repo,
+            env=ENV,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stderr
+        return AgentEvent(
+            kind="push",
+            ts=iso(NOW),
+            harness="claude-code",
+            session="s",
+            detail=landing_detail("push", f"git push {other} HEAD:main", str(repo), output),
+        )
+
+    events = []
+    if shell_first:
+        events += follower._with_git([shell_push()], True)
+    else:
+        git("push", "-q", "origin", "main", cwd=repo)
+        events += follower._with_git([], True)
+    now[0] += delay
+    events += follower._with_git([], True)
+    if shell_first:
+        git("push", "-q", "origin", "main", cwd=repo)
+        events += follower._with_git([], True)
+    else:
+        events += follower._with_git([shell_push()], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    pushes = [e for e in events if e.kind == "push"]
+    assert len(pushes) == 2, [(e.detail, e.session) for e in pushes]
+
+
+@pytest.mark.parametrize("shell_first", [True, False])
+def test_real_push_output_pairs_with_late_reflog_for_same_destination(repo, shell_first):
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert shell.detail["ref"] == "origin/main"
+    log = repo / ".git/logs/refs/remotes/origin/main"
+    saved = log.read_bytes()
+    if shell_first:
+        log.write_bytes(b"")
+    events = follower._with_git([shell] if shell_first else [], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    now[0] += 150
+    if shell_first:
+        log.write_bytes(saved)
+    events += follower._with_git([] if shell_first else [shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1
+
+
+def test_fast_push_to_ambiguous_destination_reported_once(repo):
+    """A destination no single remote names still pairs by proximity, as before #3204."""
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    # Same URL as origin: git's printed destination maps to two remotes.
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    events = follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1
+
+
+def test_late_reflog_for_ambiguous_destination_reported_once(repo, monkeypatch):
+    """The shell push is emitted alone after 5 s; its reflog turns up later.
+
+    The shell event carries no single ref, but its candidate refs let the late
+    reflog consume its receipt instead of being reported a second time.
+    """
+    from gptme_agent_events.extractors import landing_detail
+
+    commit(repo, "base")
+    git("push", "-q", "origin", "main", cwd=repo)
+    git("remote", "add", "mirror", git("remote", "get-url", "origin", cwd=repo), cwd=repo)
+    watcher = GitWatcher()
+    watcher.watch(str(repo))
+    watcher.poll()
+    commit(repo, "next")
+    output = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=repo,
+        env=ENV,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    shell = AgentEvent(
+        kind="push",
+        ts=iso(NOW),
+        harness="claude-code",
+        session="s",
+        detail=landing_detail("push", "git push origin main", str(repo), output),
+    )
+    assert "ref" not in shell.detail
+    assert shell.detail["refs"] == "mirror/main origin/main"
+    real_poll = watcher.poll
+    hold = [True]
+    monkeypatch.setattr(watcher, "poll", lambda **k: [] if hold[0] else real_poll(**k))
+    now = [100.0]
+    follower = Follower([], git=watcher, clock=lambda: now[0])
+    events = follower._with_git([shell], True)
+    now[0] += 6
+    events += follower._with_git([], True)  # shell flushed alone
+    hold[0] = False
+    now[0] += 1
+    events += follower._with_git([], True)  # the reflog lands late
+    now[0] += 6
+    events += follower._with_git([], True)
+    assert len([e for e in events if e.kind == "push"]) == 1

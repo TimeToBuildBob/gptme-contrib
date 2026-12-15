@@ -1,0 +1,344 @@
+"""Gateway mode: one gptme-voice process serving browser calls for many instances.
+
+gptme-cloud runs gptme-voice as a shared ``voice-gateway`` next to its
+instances (design: gptme-cloud ``docs/REALTIME_VOICE_GATEWAY.md``). The browser
+opens ``/voice?ticket=<code>``. The gateway trades the single-use ticket at the
+configured redeem endpoint for the call's instance URL, a conversation-bound
+instance token and the conversation id. Nothing about the call comes from the
+browser's query string.
+
+Enabled by ``GPTME_VOICE_GATEWAY_REDEEM_URL`` plus ``GPTME_VOICE_GATEWAY_TOKEN``
+(the service token the redeem endpoint expects).
+
+Billing: with ``GPTME_VOICE_GATEWAY_USAGE_URL`` set, every finished reply's
+provider usage is POSTed there (see :class:`UsageReporter`), and the redeem
+response must name the call (``callId``) the usage is billed to. The gateway
+holds no billing credentials; the receiver prices and settles the usage.
+
+One process serves many tenants, so a gateway call uses none of this process's
+own state: no workspace prompt, digest, call history, resume or handoff, no
+local lookups, body or search tools, and no call record. Lookups run as steps of
+the bound conversation, on the instance.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import urllib.parse
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+# The instance counts each admitted request as activity (keep-awake). The
+# design pairs this with a 180 s recency window in the instance reconciler.
+HEARTBEAT_SECONDS = 30.0
+REDEEM_TIMEOUT_SECONDS = 5.0
+# The instance says the call may no longer touch the conversation.
+_REVOKED_STATUSES = frozenset({401, 403, 404})
+
+USAGE_TIMEOUT_SECONDS = 5.0
+USAGE_ATTEMPTS = 3
+# Replies in a row whose usage could not be reported before the call ends:
+# a billing outage must not turn into free calls.
+MAX_UNREPORTED_REPLIES = 3
+# How long call teardown waits for the last replies' usage to be reported.
+USAGE_FLUSH_SECONDS = 10.0
+# Billing said no (balance or daily cap exhausted).
+REASON_CREDITS = "credits_exhausted"
+REASON_BILLING_UNAVAILABLE = "billing_unavailable"
+
+
+class TicketRejected(Exception):
+    """The ticket could not be redeemed; the call must not start."""
+
+
+@dataclass(frozen=True)
+class GatewayCall:
+    """What a redeemed ticket grants: one conversation on one instance."""
+
+    server_url: str
+    token: str
+    conversation_id: str
+    # Opaque id the usage reports are billed to; required with a usage URL.
+    call_id: str | None = None
+
+    def __repr__(self) -> str:  # never log the token
+        return (
+            f"GatewayCall(server_url={self.server_url!r}, "
+            f"conversation_id={self.conversation_id!r}, call_id={self.call_id!r})"
+        )
+
+
+def _required_str(data: dict[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise TicketRejected(f"redeem response has no {key}")
+    return value.strip()
+
+
+async def redeem_ticket(
+    redeem_url: str,
+    service_token: str,
+    ticket: str,
+    *,
+    require_call_id: bool = False,
+    client: httpx.AsyncClient | None = None,
+) -> GatewayCall:
+    """Trade a single-use *ticket* for the call's instance credentials.
+
+    Expects ``{"instanceUrl", "instanceToken", "conversationId"}``, plus
+    ``callId`` when *require_call_id* (usage reporting is on: a call nobody
+    can be billed for must not start). Raises :class:`TicketRejected` on any
+    failure: there is no fallback.
+    """
+    if not ticket:
+        raise TicketRejected("no ticket")
+
+    async def _post(c: httpx.AsyncClient) -> httpx.Response:
+        return await c.post(
+            redeem_url,
+            json={"ticket": ticket},
+            headers={"Authorization": f"Bearer {service_token}"},
+        )
+
+    try:
+        if client is None:
+            async with httpx.AsyncClient(timeout=REDEEM_TIMEOUT_SECONDS) as own:
+                resp = await _post(own)
+        else:
+            resp = await _post(client)
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise TicketRejected(f"redeem failed: {type(exc).__name__}") from exc
+    if not isinstance(data, dict):
+        raise TicketRejected("redeem response is not an object")
+
+    server_url = _required_str(data, "instanceUrl")
+    scheme = urllib.parse.urlsplit(server_url).scheme
+    if scheme not in ("http", "https"):
+        raise TicketRejected("instanceUrl is not http(s)")
+    return GatewayCall(
+        server_url=server_url,
+        token=_required_str(data, "instanceToken"),
+        conversation_id=_required_str(data, "conversationId"),
+        call_id=(
+            _required_str(data, "callId")
+            if require_call_id
+            else (data.get("callId") if isinstance(data.get("callId"), str) else None)
+        ),
+    )
+
+
+async def heartbeat(
+    call: GatewayCall,
+    on_revoked: Callable[[], Awaitable[None]],
+    *,
+    interval: float = HEARTBEAT_SECONDS,
+    client: httpx.AsyncClient | None = None,
+) -> None:
+    """Read the bound conversation every *interval* seconds while the call runs.
+
+    Keeps the instance awake through silence. A 401/403/404 means access was
+    revoked (membership, subscription, deleted conversation): *on_revoked* ends
+    the call. Other failures are transient (the instance may be restarting)
+    and the loop keeps going. Run as a task and cancel it when the call ends.
+    """
+    url = (
+        f"{call.server_url.rstrip('/')}/api/v2/conversations/"
+        f"{urllib.parse.quote(call.conversation_id, safe='')}"
+    )
+    headers = {"Authorization": f"Bearer {call.token}"}
+
+    async def _loop(c: httpx.AsyncClient) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                resp = await c.get(url, headers=headers)
+            except httpx.HTTPError as exc:
+                logger.warning("Gateway heartbeat failed: %s", type(exc).__name__)
+                continue
+            if resp.status_code in _REVOKED_STATUSES:
+                logger.info(
+                    "Gateway heartbeat: instance answered %d, ending the call",
+                    resp.status_code,
+                )
+                await on_revoked()
+                return
+
+    if client is None:
+        async with httpx.AsyncClient(timeout=REDEEM_TIMEOUT_SECONDS) as own:
+            await _loop(own)
+    else:
+        await _loop(client)
+
+
+def _count(details: object, key: str) -> int:
+    value = details.get(key) if isinstance(details, dict) else None
+    # bool is an int subclass; a provider sending true is not a token count.
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def usage_counts(usage: dict[str, Any]) -> dict[str, int]:
+    """Token counts from a realtime ``response.done`` usage object.
+
+    Audio and text are priced differently, so they are reported separately;
+    providers that only send totals still report ``input_tokens`` and
+    ``output_tokens``. Missing or malformed fields count as 0.
+    """
+    inp = usage.get("input_token_details")
+    out = usage.get("output_token_details")
+    return {
+        "input_tokens": _count(usage, "input_tokens"),
+        "output_tokens": _count(usage, "output_tokens"),
+        "input_text_tokens": _count(inp, "text_tokens"),
+        "input_audio_tokens": _count(inp, "audio_tokens"),
+        "input_cached_tokens": _count(inp, "cached_tokens"),
+        "output_text_tokens": _count(out, "text_tokens"),
+        "output_audio_tokens": _count(out, "audio_tokens"),
+    }
+
+
+class UsageReporter:
+    """Report each finished reply's provider usage, in order, off the audio path.
+
+    POSTs ``{callId, conversationId, provider, model, responseId, status,
+    usage}`` to *url* with the service token. ``responseId`` is stable across
+    retries, so the receiver can deduplicate. The receiver answers 402, or
+    2xx with ``{"continue": false}``, when the call must stop (balance or
+    daily cap exhausted): *on_end* is called with :data:`REASON_CREDITS`.
+    Overrun is bounded by the reply already given, as for chat. If
+    :data:`MAX_UNREPORTED_REPLIES` replies in a row cannot be reported,
+    *on_end* is called with :data:`REASON_BILLING_UNAVAILABLE`.
+    *on_end* is called at most once.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        service_token: str,
+        call: GatewayCall,
+        *,
+        provider: str,
+        model: str | None,
+        on_end: Callable[[str], Awaitable[None]],
+        client: httpx.AsyncClient | None = None,
+        retry_delay: float = 1.0,
+    ) -> None:
+        self._url = url
+        self._headers = {"Authorization": f"Bearer {service_token}"}
+        self._call = call
+        self._provider = provider
+        self._model = model
+        self._on_end = on_end
+        self._client = client
+        self._retry_delay = retry_delay
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._task: asyncio.Task[None] | None = None
+        self._ended = False
+        self._unreported = 0
+
+    def report(self, response: dict[str, Any]) -> None:
+        """Queue a finished response's usage (``on_response_usage`` callback)."""
+        usage = response.get("usage")
+        if not isinstance(usage, dict):
+            return
+        response_id = response.get("id")
+        self._queue.put_nowait(
+            {
+                "callId": self._call.call_id,
+                "conversationId": self._call.conversation_id,
+                "provider": self._provider,
+                "model": self._model,
+                "responseId": (
+                    response_id
+                    if isinstance(response_id, str) and response_id
+                    else f"gw-{uuid.uuid4().hex}"
+                ),
+                "status": response.get("status"),
+                "usage": usage_counts(usage),
+            }
+        )
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    async def aclose(self, timeout: float = USAGE_FLUSH_SECONDS) -> None:
+        """Report what is queued (bounded by *timeout*), then stop."""
+        if self._task is None:
+            return
+        self._queue.put_nowait(None)
+        try:
+            await asyncio.wait_for(asyncio.shield(self._task), timeout)
+        except asyncio.TimeoutError:
+            logger.error(
+                "Gateway usage: reports for call %s still unsent after %.0f s; "
+                "dropping them",
+                self._call.call_id,
+                timeout,
+            )
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        if self._client is None:
+            async with httpx.AsyncClient(timeout=USAGE_TIMEOUT_SECONDS) as own:
+                await self._drain(own)
+        else:
+            await self._drain(self._client)
+
+    async def _drain(self, client: httpx.AsyncClient) -> None:
+        while True:
+            payload = await self._queue.get()
+            if payload is None:
+                return
+            verdict = await self._post(client, payload)
+            if verdict is None:
+                self._unreported += 1
+                if self._unreported >= MAX_UNREPORTED_REPLIES:
+                    await self._end(REASON_BILLING_UNAVAILABLE)
+            else:
+                self._unreported = 0
+                if not verdict:
+                    await self._end(REASON_CREDITS)
+
+    async def _end(self, reason: str) -> None:
+        if self._ended:
+            return
+        self._ended = True
+        logger.info("Gateway usage: ending call %s (%s)", self._call.call_id, reason)
+        await self._on_end(reason)
+
+    async def _post(
+        self, client: httpx.AsyncClient, payload: dict[str, Any]
+    ) -> bool | None:
+        """True: carry on. False: stop the call. None: could not report."""
+        for attempt in range(USAGE_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(self._retry_delay * 2 ** (attempt - 1))
+            try:
+                resp = await client.post(self._url, json=payload, headers=self._headers)
+            except httpx.HTTPError as exc:
+                logger.warning("Gateway usage report failed: %s", type(exc).__name__)
+                continue
+            if resp.status_code == 402:
+                return False
+            if resp.is_success:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                return not (isinstance(data, dict) and data.get("continue") is False)
+            if resp.status_code < 500 and resp.status_code != 429:
+                # Not transient: retrying the same report cannot succeed.
+                logger.error("Gateway usage report rejected: %d", resp.status_code)
+                return None
+            logger.warning("Gateway usage report failed: %d", resp.status_code)
+        return None

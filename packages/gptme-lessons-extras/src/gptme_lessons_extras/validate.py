@@ -24,6 +24,7 @@ from typing import List, Tuple
 
 import click
 import yaml
+from gptme_agent_utils.frontmatter import split_frontmatter
 
 # Configuration
 TARGET_LENGTH = 100  # lines (soft target for primary lessons)
@@ -31,6 +32,28 @@ COMPANION_DIR = Path("knowledge/lessons")
 VALID_TARGET_GRADE_FIELDS = frozenset(
     {"trajectory_grade", "productivity", "alignment", "harm"}
 )
+
+
+def _lesson_category(filepath: Path) -> Path:
+    """Return the lesson's category path relative to the lessons root.
+
+    Handles single-level and deeper nesting without relying on a global
+    LESSONS_DIR constant.
+
+    Examples::
+
+        /abs/path/lessons/monitoring/foo.md  → Path("monitoring")
+        /abs/path/lessons/foo/bar/foo.md     → Path("foo/bar")
+        lessons/monitoring/foo.md            → Path("monitoring")
+    """
+    parts = filepath.parts
+    # Find the rightmost "lessons" component not immediately preceded by "knowledge".
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i] == "lessons" and (i == 0 or parts[i - 1] != "knowledge"):
+            cat_parts = parts[i + 1 : -1]  # segments between "lessons" and the stem
+            return Path(*cat_parts) if cat_parts else Path(".")
+    # Fallback: immediate parent name (single-level category at minimum)
+    return Path(filepath.parent.name)
 
 
 class LessonValidator:
@@ -112,8 +135,7 @@ class LessonValidator:
         if not self.content.startswith("---"):
             return None
         try:
-            end_idx = self.content.index("---", 3)
-            frontmatter = yaml.safe_load(self.content[3:end_idx])
+            frontmatter = yaml.safe_load(split_frontmatter(self.content)[0])
         except (ValueError, yaml.YAMLError):
             return None
         if not isinstance(frontmatter, dict):
@@ -195,8 +217,8 @@ class LessonValidator:
         # Check frontmatter has required fields
         if self.content.startswith("---"):
             try:
-                end_idx = self.content.index("---", 3)
-                frontmatter = yaml.safe_load(self.content[3:end_idx])
+                frontmatter_text, body_text = split_frontmatter(self.content)
+                frontmatter = yaml.safe_load(frontmatter_text)
                 if not isinstance(frontmatter, dict):
                     self.errors.append("Frontmatter must be a mapping")
                     return
@@ -222,7 +244,7 @@ class LessonValidator:
             return
 
         # Check body is non-empty
-        body = self.content[end_idx + 3 :].strip()
+        body = body_text.strip()
         if not body:
             self.errors.append("SKILL.md body is empty")
 
@@ -271,12 +293,15 @@ class LessonValidator:
 
         try:
             # Extract frontmatter
-            end_idx = self.content.index("---", 3)
-            frontmatter_text = self.content[3:end_idx]
+            frontmatter_text, _ = split_frontmatter(self.content)
             frontmatter = yaml.safe_load(frontmatter_text)
 
             if frontmatter is None:
                 self.errors.append("Empty frontmatter")
+                return
+            # LX3: a list or scalar is not frontmatter; report instead of crashing
+            if not isinstance(frontmatter, dict):
+                self.errors.append("Frontmatter must be a mapping")
                 return
 
             # Only stable, write-once fields are allowed — see docstring above.
@@ -299,6 +324,15 @@ class LessonValidator:
                 # Structural categorisation (e.g. metadata.tags) — not a score,
                 # not operational state; safe to keep in frontmatter.
                 "metadata",
+                # Admission evidence — write-once provenance for *why* the lesson
+                # exists, not a score or operational state. Bob's
+                # scripts/lesson-admission-evidence-audit.py and
+                # validate_lesson_admission_evidence.py require one of these, so
+                # warning them away makes two validators give opposite advice.
+                "verified_by",
+                "human_reviewed",
+                "provenance",
+                "admission",
             }
             # Skill files use different frontmatter fields (name, description, license, etc.)
             extra_fields = set(frontmatter.keys()) - allowed_fields
@@ -492,7 +526,7 @@ class LessonValidator:
     def _check_detection_content(self):
         """Check Detection section has meaningful content."""
         detection_match = re.search(
-            r"^##\s+Detection\s*$(.+?)(?=^##|\Z)",
+            r"^##\s+Detection\s*$(.+?)(?=^##(?!#)|\Z)",
             self.content,
             re.MULTILINE | re.DOTALL | re.IGNORECASE,
         )
@@ -511,14 +545,63 @@ class LessonValidator:
         # companion linking or length on superseded files.
         if self.status == "archived":
             return
-        # Check if companion doc exists (search subdirectories too)
+        # Check if companion doc exists (search subdirectories too).
+        # Only count a match as *this* lesson's companion when it lives in the
+        # same category subdir — a match in a different category shares only the
+        # stem name, not the intent.  Falling back to an arbitrary cross-category
+        # match would send the author to the wrong document.
         companion_matches = list(COMPANION_DIR.rglob(f"{self.filepath.stem}.md"))
-        has_companion = len(companion_matches) > 0
+        lesson_cat = _lesson_category(self.filepath)
+        own_companion = next(
+            (
+                m
+                for m in companion_matches
+                # Use the full category-relative path, not just the leaf name, so
+                # nested categories (e.g. lessons/foo/bar/) and different categories
+                # that share a leaf name don't produce false matches.
+                if m.relative_to(COMPANION_DIR).parent == lesson_cat
+            ),
+            None,
+        )
 
-        # Check if linked in Related section (allow optional subdirectory component)
-        has_companion_link = bool(
+        # Check if linked in Related section (allow zero or more subdirectory components).
+        # Use finditer rather than search so ALL occurrences are captured — a prose
+        # mention of an existing cross-category companion earlier in the document must
+        # not suppress the dead-link error on a later Related-section link that points
+        # at a non-existent own-category path.
+        # Use [^\]/]+ (exclude "]" and "/") for path components so any valid filesystem
+        # name is matched, including those with spaces or non-ASCII characters.
+        # Excluding "]" is critical: without it, the regex greedily matches across the
+        # markdown link text/URL boundary — e.g. in "[knowledge/lessons/foo/bar.md](url)"
+        # the intermediate pattern [^/]+/ would match "bar.md](../../knowledge/" as a
+        # single component, producing a spurious path that does not exist on disk.
+        # Also exclude \n so the pattern does not greedily match across lines — without
+        # this, a lesson whose Related section has both "[knowledge/lessons/X/file.md](url)"
+        # and a nearby "gptme-contrib/lessons/X/file.md" reference can produce a
+        # spurious multi-line match that spans from the URL to the gptme-contrib line,
+        # resulting in a path like "knowledge/lessons/X/file.md)\n- ...gptme-contrib/X/file.md"
+        # which of course does not exist on disk.
+        _companion_link_matches = list(
+            re.finditer(
+                rf"(knowledge/lessons/(?:[^\]/\n]+/)*{re.escape(self.filepath.stem)}\.md)",
+                self.content,
+                re.IGNORECASE,
+            )
+        )
+        has_companion_link = bool(_companion_link_matches)
+        # A link is "live" only when ALL companion path mentions exist on disk.
+        # If any mention names a non-existent path it is a dead reference — even when
+        # earlier mentions happen to be valid (e.g. cross-category prose references).
+        linked_companion_exists = has_companion_link and all(
+            Path(m.group(1)).exists() for m in _companion_link_matches
+        )
+        # Is the own-category companion's exact path specifically mentioned?
+        # has_companion_link is True for ANY companion mention (cross-category too);
+        # this narrower flag checks only for the lesson's own companion path so the
+        # "exists but not linked" warning is not silenced by an unrelated mention.
+        own_companion_linked = own_companion is not None and bool(
             re.search(
-                rf"knowledge/lessons/(?:[^/]+/)?{re.escape(self.filepath.stem)}\.md",
+                re.escape(own_companion.as_posix()),
                 self.content,
                 re.IGNORECASE,
             )
@@ -530,18 +613,69 @@ class LessonValidator:
         body_start = len(self.content[:frontmatter_end].split("\n"))
         body_lines = len(lines) - body_start
 
-        # If lesson is long but no companion, suggest creating one
-        if body_lines > TARGET_LENGTH and not has_companion:
+        # Suggested companion path. When the companion already exists in the
+        # lesson's own category subdir, name its actual location so that any
+        # Related link written from this suggestion passes markdown-link checks.
+        # Otherwise mirror the full category path so the author creates the file
+        # in the right place from the start (including nested categories).
+        if own_companion is not None:
+            suggested_companion = own_companion.as_posix()
+        else:
+            target_dir = (
+                COMPANION_DIR if lesson_cat == Path(".") else COMPANION_DIR / lesson_cat
+            )
+            suggested_companion = (target_dir / f"{self.filepath.stem}.md").as_posix()
+
+        # If lesson is long but no own-category companion, suggest creating one.
+        if body_lines > TARGET_LENGTH and own_companion is None:
             self.warnings.append(
                 f"Primary lesson is {body_lines} lines (target: {TARGET_LENGTH}). "
-                f"Consider creating companion: knowledge/lessons/{self.filepath.stem}.md"
+                f"Consider creating companion: {suggested_companion}"
             )
 
-        # If companion exists but not linked, warn
-        if has_companion and not has_companion_link:
+        # If lesson links a companion that does not exist, that is a dead reference.
+        # Verified against ALL matched paths — a companion in a different category
+        # does not make a stale or flat link live.
+        # Note: the dead link may use a flat path while the canonical location is
+        # category-prefixed — remind the author to update the link too.
+        if has_companion_link and not linked_companion_exists:
+            dead_paths = [
+                m.group(1)
+                for m in _companion_link_matches
+                if not Path(m.group(1)).exists()
+            ]
+            if own_companion is not None and own_companion_linked:
+                # Own companion IS correctly linked — the dead reference is a different
+                # mention (e.g. a prose cross-category reference). Report only the dead
+                # path(s) so the author knows what to remove or fix.
+                dead_list = ", ".join(dead_paths)
+                self.errors.append(
+                    f"Links a non-existent companion path. Remove or fix the dead "
+                    f"reference: {dead_list}"
+                )
+            elif own_companion is not None:
+                # Companion exists but the Related link doesn't point to it — guide
+                # the author to fix the link rather than create a duplicate file.
+                self.errors.append(
+                    f"Links a companion doc that does not exist. Update the Related "
+                    f"link to point to the correct path: {suggested_companion}, "
+                    f"or remove the link."
+                )
+            else:
+                self.errors.append(
+                    f"Links a companion doc that does not exist. Either create it at "
+                    f"{suggested_companion} (and update the Related link to match), "
+                    f"or remove the link."
+                )
+
+        # If own-category companion exists but is not specifically linked, warn.
+        # Checked against own_companion_linked (not has_companion_link) so that
+        # a cross-category mention elsewhere in the document doesn't silence the
+        # warning — cross-category companions belong to other lessons.
+        if own_companion is not None and not own_companion_linked:
             self.warnings.append(
                 f"Companion doc exists but not linked. Add to Related section: "
-                f"knowledge/lessons/{self.filepath.stem}.md"
+                f"{suggested_companion}"
             )
 
     def _check_length(self):
@@ -599,7 +733,7 @@ class LessonValidator:
         """Check for minimum number of failure signals (original format)."""
         # Find Failure Signals section
         signals_match = re.search(
-            r"^##\s+Failure Signals\s*$(.+?)(?=^##|\Z)",
+            r"^##\s+Failure Signals\s*$(.+?)(?=^##(?!#)|\Z)",
             self.content,
             re.MULTILINE | re.DOTALL | re.IGNORECASE,
         )
@@ -625,7 +759,7 @@ class LessonValidator:
         """Check for minimum number of verification items (original format)."""
         # Find Verification Checklist section
         checklist_match = re.search(
-            r"^##\s+Verification Checklist\s*$(.+?)(?=^##|\Z)",
+            r"^##\s+Verification Checklist\s*$(.+?)(?=^##(?!#)|\Z)",
             self.content,
             re.MULTILINE | re.DOTALL | re.IGNORECASE,
         )
@@ -637,7 +771,7 @@ class LessonValidator:
 
         # Count checkbox items (lines with - [ ])
         checklist_items = re.findall(
-            r"^\s*[-*]\s+\[[ x]\]\s+.+$", checklist_content, re.MULTILINE
+            r"^\s*[-*]\s+\[[ xX]\]\s+.+$", checklist_content, re.MULTILINE
         )
 
         if len(checklist_items) < self.MIN_VERIFICATION_ITEMS:
@@ -650,7 +784,7 @@ class LessonValidator:
         """Check for minimum number of automation hooks (original format)."""
         # Find Automation Hooks section
         hooks_match = re.search(
-            r"^##\s+Automation Hooks\s*$(.+?)(?=^##|\Z)",
+            r"^##\s+Automation Hooks\s*$(.+?)(?=^##(?!#)|\Z)",
             self.content,
             re.MULTILINE | re.DOTALL | re.IGNORECASE,
         )
@@ -719,12 +853,27 @@ def validate_lesson_file(filepath: Path, verbose: bool = False) -> bool:
     return valid
 
 
+# Directories the README find command explicitly skips.  Files under these are
+# drafts, templates, or history — not live validated lessons.
+EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {"proposed", ".candidate", "archived", "templates"}
+)
+
+
 def validate_directory(
-    directory: Path, recursive: bool = True, verbose: bool = False
+    directory: Path,
+    recursive: bool = True,
+    verbose: bool = False,
+    *,
+    include_all: bool = False,
 ) -> Tuple[int, int]:
     """
     Validate all lesson files in a directory.
     Returns (valid_count, total_count).
+
+    By default, skips the directories listed in ``EXCLUDED_DIRS`` (proposed,
+    .candidate, archived, templates) to match the README's ``find`` recipe.
+    Pass ``include_all=True`` to validate every file.
     """
     pattern = "**/*.md" if recursive else "*.md"
     lesson_files = [
@@ -734,6 +883,11 @@ def validate_directory(
         and not f.name.startswith("README")
         # Skip symlinks pointing to gptme-contrib (validated separately)
         and not (f.is_symlink() and "gptme-contrib" in str(f.resolve()))
+        # Skip draft/history/template directories unless the caller opts in
+        and (
+            include_all
+            or not EXCLUDED_DIRS.intersection(f.relative_to(directory).parts)
+        )
     ]
 
     if not lesson_files:
@@ -772,7 +926,13 @@ def validate_directory(
     is_flag=True,
     help="Show warnings and additional details",
 )
-def main(paths: tuple[Path, ...], recursive: bool, verbose: bool):
+@click.option(
+    "--include-all",
+    is_flag=True,
+    default=False,
+    help="Validate all files including proposed/, archived/, .candidate/, templates/",
+)
+def main(paths: tuple[Path, ...], recursive: bool, verbose: bool, include_all: bool):
     """Validate lesson files."""
     # Track overall success across all paths
     all_valid = True
@@ -791,7 +951,7 @@ def main(paths: tuple[Path, ...], recursive: bool, verbose: bool):
         else:
             # Validate directory
             valid_count, total_count = validate_directory(
-                path, recursive=recursive, verbose=verbose
+                path, recursive=recursive, verbose=verbose, include_all=include_all
             )
             if valid_count != total_count:
                 all_valid = False

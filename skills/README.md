@@ -2,6 +2,8 @@
 
 This directory contains **skills** - enhanced lessons that bundle workflows, scripts, and utilities for gptme.
 
+> **Not sure what to install?** See the curated **[Skills Gallery](https://gptme.org/docs/skills-gallery.html)** on gptme.org for a shortlist of battle-tested skills with install commands and social proof.
+
 ## Overview
 
 Skills extend gptme's lesson system by providing executable components alongside instructional content. While lessons teach patterns and best practices, skills provide ready-to-use workflows with supporting tools.
@@ -32,6 +34,13 @@ Skills extend gptme's lesson system by providing executable components alongside
 - Need explicit tool selection
 
 ## Available Skills
+
+- **[hold-to-talk](hold-to-talk/SKILL.md)** — experimental one-turn voice input.
+  [Reproducible demo](hold-to-talk/demo.md) with local transcription and an
+  offline gptme response; desktop device verification remains separate.
+- **[agent-consortium](agent-consortium/SKILL.md)** — have several agent harnesses
+  (Codex, agy, Claude Code, gptme) review a plan independently, critique each
+  other, then synthesize; the agentic sibling of the `gptme-consortium` plugin.
 
 ### 1. template-skill
 
@@ -103,6 +112,59 @@ Skills extend gptme's lesson system by providing executable components alongside
 - Anti-pattern checklist for the most common ways persona files drift
 
 **Keywords**: `SOUL.md`, `persona`, `agent voice`, `rewrite soul`, `agent identity`
+
+### 5. rag-mcp-server
+
+**Purpose**: Add foundational CS knowledge search and session-memory search to Claude Code or Claude Desktop via MCP.
+
+**Use cases**:
+- Querying indexed CS books ("how does virtual memory work?") inline during coding
+- Searching past sessions ("what did we discuss about caching last week?")
+- Setting up or troubleshooting the `rag-mcp-server` MCP plugin
+
+**Features**:
+- `search_wisdom` tool: BM25 search over 7 CC-licensed CS books (SICP, OSTEP, Pro Git, etc.)
+- `search_sessions` tool: full-text search over journal, gptme logs, Claude Code trajectories
+- `list_wisdom_sources` tool: list indexed book slugs
+- Zero-config Claude Code setup: `claude mcp add wisdom-rag rag-mcp-server`
+- Custom DB path support for non-default installs
+
+**Keywords**: `mcp server`, `wisdom search`, `session search`, `rag-mcp-server`, `knowledge base`, `book index`
+
+### 6. journal
+
+**Purpose**: Create append-only journal entries under the day the work happened
+
+**Use cases**:
+- Writing a session entry after midnight
+- Backfilling a delayed entry from session, commit, or tool timestamps
+- Creating an entry without overwriting an existing journal file
+
+**Features**:
+- Work-day dating through `JOURNAL_STARTED` or `JOURNAL_DATE`
+- Agent-specific filenames and entry formats remain pluggable
+- Bundled no-overwrite helper that writes stdin verbatim
+
+**Keywords**: `journal entry`, `backfill journal`, `work day`, `session notes`
+
+### 7. html-artifact-qa
+
+**Purpose**: Answer complex, multi-part technical questions with interactive HTML artifacts rendered natively in gptme's webui
+
+**Use cases**:
+- Explaining algorithms with visual recursion trees or step-by-step SVG diagrams
+- Comparing distributed protocols (Raft, Paxos, ZAB) side-by-side
+- Answering architecture questions with collapsible sections, code examples, and inline diagrams
+- Any deep technical Q&A where text-only answers lose fidelity
+
+**Features**:
+- Detection heuristic: fires on questions with ≥2 complexity signals (multi-part, visual benefit, technical depth, long)
+- HTML template: TL;DR first, `<details>` collapsibles, inline SVG, tables, `<pre><code>` blocks
+- Dark-mode aware via `color-scheme: light dark` + `@media (prefers-color-scheme: dark)`
+- Self-contained: no external dependencies; works offline
+- Three reference examples: `example-aw-sync.html`, `example-merge-sort.html`, `example-raft-consensus.html`
+
+**Keywords**: `explain with html`, `interactive visualization`, `visualize this`, `how does X work with diagram`, `complex question html`, `answer with interactive`
 
 ## Using Skills
 

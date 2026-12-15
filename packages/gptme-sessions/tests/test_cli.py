@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import csv
 import json
+from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from click.testing import CliRunner
 
-from gptme_sessions.cli import cli
+from gptme_sessions.cli import _regrade_outcome, cli
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
+
+# Patch _discover_all to avoid scanning the real filesystem during tests.
+# The discovery code walks CC/gptme/codex session directories; on a loaded
+# system with hundreds of sessions this takes 20-30s and makes tests flaky
+# under the default pytest-timeout. Tests that specifically need discovery
+# behaviour (test_stats_empty_store_no_duplicate_hint, test_discovery.py)
+# supply their own patches or run in test_discovery.py.
+_NO_DISCOVER = patch("gptme_sessions.cli._discover_all", return_value=[])
 
 
 # -- Helpers -----------------------------------------------------------------
@@ -114,7 +126,8 @@ class TestQueryCommand:
     def test_query_stats_flag(self, tmp_path: Path):
         """query --stats shows statistics (format_stats writes to sys.stdout)."""
         _seed_store(tmp_path)
-        rc, out = _invoke(["query", "--stats"], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke(["query", "--stats"], tmp_path)
         assert rc == 0
         # format_stats writes to sys.stdout, not click.echo — verify via --json
         rc2, out2 = _invoke(["query", "--stats", "--json"], tmp_path)
@@ -149,6 +162,266 @@ class TestQueryCommand:
         data = json.loads(out)
         assert len(data) == 1
         assert data[0]["outcome"] == "productive"
+
+    def test_query_includes_rotated_records(self, tmp_path: Path):
+        """Read-only queries retain all-time visibility after rotation."""
+        store = SessionStore(sessions_dir=tmp_path)
+        archived = SessionRecord(
+            session_id="archived-session",
+            timestamp="2026-01-01T00:00:00+00:00",
+        )
+        store.append(archived)
+        store.rotate(keep_days=30, now=datetime(2026, 9, 3, tzinfo=timezone.utc))
+
+        rc, out = _invoke(["query", "--json"], tmp_path)
+
+        assert rc == 0
+        assert [row["session_id"] for row in json.loads(out)] == [archived.session_id]
+
+
+# -- export ------------------------------------------------------------------
+
+
+class TestExportCommand:
+    def test_export_json_is_valid_array(self, tmp_path: Path):
+        """export --format json emits a JSON array of records."""
+        _seed_store(tmp_path)
+        rc, out = _invoke(["export", "--format", "json"], tmp_path)
+        assert rc == 0
+        data = json.loads(out)
+        assert isinstance(data, list)
+        assert len(data) == 5
+        assert {row["session_id"] for row in data}
+
+    def test_export_preserves_pi_route_metadata(self, tmp_path: Path):
+        """Both structured export formats retain exact Pi route metadata."""
+        SessionStore(sessions_dir=tmp_path).append(
+            SessionRecord(
+                harness="pi",
+                provider="xai",
+                model="grok-4.6",
+                stop_reason="stop",
+                cost_usd=0.000824,
+            )
+        )
+
+        json_rc, json_out = _invoke(["export", "--format", "json"], tmp_path)
+        assert json_rc == 0
+        json_row = json.loads(json_out)[0]
+        assert json_row["provider"] == "xai"
+        assert json_row["model"] == "grok-4.6"
+        assert json_row["stop_reason"] == "stop"
+        assert json_row["cost_usd"] == pytest.approx(0.000824)
+
+        csv_rc, csv_out = _invoke(["export", "--format", "csv"], tmp_path)
+        assert csv_rc == 0
+        csv_row = next(csv.DictReader(StringIO(csv_out)))
+        assert csv_row["provider"] == "xai"
+        assert csv_row["model"] == "grok-4.6"
+        assert csv_row["stop_reason"] == "stop"
+        assert float(csv_row["cost_usd"]) == pytest.approx(0.000824)
+
+    def test_export_json_since_7d(self, tmp_path: Path):
+        """export --format json --since 7d drops records older than the window."""
+        store = _seed_store(tmp_path)
+        old = SessionRecord(
+            harness="claude-code",
+            model="opus",
+            category="code",
+            outcome="productive",
+            timestamp=(datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+        )
+        store.append(old)
+        rc, out = _invoke(["export", "--format", "json", "--since", "7d"], tmp_path)
+        assert rc == 0
+        data = json.loads(out)
+        ids = {row["session_id"] for row in data}
+        assert old.session_id not in ids
+        assert len(data) == 5
+
+    def test_export_csv_has_record_columns(self, tmp_path: Path):
+        """export --format csv emits a header with the record columns."""
+        _seed_store(tmp_path)
+        rc, out = _invoke(["export", "--format", "csv"], tmp_path)
+        assert rc == 0
+        rows = list(csv.DictReader(StringIO(out)))
+        assert len(rows) == 5
+        header = rows[0].keys()
+        for column in (
+            "session_id",
+            "timestamp",
+            "harness",
+            "model",
+            "model_normalized",
+            "category",
+            "outcome",
+            "duration_seconds",
+            "deliverables",
+        ):
+            assert column in header
+        assert all(row["harness"] == "claude-code" for row in rows)
+
+    def test_export_csv_serializes_nested_fields(self, tmp_path: Path):
+        """CSV cells for list fields stay JSON so structure survives a spreadsheet."""
+        _seed_store(tmp_path, n=1)
+        rc, out = _invoke(["export", "--format", "csv"], tmp_path)
+        assert rc == 0
+        row = next(csv.DictReader(StringIO(out)))
+        deliverables = json.loads(row["deliverables"])
+        assert deliverables == ["abc0000"]
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠"],
+    )
+    def test_export_csv_neutralizes_spreadsheet_formulas(self, tmp_path: Path, prefix: str) -> None:
+        """String cells cannot become formulas when opened in a spreadsheet."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                harness="claude-code",
+                outcome="productive",
+                project=f"{prefix}1+1",
+            )
+        )
+
+        rc, out = _invoke(["export", "--format", "csv"], tmp_path)
+
+        assert rc == 0
+        row = next(csv.DictReader(StringIO(out, newline="")))
+        assert row["project"] == f"'{prefix}1+1"
+
+    def test_export_csv_preserves_leading_space(self, tmp_path: Path) -> None:
+        """A normal leading space is data, not a spreadsheet formula trigger."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                harness="claude-code",
+                outcome="productive",
+                project=" myproject",
+            )
+        )
+
+        rc, out = _invoke(["export", "--format", "csv"], tmp_path)
+
+        assert rc == 0
+        row = next(csv.DictReader(StringIO(out, newline="")))
+        assert row["project"] == " myproject"
+
+    def test_export_honors_category_and_model_filters(self, tmp_path: Path):
+        """Shared --category/--model filters apply to export."""
+        _seed_store(tmp_path)
+        rc, out = _invoke(
+            ["export", "--format", "json", "--category", "code", "--model", "opus"],
+            tmp_path,
+        )
+        assert rc == 0
+        data = json.loads(out)
+        assert data
+        assert all(row.get("category") == "code" for row in data)
+        assert all(
+            row.get("model_normalized") == "opus" or row.get("model") == "opus" for row in data
+        )
+
+    def test_export_writes_output_file(self, tmp_path: Path):
+        """export -o writes JSON to the given path."""
+        _seed_store(tmp_path)
+        dest = tmp_path / "sessions.json"
+        rc, out = _invoke(["export", "--format", "json", "-o", str(dest)], tmp_path)
+        assert rc == 0
+        assert out == ""
+        data = json.loads(dest.read_text(encoding="utf-8"))
+        assert isinstance(data, list)
+        assert len(data) == 5
+
+    def test_export_empty_store_json(self, tmp_path: Path):
+        """export on an empty store emits an empty JSON array."""
+        SessionStore(sessions_dir=tmp_path)
+        rc, out = _invoke(["export", "--format", "json"], tmp_path)
+        assert rc == 0
+        assert json.loads(out) == []
+
+    def test_export_empty_store_csv_header_only(self, tmp_path: Path):
+        """export --format csv on an empty store still emits the record header."""
+        SessionStore(sessions_dir=tmp_path)
+        rc, out = _invoke(["export", "--format", "csv"], tmp_path)
+        assert rc == 0
+        reader = csv.DictReader(StringIO(out))
+        assert reader.fieldnames is not None
+        assert "session_id" in reader.fieldnames
+        assert "category" in reader.fieldnames
+        assert list(reader) == []
+
+    def test_export_rejects_unknown_format(self, tmp_path: Path):
+        """export --format xml is rejected by Click."""
+        _seed_store(tmp_path)
+        rc, out = _invoke(["export", "--format", "xml"], tmp_path)
+        assert rc != 0
+        assert "invalid choice" in out.lower() or "xml" in out.lower()
+
+    def test_export_includes_rotated_records(self, tmp_path: Path):
+        """Backups and audits include archived records by default."""
+        store = SessionStore(sessions_dir=tmp_path)
+        archived = SessionRecord(
+            session_id="archived-session",
+            timestamp="2026-01-01T00:00:00+00:00",
+        )
+        store.append(archived)
+        store.rotate(keep_days=30, now=datetime(2026, 9, 3, tzinfo=timezone.utc))
+
+        rc, out = _invoke(["export", "--format", "json"], tmp_path)
+
+        assert rc == 0
+        assert [row["session_id"] for row in json.loads(out)] == [archived.session_id]
+
+
+# -- cost --------------------------------------------------------------------
+
+
+class TestCostCommand:
+    def test_reported_costs_work_without_optional_estimator(self, tmp_path: Path):
+        """Reported costs, including zero, do not require gptme-usage."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(model="gpt-5.6-luna", cost_usd=0.0123))
+        store.append(SessionRecord(model="local/model", cost_usd=0.0))
+
+        with patch.dict(
+            "sys.modules",
+            {"gptme_usage": None, "gptme_usage.harness_models": None},
+        ):
+            rc, out = _invoke(["cost", "--json"], tmp_path)
+
+        assert rc == 0, out
+        result = json.loads(out)
+        assert result["session_count"] == 2
+        assert result["priced_count"] == 2
+        assert result["total_cost"] == pytest.approx(0.0123)
+
+    def test_counts_each_session_once(self, tmp_path: Path):
+        """``dedup`` duplicates and resumed snapshots are not summed (#2331)."""
+        resumed = "11111111-2222-3333-4444-555555555555"
+        rows = [
+            {"session_id": "aaaaaaaa", "cost_usd": 1.0},
+            {"session_id": "bbbbbbbb", "cost_usd": 1.0, "duplicate_of": "aaaaaaaa"},
+            # A resumed session records cumulative usage: the last snapshot wins.
+            {"session_id": resumed, "cost_usd": 1.0},
+            {"session_id": resumed.upper(), "cost_usd": 1.5},
+            # Recurring 4-hex labels are not unique, so both are kept.
+            {"session_id": "abcd", "cost_usd": 0.25},
+            {"session_id": "abcd", "cost_usd": 0.25},
+        ]
+        # ``cost`` only reads the last few days, so the rows must be recent.
+        recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        (tmp_path / "session-records.jsonl").write_text(
+            "".join(json.dumps({"timestamp": recent, **row}) + "\n" for row in rows)
+        )
+
+        rc, out = _invoke(["cost", "--json"], tmp_path)
+
+        assert rc == 0, out
+        result = json.loads(out)
+        assert result["session_count"] == 4
+        assert result["total_cost"] == pytest.approx(3.0)
 
 
 # -- show --------------------------------------------------------------------
@@ -190,8 +463,23 @@ class TestShowCommand:
     def test_show_not_found(self, tmp_path: Path):
         """show with unknown ID exits with error."""
         _seed_store(tmp_path)
-        rc, out = _invoke(["show", "nonexistent000"], tmp_path)
+        rc, _out = _invoke(["show", "nonexistent000"], tmp_path)
         assert rc != 0
+
+    def test_show_finds_a_rotated_record(self, tmp_path: Path):
+        """A session ID remains addressable after its record is archived."""
+        store = SessionStore(sessions_dir=tmp_path)
+        archived = SessionRecord(
+            session_id="archived-session",
+            timestamp="2026-01-01T00:00:00+00:00",
+        )
+        store.append(archived)
+        store.rotate(keep_days=30, now=datetime(2026, 9, 3, tzinfo=timezone.utc))
+
+        rc, out = _invoke(["show", archived.session_id], tmp_path)
+
+        assert rc == 0
+        assert archived.session_id in out
 
     def test_show_displays_deliverables(self, tmp_path: Path):
         """show includes deliverables in output."""
@@ -229,7 +517,8 @@ class TestStatsCommand:
     def test_stats_basic(self, tmp_path: Path):
         """stats shows summary for all records."""
         _seed_store(tmp_path)
-        rc, out = _invoke(["stats"], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke(["stats"], tmp_path)
         assert rc == 0
         # format_stats writes to sys.stdout directly, not click.echo
         # Validate content via --json variant instead
@@ -254,9 +543,10 @@ class TestStatsCommand:
         assert data["total"] == 2
 
     def test_stats_empty_store(self, tmp_path: Path):
-        """stats on empty store shows discovery fallback."""
+        """stats on empty store shows discovery fallback (no real sessions found)."""
         SessionStore(sessions_dir=tmp_path)
-        rc, out = _invoke(["stats"], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke(["stats"], tmp_path)
         assert rc == 0
         assert "discover" in out.lower() or "sync" in out.lower() or "session" in out.lower()
 
@@ -284,7 +574,8 @@ class TestStatsCommand:
     def test_stats_no_matches_with_filter(self, tmp_path: Path):
         """stats with filter that matches nothing shows appropriate message."""
         _seed_store(tmp_path)
-        rc, out = _invoke(["stats", "--model", "nonexistent"], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke(["stats", "--model", "nonexistent"], tmp_path)
         assert rc == 0
         assert "no records" in out.lower()
 
@@ -408,9 +699,12 @@ class TestRunsCommand:
         assert isinstance(data, dict)
 
     def test_runs_empty_store(self, tmp_path: Path):
-        """runs on empty store shows discovery fallback."""
+        """runs on empty store triggers discovery fallback path; exits 0."""
         SessionStore(sessions_dir=tmp_path)
-        rc, out = _invoke(["runs"], tmp_path)
+        # Apply _NO_DISCOVER so we don't scan the real filesystem (20-30s on
+        # a loaded system causes timeouts in the full test suite).
+        with _NO_DISCOVER:
+            rc, out = _invoke(["runs"], tmp_path)
         assert rc == 0
 
     def test_runs_json_has_outcome_counts(self, tmp_path: Path):
@@ -469,6 +763,80 @@ class TestAnnotateCommand:
         updated = store.load_all()
         record = [r for r in updated if r.session_id == session_id][0]
         assert record.model == "haiku"
+
+    def test_annotate_updates_subagent_summary(self, tmp_path: Path):
+        """annotate --subagent-summary sets the field and the operator marker."""
+        import json
+
+        store = _seed_store(tmp_path)
+        records = store.load_all()
+        session_id = records[0].session_id
+        override = '{"subagents_total": 5, "corrected": true}'
+        rc, out = _invoke(
+            ["annotate", session_id, "--subagent-summary", override],
+            tmp_path,
+        )
+        assert rc == 0
+        updated = store.load_all()
+        record = [r for r in updated if r.session_id == session_id][0]
+        assert record.subagent_summary == json.loads(override)
+        assert "subagent_summary" in record.annotated_fields
+
+    def test_annotate_subagent_summary_merges_into_extracted(self, tmp_path: Path):
+        """annotate --subagent-summary merges into the existing summary."""
+        store = _seed_store(tmp_path)
+        records = store.load_all()
+        session_id = records[0].session_id
+        # Seed an extracted summary directly, then partially correct it.
+        store_records = store.load_all()
+        rec = [r for r in store_records if r.session_id == session_id][0]
+        rec.subagent_summary = {"subagents_total": 2, "subagents_depth_max": 1}
+        store.rewrite(store_records)
+
+        rc, out = _invoke(
+            ["annotate", session_id, "--subagent-summary", '{"subagents_total": 5}'],
+            tmp_path,
+        )
+        assert rc == 0
+        updated = store.load_all()
+        record = [r for r in updated if r.session_id == session_id][0]
+        assert record.subagent_summary == {"subagents_total": 5, "subagents_depth_max": 1}
+        assert "subagent_summary" in record.annotated_fields
+
+    def test_annotate_subagent_summary_rejects_nonfinite(self, tmp_path: Path):
+        """annotate --subagent-summary rejects NaN/Infinity JSON constants."""
+        _seed_store(tmp_path)
+        records = SessionStore(sessions_dir=tmp_path).load_all()
+        session_id = records[0].session_id
+        rc, out = _invoke(
+            ["annotate", session_id, "--subagent-summary", '{"subagents_total": NaN}'],
+            tmp_path,
+        )
+        assert rc != 0
+
+    def test_annotate_subagent_summary_rejects_non_object(self, tmp_path: Path):
+        """annotate --subagent-summary rejects JSON that is not an object."""
+        _seed_store(tmp_path)
+        records = SessionStore(sessions_dir=tmp_path).load_all()
+        session_id = records[0].session_id
+        rc, out = _invoke(
+            ["annotate", session_id, "--subagent-summary", "[1, 2]"],
+            tmp_path,
+        )
+        assert rc != 0
+        assert "JSON object" in out
+
+    def test_annotate_subagent_summary_rejects_invalid_json(self, tmp_path: Path):
+        """annotate --subagent-summary rejects malformed JSON."""
+        _seed_store(tmp_path)
+        records = SessionStore(sessions_dir=tmp_path).load_all()
+        session_id = records[0].session_id
+        rc, out = _invoke(
+            ["annotate", session_id, "--subagent-summary", "not json"],
+            tmp_path,
+        )
+        assert rc != 0
+        assert "valid JSON" in out
 
     def test_annotate_not_found(self, tmp_path: Path):
         """annotate with unknown session ID fails."""
@@ -552,6 +920,85 @@ class TestParseSince:
         assert rc != 0
 
 
+class TestParseSinceUnits:
+    """Direct unit tests for _parse_since: units, granularity, and phrasing."""
+
+    @pytest.mark.parametrize(
+        "value,expected_days",
+        [
+            ("all", None),
+            (None, None),
+            ("7d", 7.0),
+            ("30", 30.0),  # bare number == days (back-compat)
+            ("2w", 14.0),
+            ("1 week ago", 7.0),
+            ("2h", 2 / 24),
+            ("2 hours ago", 2 / 24),
+            ("2 hours", 2 / 24),
+            ("30m", 30 / 1440),
+            ("30 minutes", 30 / 1440),
+            ("90s", 90 / 86400),
+            ("2.5h", 2.5 / 24),
+            ("0.5d", 0.5),
+        ],
+    )
+    def test_units_and_phrases(self, value: str | None, expected_days: float | None):
+        from gptme_sessions.cli import _parse_since
+
+        result = _parse_since(value)
+        if expected_days is None:
+            assert result is None
+        else:
+            assert result == pytest.approx(expected_days)
+
+    def test_sub_day_window_is_fractional_not_rounded(self):
+        """A 2h window must stay sub-day (the old code rounded up to >=1 day)."""
+        from gptme_sessions.cli import _parse_since
+
+        result = _parse_since("2h")
+        assert result is not None and result < 1.0
+
+    def test_case_and_whitespace_insensitive(self):
+        from gptme_sessions.cli import _parse_since
+
+        assert _parse_since("  2H  ") == pytest.approx(2 / 24)
+        assert _parse_since("ALL") is None
+
+    @pytest.mark.parametrize("bad", ["abc", "2x", "hours", "2 fortnights", ".5h"])
+    def test_invalid_raises(self, bad: str):
+        import click
+
+        from gptme_sessions.cli import _parse_since
+
+        with pytest.raises(click.BadParameter):
+            _parse_since(bad)
+
+    def test_query_since_hours_filters_precisely(self, tmp_path: Path):
+        """End-to-end: --since 2h excludes a record 5h old but keeps a 1h-old one."""
+        from datetime import datetime, timedelta, timezone
+
+        now = datetime.now(timezone.utc)
+        store = SessionStore(sessions_dir=tmp_path)
+        recent = SessionRecord(
+            session_id="recent",
+            timestamp=(now - timedelta(hours=1)).isoformat(),
+            model="sonnet",
+        )
+        old = SessionRecord(
+            session_id="old",
+            timestamp=(now - timedelta(hours=5)).isoformat(),
+            model="sonnet",
+        )
+        store.append(recent)
+        store.append(old)
+
+        rc, out = _invoke(["query", "--since", "2h", "--json"], tmp_path)
+        assert rc == 0
+        ids = {r["session_id"] for r in json.loads(out)}
+        assert "recent" in ids
+        assert "old" not in ids
+
+
 # -- top-level invocation (no subcommand) ------------------------------------
 
 
@@ -559,7 +1006,8 @@ class TestTopLevelCli:
     def test_no_subcommand_shows_stats(self, tmp_path: Path):
         """Invoking without subcommand shows stats (format_stats → sys.stdout)."""
         _seed_store(tmp_path)
-        rc, out = _invoke([], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke([], tmp_path)
         assert rc == 0
         # format_stats writes to sys.stdout (not captured by CliRunner)
         # but the tip line IS captured via click.echo
@@ -568,7 +1016,8 @@ class TestTopLevelCli:
     def test_no_subcommand_empty_store(self, tmp_path: Path):
         """Empty store without subcommand shows discovery message."""
         SessionStore(sessions_dir=tmp_path)
-        rc, out = _invoke([], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke([], tmp_path)
         assert rc == 0
         assert "discover" in out.lower() or "sync" in out.lower() or "session" in out.lower()
 
@@ -630,6 +1079,8 @@ class TestClassifyStatsCommand:
 class TestSyncTimestamp:
     def test_sync_uses_session_date_not_now(self, tmp_path: Path):
         """sync should use session date from discovery, not datetime.now()."""
+        from datetime import date
+
         # Create a gptme session directory with a known date
         logs_dir = tmp_path / "logs"
         session_dir = logs_dir / "2026-03-10-test-session"
@@ -638,17 +1089,30 @@ class TestSyncTimestamp:
 
         store_dir = tmp_path / "store"
         runner = CliRunner()
-        result = runner.invoke(
-            cli,
-            [
-                "--sessions-dir",
-                str(store_dir),
-                "sync",
-                "--since",
-                "30d",
-            ],
-            env={"GPTME_LOGS_DIR": str(logs_dir)},
-        )
+
+        # Mock _discover_all to return this test session instead of scanning filesystem
+        mock_discovered = [
+            {
+                "harness": "gptme",
+                "path": session_dir,
+                "model": None,
+                "session_date": date(2026, 3, 10),
+                "session_name": "test-session",
+                "project": None,
+            }
+        ]
+        with patch("gptme_sessions.cli._discover_all", return_value=mock_discovered):
+            result = runner.invoke(
+                cli,
+                [
+                    "--sessions-dir",
+                    str(store_dir),
+                    "sync",
+                    "--since",
+                    "30d",
+                ],
+                env={"GPTME_LOGS_DIR": str(logs_dir)},
+            )
         assert result.exit_code == 0
 
         # Load the store and check the timestamp
@@ -656,9 +1120,122 @@ class TestSyncTimestamp:
         records = store.load_all()
         # Should have imported one record
         gptme_records = [r for r in records if r.harness == "gptme"]
-        if gptme_records:
-            # The timestamp should start with the session date, not today
-            assert gptme_records[0].timestamp.startswith("2026-03-10")
+        assert len(gptme_records) == 1
+        # The timestamp should start with the session date, not today
+        assert gptme_records[0].timestamp.startswith("2026-03-10")
+
+    def test_sync_project_filter_keeps_only_matching_projects(self, tmp_path: Path):
+        """--project drops sessions from other project dirs (e.g. headless calls in /tmp).
+
+        The workspace path contains a hyphen, so it also checks matching against
+        Claude Code's lossy decode (``-home-u-my-ws`` -> ``/home/u/my/ws``).
+        """
+        from datetime import date
+
+        def entry(name: str, project: str | None, harness: str = "gptme") -> dict:
+            d = tmp_path / "logs" / f"2026-03-10-{name}"
+            d.mkdir(parents=True)
+            return {
+                "harness": harness,
+                "path": d,
+                "model": None,
+                "session_date": date(2026, 3, 10),
+                "session_name": name,
+                "project": project,
+            }
+
+        discovered = [
+            entry("ws", "/home/u/my/ws", harness="claude-code"),
+            entry("exact", "/home/u/my-ws"),
+            # different workspace that only collides under CC's lossy encoding
+            entry("other", "/home/u/my/ws"),
+            entry("tmp", "/tmp"),
+            entry("none", None),
+        ]
+        store_dir = tmp_path / "store"
+        with patch("gptme_sessions.cli._discover_all", return_value=discovered):
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "--sessions-dir",
+                    str(store_dir),
+                    "sync",
+                    "--since",
+                    "30d",
+                    "--project",
+                    "/home/u/my-ws/",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        names = [r.trajectory_path for r in SessionStore(sessions_dir=store_dir).load_all()]
+        assert sorted(n.rsplit("-", 1)[-1] for n in names) == ["exact", "ws"]
+
+    def test_project_filter_normalizes_requested_path(self, tmp_path: Path, monkeypatch):
+        """Relative and ~-prefixed --project values match their absolute form."""
+        from gptme_sessions.cli import _normalize_project, _project_matches
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HOME", str(tmp_path))
+        wanted = {_normalize_project("."), _normalize_project("~/x")}
+        assert _project_matches({"harness": "gptme", "project": str(tmp_path)}, wanted)
+        assert _project_matches({"harness": "claude-code", "project": str(tmp_path / "x")}, wanted)
+        assert not _project_matches({"harness": "gptme", "project": "/tmp/other"}, wanted)
+
+    def test_project_filter_dotted_workspace_claude_code(self):
+        """A dotted workspace matches its lossily decoded CC path (``/.repo`` -> ``//repo``)."""
+        from gptme_sessions.cli import _normalize_project, _project_matches
+
+        wanted = {_normalize_project("/home/u/.repo")}
+        assert _project_matches({"harness": "claude-code", "project": "/home/u//repo"}, wanted)
+        assert _project_matches({"harness": "claude-code", "project": "/home/u/.repo"}, wanted)
+        assert not _project_matches({"harness": "claude-code", "project": "/home/u/repo"}, wanted)
+
+    def test_project_filter_trailing_punctuation_claude_code(self):
+        """A workspace ending in punctuation matches its decoded CC path (``repo-`` -> ``repo/``)."""
+        from gptme_sessions.cli import _normalize_project, _project_matches
+
+        wanted = {_normalize_project("/home/u/repo-")}
+        assert _project_matches({"harness": "claude-code", "project": "/home/u/repo/"}, wanted)
+        assert not _project_matches({"harness": "claude-code", "project": "/home/u/repo"}, wanted)
+        plain = {_normalize_project("/home/u/repo")}
+        assert not _project_matches({"harness": "claude-code", "project": "/home/u/repo/"}, plain)
+
+    def test_project_filter_claude_code_disambiguates_by_recorded_cwd(self, tmp_path: Path):
+        """Sibling workspaces sharing a CC dir key are told apart by the JSONL ``cwd``.
+
+        ``/home/u/my-ws``, ``/home/u/my/ws`` and ``/home/u/my.ws`` all encode to
+        ``-home-u-my-ws``; only the session whose recorded cwd is the requested
+        workspace may match.
+        """
+        from gptme_sessions.cli import _normalize_project, _project_matches
+
+        project_dir = tmp_path / "-home-u-my-ws"
+        project_dir.mkdir()
+
+        def cc_entry(name: str, cwd: str | None) -> dict:
+            path = project_dir / f"{name}.jsonl"
+            lines = [{"type": "summary", "summary": "x"}]
+            if cwd is not None:
+                lines.append({"type": "user", "cwd": cwd, "message": {"role": "user"}})
+            path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+            return {"harness": "claude-code", "project": "/home/u/my/ws", "path": path}
+
+        mine = cc_entry("mine", "/home/u/my-ws")
+        nested = cc_entry("nested", "/home/u/my/ws")
+        dotted = cc_entry("dotted", "/home/u/my.ws")
+        stub = cc_entry("stub", None)
+        # cwd that doesn't encode to the dir name can't attribute the dir
+        moved = cc_entry("moved", "/elsewhere")
+
+        wanted = {_normalize_project("/home/u/my-ws")}
+        assert _project_matches(mine, wanted)
+        assert not _project_matches(nested, wanted)
+        assert not _project_matches(dotted, wanted)
+        assert _project_matches(stub, wanted)  # no cwd: lossy key fallback
+        assert _project_matches(moved, wanted)
+
+        assert _project_matches(nested, {_normalize_project("/home/u/my/ws")})
+        assert not _project_matches(mine, {_normalize_project("/home/u/my/ws")})
 
     def test_sync_imports_real_start_time_from_trajectory(self, tmp_path: Path):
         """sync should record the real start time, not a noon-UTC placeholder.
@@ -734,6 +1311,39 @@ class TestSyncFixTimestamps:
         # Verify the timestamp was corrected
         records = store.load_all()
         assert records[0].timestamp.startswith("2026-03-10")
+
+    def test_fix_timestamps_respects_project(self, tmp_path: Path):
+        """--project limits --fix-timestamps to records whose stored project matches."""
+        store = SessionStore(sessions_dir=tmp_path)
+        for name, project in [("mine", "/home/u/ws"), ("other", "/tmp"), ("none", None)]:
+            store.append(
+                SessionRecord(
+                    harness="gptme",
+                    timestamp="2026-03-20T12:00:00+00:00",  # wrong: sync date
+                    trajectory_path=f"/fake/logs/2026-03-10-{name}/conversation.jsonl",
+                    project=project,
+                )
+            )
+
+        result = CliRunner().invoke(
+            cli,
+            [
+                "--sessions-dir",
+                str(tmp_path),
+                "sync",
+                "--fix-timestamps",
+                "--project",
+                "/home/u/ws/",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Fixed 1 timestamp(s) out of 1 record(s) matching --project" in result.output
+
+        by_name = {r.trajectory_path.split("-")[-1].split("/")[0]: r for r in store.load_all()}
+        assert len(by_name) == 3  # untouched records survive the rewrite
+        assert by_name["mine"].timestamp.startswith("2026-03-10")
+        assert by_name["other"].timestamp.startswith("2026-03-20")
+        assert by_name["none"].timestamp.startswith("2026-03-20")
 
     def test_fix_timestamps_restores_real_time_from_trajectory(self, tmp_path: Path):
         """--fix-timestamps restores the real start time (not noon placeholder).
@@ -820,7 +1430,8 @@ class TestStatsDefaults:
     def test_stats_defaults_to_30d(self, tmp_path: Path):
         """stats without --since defaults to 30d window."""
         _seed_store(tmp_path)
-        rc, out = _invoke(["stats"], tmp_path)
+        with _NO_DISCOVER:
+            rc, out = _invoke(["stats"], tmp_path)
         assert rc == 0
         # Should show the 30-day header
         assert "30 days" in out.lower() or "all-time" in out.lower()
@@ -1316,3 +1927,836 @@ class TestDedupCommand:
         urls = [d["url"] for d in (keeper.deliverable_details or [])]
         assert "https://github.com/org/repo/pull/1" in urls
         assert "https://github.com/org/repo/pull/2" in urls
+
+
+class TestFmtSince:
+    """Tests for _fmt_since: user-facing since-description formatting."""
+
+    @pytest.mark.parametrize(
+        "since_days,expected",
+        [
+            (None, "all time"),
+            (30.0, "30 days"),
+            (7.0, "7 days"),
+            (2 / 24, "2 hours"),  # 2 hours
+            (30 / 1440, "30 minutes"),  # 30 minutes
+            (90 / 86400, "90 seconds"),
+            (12 / 24, "12 hours"),  # 0.5 days
+            (1.5, "1.5 days"),
+            (0 / 86400, "0 seconds"),
+            (60 / 86400, "60 seconds"),  # 1 minute → seconds
+        ],
+    )
+    def test_fmt_since(self, since_days: float | None, expected: str):
+        from gptme_sessions.cli import _fmt_since
+
+        assert _fmt_since(since_days) == expected
+
+
+class TestSyncRouteBackfill:
+    """sync --signals must backfill Pi route metadata on complete legacy records."""
+
+    def test_pi_uses_source_revision_instead_of_missing_field_backfill(self) -> None:
+        from gptme_sessions.cli import _usage_backfill_fields
+
+        pi_fields = _usage_backfill_fields("pi")
+        # Pi fields such as cost/provider/stop reason can legitimately be
+        # absent. A durable trajectory revision drives the one-time legacy
+        # enrichment and later resumed-session refresh instead.
+        assert pi_fields == ()
+
+        copilot_fields = _usage_backfill_fields("copilot-cli")
+        assert "provider" not in copilot_fields
+        assert "stop_reason" not in copilot_fields
+        assert "cost_usd" not in copilot_fields
+        assert "token_count" not in copilot_fields
+
+        gptme_fields = _usage_backfill_fields("gptme")
+        assert "provider" not in gptme_fields
+        assert "cost_usd" not in gptme_fields
+        assert "token_count" in gptme_fields
+        assert "stop_reason" not in gptme_fields
+
+        grok_fields = _usage_backfill_fields("grok-build")
+        assert "stop_reason" in grok_fields
+        assert "token_count" in grok_fields
+
+    def test_sync_signals_backfills_pi_route_metadata_for_existing_known_record(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sys
+
+        from gptme_sessions.cli import main
+
+        fake_file = tmp_path / "session.jsonl"
+        fake_file.touch()
+
+        monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [fake_file])
+        monkeypatch.setattr("gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda p: {
+                "productive": True,
+                "session_duration_s": 90,
+                "deliverables": [],
+                "inferred_category": "code",
+                "usage": {
+                    "provider": "xai",
+                    "model": "grok-4.6",
+                    "cost": 0.0,
+                    "stop_reason": "stop",
+                },
+            },
+        )
+
+        sessions_dir = tmp_path / "sessions"
+        store = SessionStore(sessions_dir=sessions_dir)
+        store.append(
+            SessionRecord(
+                harness="pi",
+                trajectory_path=str(fake_file),
+                outcome="productive",
+                duration_seconds=90,
+                token_count=1200,
+                input_tokens=800,
+                output_tokens=400,
+                cache_creation_tokens=10,
+                cache_read_tokens=20,
+                sys_prompt_tokens=100,
+                context_peak_tokens=900,
+                context_window=128000,
+                sys_prompt_bytes=400,
+                first_turn_bytes=800,
+                context_peak_bytes=800,
+                session_total_bytes=1600,
+            )
+        )
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--signals"],
+        )
+        rc = main()
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "updated 1" in captured.out
+
+        records = store.load_all()
+        assert len(records) == 1
+        assert records[0].outcome == "productive"
+        assert records[0].provider == "xai"
+        assert records[0].model == "grok-4.6"
+        assert records[0].cost_usd == 0.0
+        assert records[0].stop_reason == "stop"
+
+    def test_sync_backfills_missing_trajectory_revision_without_reextract(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Existing non-Pi records missing revision get a cheap stat stamp."""
+        import sys
+
+        from gptme_sessions.cli import main
+        from gptme_sessions.record import trajectory_revision_for
+
+        fake_file = tmp_path / "session.jsonl"
+        fake_file.write_text("{}\n")
+
+        monkeypatch.setattr("gptme_sessions.cli.discover_gptme_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.cli.discover_cc_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr(
+            "gptme_sessions.cli.discover_codex_sessions", lambda *a, **kw: [fake_file]
+        )
+        monkeypatch.setattr("gptme_sessions.cli.discover_copilot_sessions", lambda *a, **kw: [])
+        monkeypatch.setattr("gptme_sessions.cli.discover_pi_sessions", lambda *a, **kw: [])
+
+        def _fail_extract(path: Path) -> dict:
+            raise AssertionError(f"revision backfill must not re-extract {path}")
+
+        monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _fail_extract)
+
+        sessions_dir = tmp_path / "sessions"
+        store = SessionStore(sessions_dir=sessions_dir)
+        store.append(
+            SessionRecord(
+                harness="codex",
+                trajectory_path=str(fake_file),
+                outcome="productive",
+                duration_seconds=90,
+                token_count=1200,
+                input_tokens=800,
+                output_tokens=400,
+                cache_creation_tokens=10,
+                cache_read_tokens=20,
+                sys_prompt_tokens=100,
+                context_peak_tokens=900,
+                context_window=128000,
+                sys_prompt_bytes=400,
+                first_turn_bytes=800,
+                context_peak_bytes=800,
+                session_total_bytes=1600,
+            )
+        )
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync", "--signals"],
+        )
+        rc = main()
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "updated 1" in captured.out
+
+        records = store.load_all()
+        assert len(records) == 1
+        assert records[0].trajectory_revision == trajectory_revision_for(fake_file)
+
+
+class TestRegradeOutcomeHelper:
+    """Unit tests for ``_regrade_outcome`` — the mapping must freeze
+    process-derived and operator-annotated outcomes itself, not rely on
+    a caller-side guard.
+    """
+
+    def test_maps_productive_and_noop(self) -> None:
+        assert _regrade_outcome("noop", True) == "productive"
+        assert _regrade_outcome("unknown", False) == "noop"
+        assert _regrade_outcome("productive", False) == "noop"
+
+    def test_preserves_process_outcomes(self) -> None:
+        assert _regrade_outcome("failed", False) == "failed"
+        assert _regrade_outcome("failed", True) == "failed"
+        assert _regrade_outcome("violated_policy", True) == "violated_policy"
+
+    def test_preserves_annotated_outcomes(self) -> None:
+        assert _regrade_outcome("noop", True, annotated=True) == "noop"
+        assert _regrade_outcome("productive", False, annotated=True) == "productive"
+        assert _regrade_outcome("failed", False, annotated=True) == "failed"
+
+
+class TestRegradeCommand:
+    """Tests for the ``regrade`` command."""
+
+    def _make_codex_traj(self, tmp_path: Path, name: str = "traj.jsonl") -> Path:
+        """Write a minimal Codex JSONL trajectory to tmp_path."""
+        traj = tmp_path / name
+        traj.write_text("{}\n", encoding="utf-8")
+        return traj
+
+    def test_regrade_flips_false_noop_to_productive(self, tmp_path: Path, monkeypatch) -> None:
+        """A noop record re-extracts as productive when the trajectory has commits."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="false-noop-1",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+                deliverables=[],
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["fix: something (abc1234)"],
+                "file_writes": ["src/foo.py"],
+                "deliverables": ["fix: something (abc1234)"],
+                "deliverable_details": [],
+                "session_duration_s": 300,
+                "inferred_category": "code",
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--harness", "codex"], tmp_path)
+
+        assert rc == 0, out
+        assert "Regraded 1 record(s)" in out
+
+        records = store.load_all()
+        assert len(records) == 1
+        assert records[0].outcome == "productive"
+        assert records[0].deliverables == ["fix: something (abc1234)"]
+
+    def test_regrade_dry_run_does_not_persist(self, tmp_path: Path, monkeypatch) -> None:
+        """--dry-run reports what would change without touching the store."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="dry-run-noop",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["feat: x (bbb2222)"],
+                "file_writes": [],
+                "deliverables": ["feat: x (bbb2222)"],
+                "deliverable_details": [],
+                "session_duration_s": 120,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--dry-run"], tmp_path)
+
+        assert rc == 0, out
+        assert "would regrade" in out.lower()
+        assert "Would regrade 1 record(s)" in out
+
+        # Store must be unchanged.
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "noop"
+
+    def test_regrade_leaves_genuine_noops_unchanged(self, tmp_path: Path, monkeypatch) -> None:
+        """A noop that truly has no commits stays noop."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="genuine-noop",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": False,
+                "git_commits": [],
+                "file_writes": [],
+                "deliverables": [],
+                "deliverable_details": [],
+                "session_duration_s": 60,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--harness", "codex"], tmp_path)
+
+        assert rc == 0, out
+        assert "Regraded 0 record(s)" in out
+
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "noop"
+
+    def test_regrade_respects_annotated_outcome(self, tmp_path: Path, monkeypatch) -> None:
+        """Manually annotated outcomes are not overridden."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        rec = SessionRecord(
+            session_id="annotated-noop",
+            harness="codex",
+            outcome="noop",
+            trajectory_path=str(traj),
+            annotated_fields=["outcome"],
+        )
+        store.append(rec)
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["fix: something (ccc3333)"],
+                "file_writes": [],
+                "deliverables": ["fix: something (ccc3333)"],
+                "deliverable_details": [],
+                "session_duration_s": 200,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--harness", "codex"], tmp_path)
+
+        assert rc == 0, out
+        persisted = store.load_all()[0]
+        # Annotated outcome must not change.
+        assert persisted.outcome == "noop"
+        assert "→ productive" not in out
+        assert "Regraded 0 record(s)" in out
+
+    def test_regrade_dry_run_preserves_annotated_outcome(self, tmp_path: Path, monkeypatch) -> None:
+        """Dry-run must not report an annotated outcome as a would-regrade."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="annotated-dry-run",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+                annotated_fields=["outcome"],
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["fix: something (ccc3333)"],
+                "file_writes": [],
+                "deliverables": ["fix: something (ccc3333)"],
+                "deliverable_details": [],
+                "session_duration_s": 200,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--dry-run"], tmp_path)
+
+        assert rc == 0, out
+        assert "would regrade:" not in out.lower()
+        assert "Would regrade 0 record(s)" in out
+        assert store.load_all()[0].outcome == "noop"
+
+    def test_regrade_all_preserves_annotated_outcome(self, tmp_path: Path, monkeypatch) -> None:
+        """--outcome all still freezes operator-annotated outcomes."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="annotated-all",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+                annotated_fields=["outcome"],
+            )
+        )
+        store.append(
+            SessionRecord(
+                session_id="false-noop",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["fix: x (eee5555)"],
+                "file_writes": [],
+                "deliverables": ["fix: x (eee5555)"],
+                "deliverable_details": [],
+                "session_duration_s": 90,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "all"], tmp_path)
+
+        assert rc == 0, out
+        records = {r.session_id: r for r in store.load_all()}
+        assert records["annotated-all"].outcome == "noop"
+        assert records["false-noop"].outcome == "productive"
+
+    def test_regrade_missing_trajectory_preserves_annotated(self, tmp_path: Path) -> None:
+        """A missing trajectory must not reset an annotated outcome to unknown."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="annotated-missing-traj",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(tmp_path / "nonexistent.jsonl"),
+                annotated_fields=["outcome"],
+            )
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "noop"], tmp_path)
+
+        assert rc == 0, out
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "noop"
+        assert "reset to unknown" not in out
+
+    def test_regrade_no_trajectory_resets_to_unknown(self, tmp_path: Path) -> None:
+        """Records with missing trajectory files are reset to outcome=unknown."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="missing-traj",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(tmp_path / "nonexistent.jsonl"),
+            )
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "noop"], tmp_path)
+
+        assert rc == 0, out
+        assert "Regraded 1 record(s)" in out
+
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "unknown"
+
+    def test_regrade_harness_filter_skips_other_harnesses(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """--harness restricts regrading to matching records only."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="codex-noop",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+        store.append(
+            SessionRecord(
+                session_id="cc-noop",
+                harness="claude-code",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+
+        calls = []
+
+        def _mock_extract(path):
+            calls.append(path)
+            return {
+                "productive": True,
+                "git_commits": ["fix: x (ddd4444)"],
+                "file_writes": [],
+                "deliverables": ["fix: x (ddd4444)"],
+                "deliverable_details": [],
+                "session_duration_s": 100,
+                "inferred_category": None,
+                "usage": None,
+            }
+
+        monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _mock_extract)
+
+        rc, out = _invoke(["regrade", "--harness", "codex"], tmp_path)
+
+        assert rc == 0, out
+        # Only one extraction call (for the codex record).
+        assert len(calls) == 1
+
+        records = {r.session_id: r for r in store.load_all()}
+        assert records["codex-noop"].outcome == "productive"
+        assert records["cc-noop"].outcome == "noop"
+
+    def test_regrade_preserves_failed_on_nonproductive_extract(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Failed is process-derived; a nonproductive trajectory must not collapse it to noop."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="failed-crash",
+                harness="codex",
+                outcome="failed",
+                exit_code=1,
+                trajectory_path=str(traj),
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": False,
+                "git_commits": [],
+                "file_writes": [],
+                "deliverables": [],
+                "deliverable_details": [],
+                "session_duration_s": 12,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "failed"], tmp_path)
+
+        assert rc == 0, out
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "failed"
+        assert "→ noop" not in out
+
+    def test_regrade_all_does_not_erase_failed(self, tmp_path: Path, monkeypatch) -> None:
+        """--outcome all flips false-noops but leaves failed records intact."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="false-noop",
+                harness="codex",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+        store.append(
+            SessionRecord(
+                session_id="still-failed",
+                harness="codex",
+                outcome="failed",
+                exit_code=1,
+                trajectory_path=str(traj),
+            )
+        )
+        store.append(
+            SessionRecord(
+                session_id="policy-hit",
+                harness="codex",
+                outcome="violated_policy",
+                trajectory_path=str(traj),
+            )
+        )
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: {
+                "productive": True,
+                "git_commits": ["fix: x (eee5555)"],
+                "file_writes": [],
+                "deliverables": ["fix: x (eee5555)"],
+                "deliverable_details": [],
+                "session_duration_s": 90,
+                "inferred_category": None,
+                "usage": None,
+            },
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "all"], tmp_path)
+
+        assert rc == 0, out
+        records = {r.session_id: r for r in store.load_all()}
+        assert records["false-noop"].outcome == "productive"
+        assert records["still-failed"].outcome == "failed"
+        assert records["policy-hit"].outcome == "violated_policy"
+
+    def test_regrade_missing_trajectory_preserves_failed(self, tmp_path: Path) -> None:
+        """A missing trajectory must not reset process-derived failed to unknown."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="failed-missing-traj",
+                harness="codex",
+                outcome="failed",
+                exit_code=1,
+                trajectory_path=str(tmp_path / "nonexistent.jsonl"),
+            )
+        )
+
+        rc, out = _invoke(["regrade", "--outcome", "failed"], tmp_path)
+
+        assert rc == 0, out
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "failed"
+        assert "reset to unknown" not in out
+
+    def test_regrade_preserves_concurrent_record_updates(self, tmp_path: Path, monkeypatch) -> None:
+        """A concurrent annotation during extraction must survive rewrite."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = self._make_codex_traj(tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="race-1",
+                harness="codex",
+                model="old-model",
+                outcome="noop",
+                trajectory_path=str(traj),
+            )
+        )
+
+        def _extract(_path: Path) -> dict:
+            with store.lock():
+                records = store.load_all()
+                records[0].model = "concurrent-model"
+                if "model" not in records[0].annotated_fields:
+                    records[0].annotated_fields.append("model")
+                store.rewrite(records)
+            return {
+                "productive": True,
+                "git_commits": ["fix: race (fff6666)"],
+                "file_writes": [],
+                "deliverables": ["fix: race (fff6666)"],
+                "deliverable_details": [],
+                "session_duration_s": 80,
+                "inferred_category": None,
+                "usage": None,
+            }
+
+        monkeypatch.setattr("gptme_sessions.cli.extract_from_path", _extract)
+
+        rc, out = _invoke(["regrade", "--harness", "codex"], tmp_path)
+
+        assert rc == 0, out
+        persisted = store.load_all()[0]
+        assert persisted.outcome == "productive"
+        assert persisted.model == "concurrent-model"
+        assert "model" in persisted.annotated_fields
+
+
+# -- subagent_summary propagation through sync/regrade/dedup helpers ---------
+
+
+class TestSubagentSummaryPropagation:
+    """extract_from_path's subagent_summary must reach persisted records on
+    every lifecycle path, not just post_session (gptme-contrib#1672 review)."""
+
+    @staticmethod
+    def _extract_result() -> dict:
+        return {
+            "productive": True,
+            "session_duration_s": 120,
+            "deliverables": [],
+            "deliverable_details": [],
+            "inferred_category": "code",
+            "subagent_summary": {
+                "subagents_total": 2,
+                "subagents_depth_max": 1,
+            },
+            "usage": None,
+        }
+
+    def test_backfill_record_gains_subagent_summary(self) -> None:
+        from gptme_sessions.cli import _apply_extract_result_to_record
+
+        record = SessionRecord(session_id="s1", harness="gptme")
+        changed = _apply_extract_result_to_record(record, self._extract_result())
+
+        assert changed is True
+        assert record.subagent_summary == {
+            "subagents_total": 2,
+            "subagents_depth_max": 1,
+        }
+
+    def test_refresh_replaces_stale_subagent_summary(self) -> None:
+        from gptme_sessions.cli import _apply_extract_result_to_record
+
+        stale = {"subagents_total": 9, "subagents_depth_max": 3}
+        record = SessionRecord(session_id="s1", harness="gptme", subagent_summary=stale)
+        changed = _apply_extract_result_to_record(record, self._extract_result())
+
+        assert changed is True
+        assert record.subagent_summary == {
+            "subagents_total": 2,
+            "subagents_depth_max": 1,
+        }
+
+    def test_refresh_preserves_annotated_subagent_summary(self) -> None:
+        from gptme_sessions.cli import _apply_extract_result_to_record
+
+        annotated = {"subagents_total": 9, "subagents_depth_max": 3}
+        record = SessionRecord(session_id="s1", harness="gptme", subagent_summary=annotated)
+        record.annotated_fields.append("subagent_summary")
+        _apply_extract_result_to_record(record, self._extract_result())
+
+        assert record.subagent_summary == annotated
+
+    def test_kwargs_populates_subagent_summary(self) -> None:
+        from gptme_sessions.cli import _apply_extract_result_to_kwargs
+
+        kwargs: dict = {}
+        _apply_extract_result_to_kwargs(kwargs, self._extract_result())
+
+        assert kwargs["subagent_summary"] == {
+            "subagents_total": 2,
+            "subagents_depth_max": 1,
+        }
+
+    def test_kwargs_omits_non_dict_subagent_summary(self) -> None:
+        from gptme_sessions.cli import _apply_extract_result_to_kwargs
+
+        kwargs: dict = {}
+        result = self._extract_result()
+        result["subagent_summary"] = None
+        _apply_extract_result_to_kwargs(kwargs, result)
+
+        assert "subagent_summary" not in kwargs
+
+    def test_regrade_backfills_subagent_summary(self, tmp_path: Path, monkeypatch) -> None:
+        """Regrade's re-extraction must not persist None after a successful extract."""
+        store = SessionStore(sessions_dir=tmp_path)
+        traj = tmp_path / "traj.jsonl"
+        traj.write_text("{}\n", encoding="utf-8")
+        record = SessionRecord(
+            session_id="regrade-sum",
+            harness="codex",
+            outcome="noop",
+            trajectory_path=str(traj),
+            deliverables=[],
+        )
+        store.append(record)
+
+        monkeypatch.setattr(
+            "gptme_sessions.cli.extract_from_path",
+            lambda _: self._extract_result(),
+        )
+
+        from click.testing import CliRunner
+
+        from gptme_sessions.cli import cli
+
+        runner = CliRunner()
+        result = runner.invoke(
+            cli, ["--sessions-dir", str(tmp_path), "regrade", "--harness", "codex"]
+        )
+        assert result.exit_code == 0, result.output
+
+        persisted = store.load_all()[0]
+        assert persisted.subagent_summary == {
+            "subagents_total": 2,
+            "subagents_depth_max": 1,
+        }
+
+    def test_dedup_keeper_gains_subagent_summary_from_duplicate(self, tmp_path: Path) -> None:
+        """Dedup must copy an available summary into a keeper that lacks it."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="keeper",
+                harness="claude-code",
+                start_time="2026-05-31T10:00:00+00:00",
+                end_time="2026-05-31T10:10:00+00:00",
+                category="code",
+            )
+        )
+        store.append(
+            SessionRecord(
+                session_id="dup",
+                harness="claude-code",
+                start_time="2026-05-31T10:02:00+00:00",
+                end_time="2026-05-31T10:12:00+00:00",
+                subagent_summary={"subagents_total": 4, "subagents_depth_max": 2},
+            )
+        )
+
+        from click.testing import CliRunner
+
+        from gptme_sessions.cli import cli
+
+        runner = CliRunner()
+        result = runner.invoke(cli, ["--sessions-dir", str(tmp_path), "dedup"])
+        assert result.exit_code == 0, result.output
+
+        reloaded = {r.session_id: r for r in store.load_all()}
+        assert reloaded["keeper"].subagent_summary == {
+            "subagents_total": 4,
+            "subagents_depth_max": 2,
+        }

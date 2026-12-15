@@ -4,10 +4,43 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import yaml
 
-from gptodo.frontmatter_compat import Post, dumps, frontmatter, load, loads
+from gptodo.frontmatter_compat import Post, _BomTolerant, dumps, frontmatter, load, loads
+
+
+def test_loads_uses_safe_accelerator_when_available(monkeypatch) -> None:
+    if not hasattr(yaml, "CSafeLoader"):
+        pytest.skip("libyaml is not installed")
+    original_load = yaml.load
+    seen = []
+
+    def recording_load(stream, Loader):
+        seen.append(Loader)
+        return original_load(stream, Loader=Loader)
+
+    monkeypatch.setattr(yaml, "load", recording_load)
+    post = loads("---\nstate: waiting\n---\nbody\n")
+    assert post.metadata == {"state": "waiting"}
+    assert seen == [yaml.CSafeLoader]
+
+
+def test_loads_falls_back_to_safe_python_loader(monkeypatch) -> None:
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    post = loads("---\nstate: waiting\n---\nbody\n")
+    assert post.metadata == {"state": "waiting"}
+    assert post.content == "body\n"
+
+
+@pytest.mark.parametrize("accelerated", [True, False])
+def test_loads_rejects_python_object_tags(monkeypatch, accelerated) -> None:
+    if not accelerated:
+        monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    with pytest.raises(yaml.constructor.ConstructorError):
+        loads("---\nvalue: !!python/object/apply:builtins.str [unsafe]\n---\n")
 
 
 def test_loads_frontmatter_file(tmp_path: Path) -> None:
@@ -68,3 +101,24 @@ def test_date_round_trip_stays_iso() -> None:
     post = Post(content="body", waiting_since=date(2026, 5, 2))
     rendered = dumps(post)
     assert "waiting_since: 2026-05-02" in rendered
+
+
+@pytest.mark.parametrize("parser", ["compat", "python-frontmatter"])
+def test_bom_file_metadata_is_read(tmp_path: Path, parser: str) -> None:
+    """A leading UTF-8 BOM does not hide the frontmatter with either parser (#3073)."""
+    module = (
+        SimpleNamespace(loads=loads) if parser == "compat" else pytest.importorskip("frontmatter")
+    )
+    reader = _BomTolerant(module)
+    clean_text = "---\nstate: active\n---\nBody\n"
+    text = "\ufeff" + clean_text
+    path = tmp_path / "bom.md"
+    path.write_text(text, encoding="utf-8")
+
+    assert reader.loads(text).metadata == {"state": "active"}
+    assert reader.load(path).metadata == {"state": "active"}
+    with path.open(encoding="utf-8") as fd:
+        post = reader.load(fd)
+    assert post.metadata == {"state": "active"}
+    # The parsers differ on trailing newlines; BOM removal must preserve each one's body.
+    assert post.content == module.loads(clean_text).content

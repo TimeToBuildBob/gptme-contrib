@@ -35,13 +35,26 @@ repos:
       types-Markdown,
       pytest,
       tomli,
+      "websockets>=12.0",
+      types-pyaudio,
     ]
     args: [--config-file=mypy.ini, --explicit-package-bases]
     types: [python]
     pass_filenames: true
-    exclude: ^(packages/(gptme-lessons-extras|gptme-runloops|gptme-contrib-lib|gptodo|gptmail|gptme-activity-summary|gptme-voice|gptme-dashboard|gptme-sessions|gptme-daily-briefing|gptme-codegraph)/|plugins/)
+    # Extension-less hook entry points are scripts (not importable modules):
+    # mypy maps them to `__main__`, colliding with the `scripts` package root.
+    # Package test conftests map to module `conftest`, colliding with the root
+    # conftest.py; a tests/__init__.py would instead clash with a host repo's
+    # own `tests` package under pytest.
+    exclude: ^(packages/[^/]+/tests/conftest\.py$|packages/(bobutils|gptme-agent-utils|gptme-backoff|gptme-lessons-extras|gptme-runloops|gptme-contrib-lib|gptodo|gptmail|gptme-activity-summary|gptme-voice|gptme-dashboard|gptme-sessions|gptme-daily-briefing|gptme-codegraph|gptme-coordination|gptme-rag|gptme-vision-node|gptme-vitals)/|plugins/|dotfiles/\.config/git/hooks/(prepare-)?commit-msg$|scripts/hooks/worktree-(push-)?guard$)
 - repo: local
   hooks:
+  - id: validate-bash-continuation-comment
+    name: Reject comment lines inside backslash-continued shell commands
+    entry: python3 scripts/precommit/validators/validate_bash_continuation_comment.py
+    language: system
+    types: [shell]
+
   - id: check-markdown-links
     name: Check markdown links
     description: Verifies that relative links in markdown files are valid.
@@ -49,6 +62,31 @@ repos:
     language: system
     types: [markdown]
     pass_filenames: true
+
+  - id: verify-package-coverage
+    name: Verify packages are listed in the README package tables
+    entry: python3 scripts/verify-package-coverage.py
+    language: system
+    pass_filenames: false
+    files: ^(README\.md|packages/README\.md|packages/[^/]+/pyproject\.toml)$
+
+  - id: file-size-ratchet
+    name: Ratchet source-file sizes (no new files over 2000 lines; per-change growth budget)
+    entry: python3 scripts/precommit/validators/file_size_ratchet.py
+    args: [--growth=budget]
+    language: system
+    types: [text]
+    require_serial: true
+    always_run: true
+    verbose: true # shows growth warnings; a passing hook is otherwise silent
+
+  - id: check-root-structure
+    name: Check root directory structure
+    description: Ensures no new top-level files or directories are added without updating the allowlist.
+    entry: python3 scripts/precommit/check_root_structure.py
+    language: system
+    pass_filenames: false
+    always_run: true
 
   - id: validate-submodule-commits
     name: Validate submodule commits exist upstream
@@ -76,12 +114,13 @@ repos:
 
   - id: typecheck-packages
     name: Typecheck packages
-    description: Run mypy for all packages
-    entry: make typecheck-packages
+    description: Run mypy only for packages with staged changes (use --all for full sweep).
+    entry: python3 scripts/typecheck-changed.py
     language: system
     pass_filenames: false
+    # always run; the script filters to python files and type-relevant
+    # configs (pyproject.toml, mypy.ini, uv.lock) and exits early otherwise
     always_run: true
-    types: [python]
 
   - id: validate-lesson-metadata
     name: Validate lesson metadata
@@ -98,7 +137,7 @@ repos:
     description: Detects copy-paste code duplication across the codebase.
     entry: jscpd
     language: node
-    additional_dependencies: ['jscpd']
+    additional_dependencies: ['jscpd@3.5.10']
     pass_filenames: false
     always_run: true
     types_or: [python, javascript, shell, markdown]
@@ -111,3 +150,16 @@ repos:
     language: system
     types: [markdown]
     pass_filenames: true
+
+  # Opt-in: `prek run ty-typecheck-fast --all-files --hook-stage manual`
+  # or `make typecheck-fast`. Not a gate — ty 1.0 is ~120x faster than the
+  # per-package mypy loop but currently reports ~187 dict-literal false
+  # positives. stages: [manual] keeps it off local commits and off CI.
+  - id: ty-typecheck-fast
+    name: ty typecheck-fast (opt-in, not a gate)
+    description: Fast whole-tree ty check. Opt-in only; mypy remains the blocking type gate.
+    entry: make typecheck-fast
+    language: system
+    pass_filenames: false
+    always_run: true
+    stages: [manual]

@@ -15,8 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, TypedDict
 
+from .frontmatter_compat import frontmatter
 from .utils import (
+    SubtaskCount,
     TaskInfo,
+    build_dependency_universe,
+    count_subtasks,
     load_tasks,
 )
 
@@ -28,6 +32,7 @@ class CheckDetails(TypedDict, total=False):
 
     completed: int
     total: int
+    skipped: int
     percentage: float
     resolved: list[str]
     unresolved: list[str]
@@ -81,16 +86,67 @@ class CheckerConfig:
 
 
 # Valid state transitions
+#
+# `expired` (Gordon 2026-07-01) is a *soft-terminal* state — auto-reaped by
+# `gptodo expire` when a task has been quiet in backlog/todo/someday for
+# longer than the expire window. Unlike done/cancelled it CAN be revived
+# without --force (an operator noticing "wait, this is still relevant" is
+# a normal path, not a policy break), but it is excluded from `next`/`ready`
+# so the queue doesn't grow unboundedly.
 VALID_TRANSITIONS: dict[str, list[str]] = {
-    "backlog": ["todo", "someday", "cancelled"],
-    "todo": ["active", "backlog", "someday", "cancelled"],
-    "active": ["ready_for_review", "waiting", "someday", "done", "cancelled"],
-    "ready_for_review": ["active", "done", "cancelled"],  # Can go back to active if review fails
-    "waiting": ["active", "someday", "cancelled"],
-    "someday": ["backlog", "todo", "cancelled"],  # Can be revived back to actionable lanes
+    "backlog": ["todo", "active", "waiting", "done", "draft", "someday", "cancelled", "expired"],
+    "todo": [
+        "active",
+        "waiting",
+        "done",
+        "ready_for_review",
+        "backlog",
+        "draft",
+        "someday",
+        "cancelled",
+        "expired",
+    ],
+    "active": ["ready_for_review", "waiting", "draft", "someday", "done", "cancelled"],
+    "ready_for_review": [
+        "active",
+        "todo",  # Review sends the work back to the queue
+        "waiting",
+        "someday",
+        "done",
+        "cancelled",
+    ],  # Review may find an external gate
+    "waiting": ["active", "todo", "backlog", "done", "ready_for_review", "someday", "cancelled"],
+    "draft": ["backlog", "todo", "cancelled"],  # Release the plan, or drop it
+    "someday": [
+        "backlog",
+        "todo",
+        "waiting",  # Revived onto a real blocker
+        "done",  # Found already complete
+        "cancelled",
+        "expired",
+    ],  # Can be revived back to actionable lanes
     "done": [],  # Terminal state
     "cancelled": [],  # Terminal state
+    "expired": ["backlog", "todo", "cancelled"],  # Soft-terminal: revive without --force
 }
+
+
+def _gate_subtask_counts(task: TaskInfo) -> SubtaskCount:
+    """Count checklist entries the way the CLI done gate does.
+
+    ``TaskInfo.subtasks`` also counts checkbox text inside fenced code examples,
+    so a done task with an example ``- [ ]`` would fail here while the done
+    gate accepts it. Recount with ``checklist_only=True``; fall back to the
+    loaded counts if the file cannot be read.
+    """
+    path = getattr(task, "path", None)
+    if path is None:
+        return task.subtasks
+    try:
+        content = frontmatter.load(path).content
+    except (OSError, ValueError):
+        return task.subtasks
+    return count_subtasks(content, checklist_only=True)
 
 
 def check_subtask_completion(task: TaskInfo) -> CheckResultDict:
@@ -103,23 +159,31 @@ def check_subtask_completion(task: TaskInfo) -> CheckResultDict:
         "details": details,
     }
 
-    if task.subtasks.total == 0:
+    subtasks = _gate_subtask_counts(task)
+    if subtasks.total == 0:
         result["message"] = "No subtasks defined"
         return result
 
-    completion_pct = (task.subtasks.completed / task.subtasks.total) * 100
-    details["completed"] = task.subtasks.completed
-    details["total"] = task.subtasks.total
+    # ``total`` includes intentionally-skipped items on purpose, so marking the
+    # hard criteria skipped cannot drive this to 100% (see count_subtasks).
+    completion_pct = (subtasks.completed / subtasks.total) * 100
+    details["completed"] = subtasks.completed
+    details["total"] = subtasks.total
+    details["skipped"] = subtasks.skipped
     details["percentage"] = completion_pct
+
+    skipped_note = f", {subtasks.skipped} intentionally skipped" if subtasks.skipped else ""
 
     if task.state in ["done", "ready_for_review"] and completion_pct < 100:
         result["passed"] = False
         result["message"] = (
-            f"Task marked as {task.state} but only {task.subtasks.completed}/{task.subtasks.total} "
-            f"subtasks completed ({completion_pct:.0f}%)"
+            f"Task marked as {task.state} but only {subtasks.completed}/{subtasks.total} "
+            f"subtasks completed ({completion_pct:.0f}%){skipped_note}"
         )
     else:
-        result["message"] = f"{task.subtasks.completed}/{task.subtasks.total} subtasks completed"
+        result["message"] = (
+            f"{subtasks.completed}/{subtasks.total} subtasks completed{skipped_note}"
+        )
 
     return result
 
@@ -256,7 +320,10 @@ def run_checker(
 
     # Check 2: Dependency resolution
     if config.verify_dependencies:
-        dep_check = check_dependency_resolution(task, all_tasks)
+        # Archived prerequisites still resolve (same lookup as ready/next).
+        dep_check = check_dependency_resolution(
+            task, build_dependency_universe(all_tasks, tasks_dir)
+        )
         checks.append(dep_check)
         if not dep_check["passed"]:
             all_passed = False

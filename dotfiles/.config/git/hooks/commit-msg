@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Reject commit messages containing a stray ``<think>``/``</think>`` line.
+
+A line that is only a reasoning tag means the model stream that wrote the
+message was corrupted at that point (gptme/gptme#4803). The surrounding text
+is not trustworthy either, so the message is rejected rather than cleaned:
+rewrite it. Inline mentions and fenced examples are allowed, so commits
+*about* the tags still go through. Indent the example inside a fence if a
+message must show a bare tag line.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+REASONING_TAGS = frozenset({b"<think>", b"</think>"})
+# Any indentation: a fence nested in a list is still an example, and a
+# misread fence can only let a commit through, never reject one.
+_FENCE = re.compile(rb"[ \t]*(`{3,}|~{3,})(.*)")
+_SCISSORS = re.compile(rb"(\S) -{24} >8 -{24}")
+_HUNK = re.compile(rb"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@.*")
+
+
+def _verbose_diff_follows(lines: list[bytes], scissors: int) -> bool:
+    """True when a scissors line is followed by a verbose-shaped diff block.
+
+    Git writes the scissors line, its own comment lines, then ``diff --git``.
+    Its unchanged context lines (`` <think>``) would otherwise strip to a bare
+    tag. This shape alone does not prove Git will discard the suffix.
+    """
+    marker = _SCISSORS.fullmatch(lines[scissors])
+    if marker is None:
+        return False
+
+    for line in lines[scissors + 1 :]:
+        if line.startswith(b"diff --git "):
+            return True
+        if line.startswith(marker[1]):
+            continue
+        return False
+    return False
+
+
+def stray_tag_lines(content: bytes) -> list[int]:
+    """1-based line numbers of bare reasoning tags outside fenced blocks."""
+    found: list[int] = []
+    fence: bytes | None = None
+    lines = content.splitlines()
+    # Diff context has a single-space prefix. Ignore that prefix only inside
+    # a scissors/diff block, but keep checking unprefixed tags: -m can retain
+    # diff-shaped text, and GIT_EDITOR=: is also a valid explicit editor.
+    in_diff = False
+    old_left = new_left = 0
+    for number, line in enumerate(lines, start=1):
+        if fence is None and _verbose_diff_follows(lines, number - 1):
+            in_diff = True
+        hunk = _HUNK.fullmatch(line) if in_diff else None
+        if hunk:
+            old_left = int(hunk[1]) if hunk[1] is not None else 1
+            new_left = int(hunk[2]) if hunk[2] is not None else 1
+        elif old_left or new_left:
+            if line.startswith(b" ") and old_left and new_left:
+                old_left -= 1
+                new_left -= 1
+                continue
+            if line.startswith(b"-") and old_left:
+                old_left -= 1
+            elif line.startswith(b"+") and new_left:
+                new_left -= 1
+            elif not line.startswith(b"\\"):
+                old_left = new_left = 0
+        if not line:
+            in_diff = False
+            old_left = new_left = 0
+        marker = _FENCE.fullmatch(line)
+        if fence is not None:
+            if (
+                marker
+                and marker[1][:1] == fence[:1]
+                and len(marker[1]) >= len(fence)
+                and not marker[2].strip()
+            ):
+                fence = None
+        elif marker and (marker[1][:1] == b"~" or b"`" not in marker[2]):
+            fence = marker[1]
+        elif line.strip() in REASONING_TAGS:
+            found.append(number)
+    return found
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or not Path(sys.argv[1]).is_file():
+        return 0
+    lines = stray_tag_lines(Path(sys.argv[1]).read_bytes())
+    if not lines:
+        return 0
+    where = ", ".join(map(str, lines))
+    print(
+        f"commit-msg: rejected: bare <think>/</think> line(s) at {where}.\n"
+        "This usually means the model stream that wrote the message was\n"
+        "corrupted. Rewrite the message rather than deleting the tag; the\n"
+        "surrounding text may be damaged too. Fence the tag in a code block\n"
+        "if the commit is about it.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

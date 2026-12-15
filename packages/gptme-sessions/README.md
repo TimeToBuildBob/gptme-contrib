@@ -1,117 +1,522 @@
 # gptme-sessions
 
-Session tracking and analytics for agents. Supports trajectories from gptme, Claude Code, Codex, and Copilot.
+Session tracking and analytics for AI coding agents: discover trajectories from gptme, Claude
+Code, Codex, Copilot CLI, Pi and Antigravity CLI (`agy`), extract productivity signals (commits, file writes, errors,
+token usage, cost), and keep an append-only JSONL ledger you can query, grade and audit.
 
-Provides an append-only JSONL-based session record system that any agent can use to track operational metadata across sessions: which harness ran, what model was used, what type of work was done, and the outcome.
+**Status:** beta, actively developed. The `SessionRecord`/`SessionStore` API and the core CLI
+(`sync`, `query`, `stats`, `post-session`) are stable in practice; analysis commands evolve
+faster.
 
-## Installation
+## Why / when to use it
+
+Once an agent runs many sessions — often across several harnesses and models — you need to answer
+questions like *which model/backend actually ships work?*, *how many sessions were no-ops?*,
+*what did last week cost?* or *which session wrote this line?* `gptme-sessions` normalises each
+harness's native trajectory format into one record schema (harness, provider, model, run type,
+category, outcome, duration, tokens, cost, deliverables) so those questions are one command away.
+
+Related:
+
+- [gptme-runloops](../gptme-runloops/README.md) — runs the sessions this package records
+- [gptme-dashboard](../gptme-dashboard/README.md) — shows session stats from this store in a web UI
+- [gptme-usage](../gptme-usage/README.md) — model registry and cost math (optional `cost` extra)
+
+## Install
+
+Not published on PyPI. Install from the repository:
 
 ```bash
-pip install gptme-sessions
+uv tool install "git+https://github.com/gptme/gptme-contrib#subdirectory=packages/gptme-sessions"
+# or, from a clone of gptme-contrib:
+uv pip install -e packages/gptme-sessions
 ```
 
-## Usage
+Extras: `shell-parse` (tree-sitter-bash for more robust commit/heredoc detection) and `cost`
+(depends on [gptme-usage](../gptme-usage/README.md), also not on PyPI — install it from the repo
+first).
 
-### Python API
+## Quickstart
+
+```bash
+gptme-sessions discover --since 7d    # find trajectories on this machine (read-only)
+gptme-sessions sync --since 14d       # import them into the store (idempotent, deduplicates)
+gptme-sessions                        # 30-day summary
+gptme-sessions query --model opus --since 7d
+```
+
+The store lives in `~/.local/share/gptme-sessions/` (override with `GPTME_SESSIONS_DIR` or
+`--sessions-dir`).
+
+## PR deliverables
+
+Gptme and Codex signal extraction emits `pull_request` deliverables for PR URLs
+returned by a matching `gh pr create` tool call, with `gh_pr_create` action evidence.
+This covers gptme's `shell` and native `gh` tools and Codex's `exec_command` and
+JS-wrapped `exec` calls. Codex shell-session polling via `write_stdin` retains the
+creation association, including a structured running-session result from custom
+`exec`. Non-empty stdin invalidates that association. Custom `exec` results require
+a parsed zero exit code before credit; `Script completed` alone confirms the JS
+wrapper finished, not that its shell command succeeded. Duplicate result URLs are
+counted once per session. A shell creation must stand alone or follow only a silent
+`cd /absolute/path` command; arbitrary preceding commands can print unrelated PR
+URLs into the same output and are conservatively excluded.
+
+Read-only `gh pr view` calls, push invitations (`/pull/new/branch`), dry runs,
+unmatched results, and explicitly failed commands are not credited as PR creation.
+Existing records need a forced signal refresh; `sync --signals` alone may skip
+records that already have an outcome:
+
+```bash
+gptme-sessions regrade --harness gptme --outcome all --since 7d
+gptme-sessions regrade --harness codex --outcome all --since 7d
+```
+
+`regrade` also refreshes other extractor-owned fields and outcomes, while preserving
+manual annotations and process-level failures. Back up the store before a broad
+historical refresh.
+
+## Native gptme child sessions
+
+`read_session_tree()` and signal extraction resolve native gptme children from
+sibling `subagent-*/conversation.jsonl` directories in the parent's logs root.
+Each child must carry an absolute `parent_logdir` in `subagent-meta.json` that
+matches its parent directory. Nested children are resolved by the same identity;
+missing or malformed metadata is not guessed from names or modification times.
+This works for both retained per-run logs roots and legacy logs roots.
+
+Child tokens, tools, duration and mutation classification feed the parent's
+`subagent_summary`; the parent's model identity remains its own. Incomplete
+children with retained transcripts are counted, not silently dropped. Existing
+Claude Code flat/workflow layouts remain supported.
+
+## Python API
 
 ```python
 from pathlib import Path
 from gptme_sessions import SessionRecord, SessionStore
 
-# Create a store (defaults to ./state/sessions/)
-store = SessionStore(sessions_dir=Path("state/sessions"))
+store = SessionStore(sessions_dir=Path("state/sessions"))  # default: GPTME_SESSIONS_DIR or ~/.local/share/gptme-sessions
 
-# Append a session record
 store.append(SessionRecord(
-    harness="claude-code",
-    model="opus",
+    harness="pi",
+    provider="openai-codex",
+    model="gpt-5.6-luna",
     run_type="autonomous",
     category="code",
     outcome="productive",
+    stop_reason="stop",
+    cost_usd=0.0004264,
     duration_seconds=2400,
     deliverables=["abc123"],
 ))
 
-# Query records
-recent = store.query(model="opus", since_days=7)
-
-# Get stats
+recent = store.query(model="gpt-5.6-luna", since_days=7)
 stats = store.stats()
 print(f"Success rate: {stats['success_rate']:.0%}")
 ```
 
-### CLI
+Also exported: `post_session()` (the full record-a-session pipeline), `extract_from_path()` /
+`extract_signals*()` (per-harness signal extraction), `discover_*_sessions()`, and
+`normalize_model()`. Build agent-specific features (journal parsing, backfills) on top of these.
+
+For trailer-first attribution, callers may supply
+`post_session(repo_commits={"owner/repo": [full_sha, ...]})` independently of
+workspace-range `deliverables`. The caller must verify each commit's
+`Git-Session-Id` matches the immutable session ID. These discoveries recover
+SHA-less truncated output, retain `repo` and full `sha` on commit details, and
+count as `session_trailer_owned`. Explicit foreign `commit_trailers` still win.
+Pass `commit_files` and `bookkeeping_path_prefixes` to retain bookkeeping-only
+commit weighting. Excluding a foreign trajectory commit also recomputes grade
+and productivity from the remaining signals.
+
+## CLI
+
+### Recording sessions
 
 ```bash
-# Show stats (default — auto-falls back to discover if store is empty)
-gptme-sessions stats
-
-# Show details for a single session by ID (or prefix)
-gptme-sessions show a1b2c3d4
-gptme-sessions show a1b2 --json
-
-# Query with filters
-gptme-sessions query --model opus --since 7d
-gptme-sessions query --run-type autonomous --outcome productive --json
-
-# Run analytics (duration distribution, NOOP rates, trends)
-gptme-sessions runs --since 14d
-
-# Discover trajectory files across all harnesses (no store required)
-gptme-sessions discover --since 7d
-gptme-sessions discover --harness claude-code --signals
-
-# Import discovered sessions into the store (safe to re-run — deduplicates)
-gptme-sessions sync --since 14d
-gptme-sessions sync --signals  # extract productivity signals (slower)
-gptme-sessions sync --dry-run  # preview what would be imported
-
-# Annotate an existing session record (amend fields after the fact)
-gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
-gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
-
-# Score recent sessions with an LLM judge (goal-alignment rating 1–5)
-gptme-sessions judge
-gptme-sessions judge --last 5
-gptme-sessions judge --update-store  # write scores back to the store
-
-# Record a session at the end of an agent run (full pipeline)
+# Record a session at the end of an agent run: extract signals, determine outcome, append
 gptme-sessions post-session --harness gptme --model opus \
   --trajectory ~/.local/share/gptme/logs/2026-03-07-foo/conversation.jsonl
 
-# Append a record manually (deprecated: prefer post-session or sync)
-gptme-sessions append --harness claude-code --model opus --outcome productive
+# Reasoning telemetry: --reasoning-profile is the semantic intent (routine|default|deep);
+# --reasoning-effort is the backend-native level (free-form; filled from the trajectory if omitted)
+gptme-sessions post-session --harness claude-code --model <model> \
+  --reasoning-profile deep --reasoning-effort high --trajectory ~/.claude/projects/x/id.jsonl
 
-# Custom sessions directory
-gptme-sessions --sessions-dir /path/to/state/sessions stats
+# Or import whatever is on disk
+gptme-sessions sync --since 14d
+gptme-sessions sync --signals    # also extract productivity signals (slower)
+gptme-sessions sync --dry-run
+
+# Amend a record after the fact (ID prefix match)
+gptme-sessions annotate a1b2c3d4 --outcome productive --add-deliverable pr#42
+gptme-sessions annotate a1b2 --duration 3600 --token-count 50000
 ```
 
-## Model Normalization
+`post-session --harness` accepts `gptme`, `claude-code`, `codex`, `copilot-cli`, `pi` and `agy`.
+`append` still exists but is deprecated in favour of `post-session`/`sync`.
 
-Model names are automatically normalized to short canonical forms:
+### Querying
 
-| Input | Normalized |
-|-------|-----------|
-| `claude-opus-4-6` | `opus` |
-| `anthropic/claude-sonnet-4-5` | `sonnet` |
-| `openrouter/anthropic/claude-haiku-4-5` | `haiku` |
-| `gpt-5.3-codex` | `gpt-5.3-codex` |
+```bash
+gptme-sessions stats
+gptme-sessions show a1b2 --json
+gptme-sessions query --run-type autonomous --outcome productive --json
+gptme-sessions export --format csv --category code --model opus -o sessions.csv
+gptme-sessions runs --since 14d     # duration distribution, NOOP rates, trends
+gptme-sessions cost --days 7 --by-model
+gptme-sessions search "rate limit" --days 30
+```
 
-## Storage Format
+`--since` accepts sub-day windows and natural phrasing (`30m`, `2h`, `7d`, `2w`,
+`"2 hours ago"`, `all`).
 
-Records are stored as append-only JSONL (one JSON object per line):
+### Searching and citing transcripts
+
+```bash
+gptme-sessions index                              # build or update; re-reads only changed files
+gptme-sessions search 'why "merge queue" draft'   # ranked excerpts, each with a citation
+gptme-sessions read 2026-03-01-dancing-fish:42    # verbatim turns around that citation
+gptme-sessions read a1b2c3d4 --around 42 --window 5
+gptme-sessions read a1b2c3d4:0 --find "merge queue"  # jump inside a long turn
+gptme-sessions schema                             # tables, columns, counts, sample rows
+gptme-sessions sql "SELECT harness, count(*) FROM sessions GROUP BY 1"
+```
+
+`index` puts every discovered transcript (gptme, Claude Code, Codex, Copilot, Pi, agy) into a SQLite
+FTS5 database, one row per turn. It is a cache: delete it, or pass `--rebuild`, at any time.
+Subagent transcripts that discovery does not list are not indexed.
+
+- **Location**: `~/.local/share/gptme-sessions-index/index.db`, or `GPTME_SESSIONS_INDEX`. The file
+  is 0600 and is refused inside a git work tree, because it holds full transcript text.
+  Existing non-index files are never overwritten, even with `--rebuild`. An unrecognizable
+  corrupt index must be moved aside explicitly before rebuilding.
+- **Citations**: `<session_id>:<seq>`, where `seq` is the turn's position in the normalized
+  transcript. `search` prints them and `read` accepts them. They stay valid while a transcript is
+  only appended to; a rewritten transcript can shift them, so keep the quote next to the citation.
+  When copies share a session id, indexed search, `read` and SQL use `<transcript_path>:<seq>`.
+- **`search`**: with an index, every word must occur in the same turn, `"quoted phrases"` match in
+  order, and there is no default day window. If no turn has every word it shows partial matches and
+  says so. Without an index, or with `--scan`/`--case-sensitive`, it is the substring scan of the
+  last 30 days. The index only knows what the last `index` run saw; `search` prints when that was.
+- **`read`**: verbatim except that long base64 runs are replaced by their length.
+- **`sql`**: one statement on a read-only connection whose authorizer denies writes, `ATTACH` and
+  state-changing pragmas, with a time limit and row/value caps. `turns_fts.rowid = turns.id`.
+
+### Scoped index API for tool integrations
+
+`session_index.search_index` and `read_turns` accept optional `sources` and
+`exclude_roles` keyword arguments. `sources` maps **canonical absolute `Path`s**
+to the expected indexed `(size, mtime_ns)` fingerprints. Use the public
+`session_index.source_fingerprint(path)` helper after authorizing a source:
+it includes full-log companions for native agy logs, unlike `path.stat()`.
+Companion detection may inspect the source, so this is not an authorization
+helper. `None` keeps the CLI's
+unrestricted cached-snapshot behavior; `{}` authorizes no sources. The caller
+must enforce its own logs root, harness, symlink and test-session policy before
+building this allowlist. It is not safe to filter just the top search results.
+
+Scoped search applies the source/fingerprint and role predicates **before ranked
+session selection and LIMIT**, including partial-match fallback. A temporary
+SQLite relation supports large allowlists without one SQL placeholder per path.
+Scoped snippets always cite `<exact_source_path>:<normalized_seq>`, even for a
+currently unique session ID. `IndexSearch.source_fingerprints` carries the indexed
+fingerprint for each returned source. This does not convert normalized seq into
+an original-message offset.
+
+Scoped reads accept only exact allowed source paths, not IDs, record aliases or
+prefixes. Search/read lookups and indexed fingerprints use one SQLite read
+snapshot. Live size/mtime and canonical-path checks detect source changes before
+and after fetching; stale reads raise `SessionIndexError` rather than silently
+reading another generation. Citation reads inspect only the cited allowed source,
+not every other source in the supplied mapping. A source changing during scoped
+search aborts that query with `SessionIndexError`; retry with a refreshed scope,
+or use the caller's explicit native fallback, rather than treating it as zero
+hits or returning an incomplete ranking. These are best-effort local mutation checks, not a
+cryptographic or atomic filesystem/database snapshot guarantee. Rebuild and search
+again after a stale receipt. Excluded roles are omitted without renumbering seq;
+a citation centered on an excluded turn is refused. Character offsets still page
+the stored rendered turn. No core chats adapter or automatic reindex is installed
+by this backend API.
+
+### Threads
+
+```bash
+gptme-sessions threads --since 7d --json   # each session's best predecessor + thread id
+gptme-sessions thread a1b2                  # one session's ancestry and descendants
+```
+
+`threads` mines evidence links between sessions (parent ids, journal mentions,
+cited commits, shared tasks/PRs) and keeps each session's single strongest link
+to an earlier one, so each tree is a thread of work (`gptme_sessions.threads`).
+Journals named by `journal_path` are digested for references; relative paths
+resolve against `--journal-root` (default: the record's project dir).
+`--agent` names the agent the records belong to; `--min-weight` and
+`--coherence` tune link strength and the topic-coherence penalty.
+
+### All commands
+
+| Group | Commands |
+|-------|----------|
+| Record | `post-session`, `sync`, `annotate`, `append` (deprecated), `stamp-attempt-kind` |
+| Inspect | `stats` (also the default with no subcommand), `query`, `show`, `export`, `runs`, `yield`, `cost`, `cost-attribution` |
+| Search | `index`, `search`, `read`, `sql`, `schema` |
+| Trajectories | `discover`, `signals PATH` (productivity signals, grade, `--usage`), `transcript PATH` (normalised transcript), `replay TARGET` (terminal replay) |
+| Classify & grade | `classify`, `classify-stats`, `auto-tag`, `judge`, `regrade`, `repair-grades` |
+| Maintenance | `dedup` (merge duplicate records), `rotate` (archive records older than `--keep-days`, default 30) |
+| Provenance | `blame`, `refs`, `threads`, `thread ID` |
+
+Run `gptme-sessions <command> --help` for options.
+
+`judge` scores autonomous-session journal entries (`journal/YYYY-MM-DD/autonomous-session-*.md`)
+for goal alignment (0.0–1.0 plus a one-line reason) with an LLM; the default model is Claude
+Haiku via `ANTHROPIC_API_KEY`, and other provider-prefixed models route through gptme when it is
+installed. `--update-store` writes scores back to matching records.
+
+Set `GPTME_SESSIONS_JUDGE_MODEL` before starting the process to override the default
+for the judge APIs and CLI (an explicit `--model` still takes precedence). For example,
+`GPTME_SESSIONS_JUDGE_MODEL=openrouter/anthropic/claude-haiku-5.5` selects the cheaper
+OpenRouter route for short prompts. This route requires the optional `gptme` package
+and an OpenRouter key; it does not replace the Anthropic-direct default for other installs.
+The working judge resolves `OPENROUTER_API_KEY_JUDGE`, then
+`OPENROUTER_API_KEY_LLM_JUDGE`, then shared `OPENROUTER_API_KEY`, checking the
+process environment before gptme configuration. It never borrows an isolated
+`OPENROUTER_API_KEY_EVAL`: journal/session material is working context even when
+used for measurement. If no permitted key resolves, the OpenRouter judge returns
+no score before initialization or inference. This key-purpose boundary does not
+attest the provider's effective data policy; retain provider/account privacy
+controls separately. Non-OpenRouter routes are unchanged.
+
+### Session provenance (`blame`)
+
+`blame` answers *"which AI session produced this line / commit?"* by correlating git
+author-dates with session time windows from the store.
+
+```bash
+gptme-sessions blame src/watchdog.py
+gptme-sessions blame src/watchdog.py --line 42
+gptme-sessions blame src/watchdog.py --limit 5 --json
+gptme-sessions blame gptme/gptme-contrib#1252          # PR/issue ref; needs an authenticated gh CLI
+gptme-sessions blame src/hello.py --records /path/to/session-records.jsonl
+```
+
+A runnable, self-contained demo lives in
+[`examples/sessions-blame/`](examples/sessions-blame/README.md).
+
+### Reverse lookup (`refs`)
+
+`refs` answers *"which local sessions touched `owner/repo#N`, how, when, and how do I jump back into one?"* offline from the transcript index (`session_refs` table). Unlike `blame`, it sees reviewers, mergers, CI fixers and readers, not only commit authors.
+
+```bash
+gptme-sessions refs gptme/gptme#123
+gptme-sessions refs https://github.com/gptme/gptme/pull/123/files --since 7d --min-action viewed
+gptme-sessions refs gptme/gptme#123 --gh     # opt-in gh call for head repository + branch (including forks)
+gptme-sessions refs --session <session-id>   # everything one session touched
+gptme-sessions refs gptme/gptme#123 --json
+```
+
+Limits: `refs` only sees trajectories on **this host** and is only as fresh as the last `gptme-sessions index` run. Bare `gh` commands whose working directory is gone or ambiguous at index time are stored with `repo IS NULL` and reported in the footer rather than guessed. Compound shell calls have no per-command output provenance: creation URLs and checkout branches are recovered only from a single command's paired result. Commands inside substitutions are indexed as attempted actions with unknown success, without borrowing the outer command's output. An implicit PR head is not inferred from a prior push destination: use an explicit `--head` in the recorded creation command, or opt into `refs --gh` to resolve the head repository and branch.
+
+Abandoned-work SQL example (sessions that acted on a PR that no indexed session ever merged):
+
+```sql
+SELECT r.repo || '#' || r.number AS ref,
+       count(DISTINCT r.session_key) AS sessions,
+       max(r.ts) AS last_ts
+FROM session_refs r
+WHERE r.repo IS NOT NULL AND r.number IS NOT NULL
+  AND r.action IN ('created', 'pushed', 'reviewed', 'commented', 'edited')
+  AND NOT EXISTS (
+    SELECT 1 FROM session_refs m
+    WHERE m.repo = r.repo AND m.number = r.number AND m.action = 'merged' AND m.ok = 1
+  )
+GROUP BY r.repo, r.number
+ORDER BY last_ts DESC
+LIMIT 20;
+```
+
+### Journal path pre-allocation
+
+Concurrent launches can share a short session label, so the journal basename is not
+unique on its own. `journal_path` reserves the file before the session is dispatched,
+using `O_EXCL` creation plus a run-owned reservation record:
+
+```bash
+python -m gptme_sessions.journal_path --journal-dir journal --run-type autonomous \
+  --label ab12 --uuid "$SESSION_UUID"
+# -> /path/to/journal/2026-11-07/autonomous-session-ab12.md
+```
+
+- A colliding label moves to a UUID-suffixed candidate instead of opening another
+  run's journal.
+- A re-dispatched run (same `--uuid`, run type and label) reuses the exact path
+  it already owns, including after UTC midnight when `--date` is omitted. An
+  explicit `--date` scopes lookup to that date. Lookup and allocation share a
+  persistent namespace lock so midnight-straddling callers cannot split a run.
+- An existing journal with no reservation record is treated as historical and never
+  adopted, so a new session cannot overwrite it.
+- The file is created empty; the session writes it.
+- Paths are normalized to absolute paths, so equivalent relative/absolute inputs
+  share retry identity.
+
+Allocation uses a persistent POSIX `flock` file per candidate to serialize threads
+and processes. Ownership is published atomically **after** exclusive journal
+creation. If an allocator crashes before publication, its unowned empty file is
+conservatively skipped on retry; after publication, the reservation is reusable.
+Lock files must not be removed while allocators can be running. This helper
+requires POSIX `flock` support (Linux/macOS).
+
+Reservations default to
+`<journal-dir>/../state/session-journal-reservations/<journal-dir-name>` so sibling
+journal trees have independent owner namespaces. Paths use the resolved journal
+directory name. The location can be moved with `--reservation-dir`; give independent
+journal trees distinct explicit reservation directories. Corrupt or mismatched
+reservation metadata fails closed (exit 1) rather than guessing. Historical lookup
+validates the complete owner record before skipping another run; retries find
+existing owned suffixes before attempting newly available canonical paths.
+
+`--date` must be a valid `YYYY-MM-DD` calendar date. Run type, label and UUID must
+be non-empty filename components without path separators or NUL. Invalid inputs
+fail before any directories or journal files are created.
+
+### Dispatch provenance (`dispatch_cause`)
+
+`dispatch_cause` answers *"what launched this session?"* — a worker spawn, an event, a
+scheduled slot, a task claim, or systemd — and records it before the agent runs, so a
+runner that dies before `post_session` still leaves provenance.
+
+```bash
+python -m gptme_sessions.dispatch_cause --workspace .                    # print the cause
+python -m gptme_sessions.dispatch_cause --workspace . --refresh          # re-infer from this env
+python -m gptme_sessions.dispatch_cause --workspace . --record-start     # also append the start ledger
+python -m gptme_sessions.dispatch_cause --workspace . --trigger          # spawn|dispatch|timer|unknown
+```
+
+A dispatcher exports the printed JSON as `AGENT_DISPATCH_CAUSE`, and `post_session`
+records it with no further wiring. Inference is identifier-only — event payloads and
+dispatcher prompt text stay in the stores that already own them.
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_DISPATCH_CAUSE` | Explicit JSON cause; wins unless `--refresh` is passed |
+| `AGENT_DISPATCH_KIND` / `AGENT_DISPATCH_ID` | Spawn kind (`worker`, `fanout`, `fanout-btb`) and its id |
+| `AGENT_PARENT_SESSION_ID` | Recorded as `parent_session_id`; never inferred |
+| `AGENT_SESSION_ID`, `AGENT_RECEIPT_SESSION_ID` | Session id for the start ledger |
+
+Explicit spawn kinds take precedence over event, PM and task-selection variables
+that a child may inherit. Fanout retains its selected `task` as context while its
+cause kind/id identify the spawn; workers clear inherited task context. Without an
+explicit spawn kind, event, PM, task and systemd inference keep that order.
+
+Legacy `BOB_*` spellings remain read as aliases (gptme/gptme-contrib#1724). Inference
+also recognises dispatcher-owned protocols that are not agent-branded: `CASCADE_*`
+selection state, `EVENT_ID`/`EVENT_URL`/`EVENT_TRIGGER_TYPE`, `PM_DISPATCH_ID` with
+`PM_WORK_FILE`, and systemd's `INVOCATION_ID`. A `systemd` cause classifies as
+`unknown` rather than `timer`: an invocation id proves a service ran, not that a
+timer fired it.
+
+### Accepted-outcome yield (`yield`)
+
+`yield` answers *"which dispatch sources produce work someone else accepts?"* It
+groups sessions by `dispatch_cause.kind`, extracts each session's items, and joins
+them to outcomes the host supplies. The package never calls GitHub or reads a task
+tracker: deciding acceptance is the host's job.
+
+```bash
+gptme-sessions yield --since 14d --outcomes outcomes.jsonl [--outcomes more.jsonl] [--json]
+```
+
+- **Items**: `task:<id>` from `dispatch_cause.task`, else `pr:<owner/repo#n>`
+  (lowercase) from `dispatch_cause.pr`, else the PR URLs in `deliverables`. A session
+  with none is *unkeyed*: a coverage gap, never zero yield.
+- **Outcomes file**: JSONL rows `{"item": KEY, "outcome": LABEL}`; the last row per
+  item wins, and an item with no row is `pending`. Unknown labels are an error.
+- **Labels**: `accepted` (someone other than the agent acted on it), `durable` (the
+  agent's own lasting work, e.g. a self-merge), `zero`, `harmful`, `closed` — these
+  five are *decided* — plus `unverified` (e.g. merged, merger unknown) and `pending`.
+- **Per source**: `sessions`, `keyed_sessions`, `unkeyed_sessions`, `coverage`,
+  `items`, `outcomes`, `decided`, `accepted_yield` (accepted / decided) and
+  `sessions_per_accepted`, which divides *all* of the source's sessions and so is a
+  cost ceiling.
+
+## Where trajectories are discovered
+
+| Harness | Default location | Override |
+|---------|------------------|----------|
+| gptme | `~/.local/share/gptme/logs` | `GPTME_LOGS_DIR` |
+| Claude Code | `~/.claude/projects` | `CLAUDE_HOME` (uses `$CLAUDE_HOME/projects`); extra roots via `GPTME_CC_EXTRA_PROJECTS_DIRS` |
+| Codex | `~/.codex/sessions` | `CODEX_SESSIONS_DIR` |
+| Copilot CLI | `~/.copilot/session-state` | `COPILOT_STATE_DIR` |
+| Pi (native v3) | `~/.pi/agent/sessions` | `PI_CODING_AGENT_SESSION_DIR`, else `sessionDir` in Pi's `settings.json`, else `$PI_CODING_AGENT_DIR/sessions` |
+| Antigravity CLI (`agy`, native) | `~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl` | `AGY_BRAIN_DIR` |
+
+Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
+
+Discovery and sync never modify or delete trajectories: a record keeps the source
+`trajectory_path` but does not own the file, so keep (or back up) your trajectories. For Pi,
+print-mode streams and unsupported session versions are skipped with a warning rather than
+recorded as false no-ops, and a session Pi is still writing is read up to its last complete line.
+
+For agy, the session id is the brain directory's full UUID. Fields the compact log marks in
+`truncated_fields` are restored from the matching step in `transcript_full.jsonl`, and the index
+re-reads a session when only that companion changes. Native results carry no call IDs, so tool
+results are not paired with calls and git commits are not inferred. agy records no price, so
+cost stays unknown. A runner-wrapper log (`session_meta` with `harness: "agy"`) is read as a
+prompt/response summary when passed explicitly; it is not auto-discovered.
+
+## Records and storage
+
+Records are append-only JSONL (`session-records.jsonl`, one object per line); `rotate` moves old
+records into monthly archive files.
 
 ```jsonl
-{"session_id":"a1b2c3d4","timestamp":"2026-03-04T12:00:00+00:00","harness":"claude-code","model":"opus","run_type":"autonomous","category":"code","outcome":"productive","duration_seconds":2400,"deliverables":["abc123"]}
+{"session_id":"a1b2c3d4","timestamp":"2026-08-31T12:00:00+00:00","harness":"pi","provider":"openai-codex","model":"gpt-5.6-luna","run_type":"autonomous","category":"code","outcome":"productive","stop_reason":"stop","cost_usd":0.0004264,"duration_seconds":2400,"deliverables":["abc123"]}
 ```
 
-## Extending
+Field notes:
 
-Agent-specific features (journal parsing, log extraction, backfill) should be built on top of this package by importing `SessionRecord` and `SessionStore`.
+- `session_id` is the record identity. Autonomous launchers should pass their
+  existing immutable full run UUID to `post_session(session_id=...)` and carry
+  the compact operator label separately as `session_label`. The label may
+  repeat; never use it for joins, updates, or commit-trailer ownership.
+  Legacy short-ID records remain readable without relabelling or deduplication.
+  Attempt-kind stamping refuses a four-hex ID spanning distinct timestamps.
+- `cc_session_uuid` is the Claude-native UUID, distinct from the outer run ID.
+  `post_session(harness_session_id=...)` (or `CC_SESSION_ID`) persists it and
+  checks parent `sessionId`/`session_id` fields before extraction. Missing,
+  foreign or mixed IDs reject the trajectory: usage and work signals stay
+  unset, `trajectory_path` is cleared, and `trajectory_rejection` retains the
+  rejected path, expected ID and observed IDs. Process failure evidence is
+  preserved. `sync --signals` and `regrade` also refuse foreign evidence when
+  refreshing records with a native UUID. Legacy records without one retain
+  their existing behaviour; these checks do not infer identity from model names.
+- `session_label` is optional display metadata, independent of the harness's
+  native session ID and any trajectory-binding sentinel. This API does not
+  allocate a second run ID or migrate existing launcher consumers.
+
+- `model` is the requested model, normalised via an alias table (`claude-opus-4-6` → `opus`,
+  `anthropic/claude-sonnet-4-5` → `sonnet`); models without an alias just lose a known provider
+  prefix (`openrouter/<org>/`, `anthropic/`, `openai/`, `openai-subscription/`, `xai/`), e.g.
+  `openrouter/moonshotai/kimi-k3` → `kimi-k3`. `served_model` records what the provider reported serving,
+  when the trajectory includes it.
+- `cost_usd` is the USD-equivalent cost reported by the harness. Under OAuth/subscription access
+  it can be a nominal API-equivalent value, not an incremental charge. Missing cost is `null`; a
+  reported `0.0` is kept as a real observation.
+- Token usage is stored alongside the record (input, output, cache-read, cache-creation, total),
+  plus `sys_prompt_tokens` (first observed prompt) and `context_peak_tokens` (largest per-call
+  prompt) where the trajectory allows, so analytics don't need to reparse trajectories.
 
 ## Development
 
 ```bash
-cd packages/gptme-sessions
-uv run pytest tests/ -v
+uv run pytest packages/gptme-sessions/tests/ -v
+```
+
+The Pi parser is pinned to a specific upstream Pi session contract. After upgrading Pi or
+refreshing fixtures, run the drift check (downloads Pi's release source; network failures are
+errors, not passes):
+
+```bash
+cd packages/gptme-sessions && uv run python3 scripts/check_pi_compat.py
 ```

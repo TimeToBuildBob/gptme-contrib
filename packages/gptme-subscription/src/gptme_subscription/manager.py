@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
+import math
 import os
 import re
 import subprocess
@@ -30,6 +32,102 @@ from gptme_subscription.observation import (
 from gptme_subscription.routing import (
     compute_window_pacing,
 )
+from gptme_subscription.state import atomic_write_text, locked_state_file
+
+logger = logging.getLogger(__name__)
+
+# Slot names may contain '-' and be prefixes of each other ("slot-1" vs
+# "slot-10"), so capture the whole whitespace-delimited token.
+_SWITCHED_TO_RE = re.compile(r"switched to (\S+)")
+
+
+def _switch_log_target(line: str) -> str | None:
+    """Return the slot named by a ``switched to <slot>`` switch-log line."""
+    match = _SWITCHED_TO_RE.search(line)
+    return match.group(1) if match else None
+
+
+def _format_utilization(value: Any) -> str:
+    """Render a utilization fraction, or ``unknown`` when the window was not observed."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return "unknown"
+    return f"{value:.0%}"
+
+
+def _scrape_epoch(data: dict[str, Any]) -> float | None:
+    """Return the scrape time from ``_read_at`` if the payload stamped one."""
+    raw = data.get("_read_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _countdown_is_known(window: dict[str, Any]) -> bool:
+    """True when ``resets_in_seconds`` came from a parseable reset time.
+
+    The parser emits ``resets_in_seconds: 0`` both for a window that resets now
+    and for a reset string it could not parse (``"unknown"``/``"session_end"``).
+    Only the former is evidence that the window elapsed; the latter's zero
+    carries no information, so aging must not discard the observed utilization.
+    A payload without a ``resets`` field is treated as a real countdown.
+    """
+    resets = window.get("resets")
+    if not isinstance(resets, str):
+        return True
+    return resets.strip().lower() not in ("", "unknown", "session_end")
+
+
+def _window_reset_unobserved(window: Any) -> bool:
+    """True when a window's reset has passed and utilization was not re-observed."""
+    if not isinstance(window, dict):
+        return False
+    resets = window.get("resets_in_seconds")
+    return (
+        window.get("utilization") is None
+        and isinstance(resets, int | float)
+        and resets <= 0
+    )
+
+
+def _age_stale_cache_payload(data: dict[str, Any], age_s: float) -> dict[str, Any]:
+    """Age cached countdowns; mark elapsed windows as unknown, not zero.
+
+    ``resets_in_seconds`` is relative to the scrape. Subtracting ``age_s``
+    yields the time remaining now. A window whose reset has passed no longer
+    holds the cached utilization — nothing observed the new window, so zero
+    would read as healthy. Drop ``_pacing`` of an elapsed weekly window; it
+    describes the previous period's overuse.
+    """
+    aged: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, dict) and isinstance(
+            value.get("resets_in_seconds"), int | float
+        ):
+            countdown = value["resets_in_seconds"]
+            if not math.isfinite(countdown):
+                raise ValueError("non-finite countdown")
+            remaining = int(countdown - age_s)
+            window = {**value, "resets_in_seconds": max(0, remaining)}
+            if remaining <= 0 and _countdown_is_known(value):
+                window["utilization"] = None
+            aged[key] = window
+        else:
+            aged[key] = value
+    weekly_window = aged.get("seven_day")
+    if (
+        isinstance(weekly_window, dict)
+        and weekly_window.get("resets_in_seconds") == 0
+        and _countdown_is_known(weekly_window)
+    ):
+        aged.pop("_pacing", None)
+    return aged
+
 
 # ---- Public types ----
 
@@ -112,6 +210,20 @@ class SubscriptionManager:
             fingerprint_template=config.fingerprint_template,
             lock_guard=self._lock_guard,
             on_switch=self._log_switch,
+            # Without this the SlotManager's audit trail is a no-op: its
+            # ``probe_ok BYPASS`` / ``probe_ok IGNORED`` / refusal lines are
+            # emitted only via ``SlotManager._log``, which discards everything
+            # when ``logger is None``. This is the production wiring, so a
+            # skipped safety check has to be visible here, not just in tests.
+            # Safe as a bare bound method: ``SlotManager._log`` calls
+            # ``self.logger(msg)`` with exactly one argument, and logging only
+            # applies ``%`` interpolation when record args are present. Percent
+            # signs in slot names and reasons ("100% exhausted") therefore pass
+            # through verbatim. Pinned by
+            # ``test_slot_logger_survives_percent_signs_in_messages`` -- do not
+            # "fix" this into ``logger.warning(fmt, *args)``, which would make
+            # the message a format string and reintroduce the hazard.
+            logger=logger.warning,
         )
 
     # ---- Lock guard (autonomous sessions) ----
@@ -150,7 +262,7 @@ class SubscriptionManager:
             for line in reversed(lines):
                 if not line.strip():
                     continue
-                if f"switched to {sub}" not in line:
+                if _switch_log_target(line) != sub:
                     continue
                 ts_str = line.split(" ")[0]
                 ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
@@ -172,11 +284,10 @@ class SubscriptionManager:
                 if not line.strip():
                     continue
                 ts_str = line.split(" ")[0]
-                match = re.search(r"switched to (\w+)\b", line)
-                if match is None:
+                current_sub = _switch_log_target(line)
+                if current_sub is None:
                     continue
                 ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                current_sub = match.group(1)
                 if previous_sub == primary and current_sub != primary:
                     last_departure = ts
                 previous_sub = current_sub
@@ -197,9 +308,9 @@ class SubscriptionManager:
         except OSError:
             return None
         for line in reversed(text.rstrip().split("\n")):
-            m = re.search(r"switched to (\w+)\b", line)
-            if m and m.group(1) in self.config.subscriptions:
-                return m.group(1)
+            target = _switch_log_target(line)
+            if target is not None and target in self.config.subscriptions:
+                return target
         return None
 
     # ---- Slot introspection (delegate to credential-slots) ----
@@ -220,6 +331,11 @@ class SubscriptionManager:
         result: tuple[bool, str] = self._slot_manager.slot_is_fresh(
             sub, grace_seconds=grace_seconds
         )
+        return result
+
+    def slot_has_refresh_token(self, sub: str) -> bool:
+        """Return whether a subscription slot can refresh its access token."""
+        result: bool = self._slot_manager.slot_has_refresh_token(sub)
         return result
 
     def slot_credential_is_stale(
@@ -256,7 +372,17 @@ class SubscriptionManager:
 
     # ---- Usage check ----
 
-    def check_usage(self, no_cache: bool = False) -> dict[str, Any] | None:
+    def check_usage(
+        self, no_cache: bool = False, stale_cache: Path | None = None
+    ) -> dict[str, Any] | None:
+        """Return usage data, with optional stale-cache fallback on lock contention.
+
+        When the usage script fails (e.g. `/tmp/claude-usage-scrape.lock` held
+        by a concurrent ``subscription-usage-history.py`` run), passing
+        ``stale_cache`` causes us to fall back to the last-known-good JSON file
+        instead of propagating ``None`` to the caller.  The caller decides which
+        slot file to use; ``cli._cmd_evaluate`` passes the active-slot path.
+        """
         script = self.config.usage_script
         if script is None or not script.exists():
             return None
@@ -269,13 +395,54 @@ class SubscriptionManager:
                 return dict(json.loads(result.stdout))
         except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
             pass
+        # Stale-cache fallback: prefer a degraded reading over "could not check usage"
+        _STALE_MAX_AGE_S = 4 * 3600  # 4 hours — don't route on an ancient snapshot
+        if stale_cache is not None and stale_cache.exists():
+            try:
+                now_ts = datetime.now(tz=timezone.utc).timestamp()
+                data = json.loads(stale_cache.read_text())
+                if data.get("_ok"):
+                    scraped = _scrape_epoch(data)
+                    observed_ts = (
+                        scraped if scraped is not None else stale_cache.stat().st_mtime
+                    )
+                    age_s = max(0.0, now_ts - observed_ts)
+                    if age_s > _STALE_MAX_AGE_S:
+                        logger.warning(
+                            "check_usage: stale cache %s is %.0fh old (max %.0fh) — skipping",
+                            stale_cache,
+                            age_s / 3600,
+                            _STALE_MAX_AGE_S / 3600,
+                        )
+                    else:
+                        logger.warning(
+                            "check_usage: live probe failed, returning stale cache (age %.0fs)",
+                            age_s,
+                        )
+                        # Countdowns were measured at scrape time; age them so
+                        # they reflect the time remaining now. Elapsed windows
+                        # become unknown utilization, not 0%.
+                        aged = _age_stale_cache_payload(data, age_s)
+                        return {**aged, "_stale": True}
+            # ValueError/OverflowError: a non-finite countdown (json accepts
+            # NaN/Infinity) cannot be aged, so the cache is unusable.
+            except (json.JSONDecodeError, OSError, ValueError, OverflowError):
+                pass
         return None
 
     # ---- Rate limit ----
 
     def is_rate_limited(self) -> bool:
         rl = self.config.rate_limit_file
-        return bool(rl and rl.exists())
+        if rl is None:
+            return False
+        try:
+            blocked_until = datetime.fromisoformat(rl.read_text().strip())
+        except (FileNotFoundError, OSError, ValueError):
+            return False
+        if blocked_until.tzinfo is None:
+            blocked_until = blocked_until.replace(tzinfo=timezone.utc)
+        return blocked_until > datetime.now(timezone.utc)
 
     def clear_rate_limit(self) -> None:
         rl = self.config.rate_limit_file
@@ -297,10 +464,14 @@ class SubscriptionManager:
 
     # ---- Switch ----
 
-    def switch_to(self, sub: str, reason: str, force: bool = False) -> bool:
+    def switch_to(
+        self, sub: str, reason: str, force: bool = False, probe_ok: bool = False
+    ) -> bool:
         """Flip the live symlink to a named slot. Returns True on success."""
         self._last_switch_deferred = False
-        result = self._slot_manager.switch_to(sub, reason, force=force)
+        result = self._slot_manager.switch_to(
+            sub, reason, force=force, probe_ok=probe_ok
+        )
         if not result.ok:
             if result.deferred_locks and not force:
                 self._last_switch_deferred = True
@@ -337,23 +508,24 @@ class SubscriptionManager:
         self, now: datetime | None = None
     ) -> dict[str, Any] | None:
         path = self.config.rebalance_state_file
-        if not path.exists():
-            return None
         current_time = now or datetime.now(timezone.utc)
-        try:
-            payload = json.loads(path.read_text())
-            if not isinstance(payload, dict):
+        with locked_state_file(path):
+            if not path.exists():
+                return None
+            try:
+                payload = json.loads(path.read_text())
+                if not isinstance(payload, dict):
+                    path.unlink(missing_ok=True)
+                    return None
+                hold_until = datetime.fromisoformat(payload["hold_until"])
+                if hold_until <= current_time:
+                    path.unlink(missing_ok=True)
+                    return None
+                payload["hold_until"] = hold_until
+                return payload
+            except (OSError, ValueError, KeyError, json.JSONDecodeError):
                 path.unlink(missing_ok=True)
                 return None
-            hold_until = datetime.fromisoformat(payload["hold_until"])
-            if hold_until <= current_time:
-                path.unlink(missing_ok=True)
-                return None
-            payload["hold_until"] = hold_until
-            return payload
-        except (OSError, ValueError, KeyError, json.JSONDecodeError):
-            path.unlink(missing_ok=True)
-            return None
 
     def save_rebalance_state(self, decision: dict[str, Any]) -> None:
         if decision.get("mode") not in (
@@ -369,11 +541,13 @@ class SubscriptionManager:
         if isinstance(hold_until, datetime):
             decision["hold_until"] = hold_until.isoformat()
         path = self.config.rebalance_state_file
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(decision, indent=2) + "\n")
+        with locked_state_file(path):
+            atomic_write_text(path, json.dumps(decision, indent=2) + "\n")
 
     def clear_rebalance_state(self) -> None:
-        self.config.rebalance_state_file.unlink(missing_ok=True)
+        path = self.config.rebalance_state_file
+        with locked_state_file(path):
+            path.unlink(missing_ok=True)
 
     def record_manual_switch_hold(
         self, target: str, now: datetime | None = None
@@ -420,33 +594,45 @@ class SubscriptionManager:
     ) -> None:
         path = self.config.reset_times_file
         try:
-            data: dict[str, Any] = {}
-            if path.exists():
-                data = json.loads(path.read_text())
-            entry: dict[str, Any] = {
-                "observed_at": datetime.now(timezone.utc).isoformat(),
-                "resets_in_seconds": int(resets_in_seconds),
-            }
-            if usage is not None:
-                weekly = usage.get("seven_day", {})
-                five_hour = usage.get("five_hour", {})
-                sonnet = usage.get("seven_day_sonnet", {})
-                for key, source_key, source in (
-                    ("weekly_utilization", "utilization", weekly),
-                    ("five_hour_utilization", "utilization", five_hour),
-                    ("sonnet_weekly_utilization", "utilization", sonnet),
-                    ("five_hour_resets_in_seconds", "resets_in_seconds", five_hour),
-                    ("sonnet_resets_in_seconds", "resets_in_seconds", sonnet),
-                ):
-                    value = source.get(source_key)
-                    if isinstance(value, int | float):
-                        entry[key] = float(value)
-                pressure = subscription_pressure_from_usage(usage)
-                if pressure is not None:
-                    entry["pressure"] = round(pressure, 3)
-            data[sub] = entry
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, indent=2) + "\n")
+            with locked_state_file(path):
+                data: dict[str, Any] = {}
+                if path.exists():
+                    try:
+                        raw = path.read_text()
+                        if raw.strip():
+                            parsed = json.loads(raw)
+                            if not isinstance(parsed, dict):
+                                raise ValueError("not a JSON object")
+                            data = parsed
+                    except ValueError as exc:  # also JSON and UTF-8 decoding
+                        logger.warning(
+                            "corrupt reset-times file %s (%s); starting fresh",
+                            path,
+                            exc,
+                        )
+                entry: dict[str, Any] = {
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "resets_in_seconds": int(resets_in_seconds),
+                }
+                if usage is not None:
+                    weekly = usage.get("seven_day", {})
+                    five_hour = usage.get("five_hour", {})
+                    sonnet = usage.get("seven_day_sonnet", {})
+                    for key, source_key, source in (
+                        ("weekly_utilization", "utilization", weekly),
+                        ("five_hour_utilization", "utilization", five_hour),
+                        ("sonnet_weekly_utilization", "utilization", sonnet),
+                        ("five_hour_resets_in_seconds", "resets_in_seconds", five_hour),
+                        ("sonnet_resets_in_seconds", "resets_in_seconds", sonnet),
+                    ):
+                        value = source.get(source_key)
+                        if isinstance(value, int | float):
+                            entry[key] = float(value)
+                    pressure = self._pressure(usage)
+                    if pressure is not None:
+                        entry["pressure"] = round(pressure, 3)
+                data[sub] = entry
+                atomic_write_text(path, json.dumps(data, indent=2) + "\n")
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -457,7 +643,7 @@ class SubscriptionManager:
                 data = json.loads(path.read_text())
                 if isinstance(data, dict):
                     return {str(k): v for k, v in data.items() if isinstance(v, dict)}
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):  # ValueError covers JSON and UTF-8 decoding
             pass
         return {}
 
@@ -516,12 +702,22 @@ class SubscriptionManager:
 
         return sorted(cfg.fallback_order, key=score)
 
+    def _pressure(self, usage: dict[str, Any]) -> float | None:
+        """Score pressure with the same thresholds ``is_subscription_blocked`` uses."""
+        cfg = self.config
+        return subscription_pressure_from_usage(
+            usage,
+            weekly_exhausted=cfg.weekly_exhausted,
+            five_hour_threshold=cfg.five_hour_exhausted,
+            sonnet_weekly_exhausted=cfg.sonnet_weekly_exhausted,
+        )
+
     def best_lower_pressure_fallback(
         self, active: str, active_usage: dict[str, Any], now: datetime | None = None
     ) -> tuple[str, float, float] | None:
         cfg = self.config
         current_time = now or datetime.now(timezone.utc)
-        active_pressure = subscription_pressure_from_usage(active_usage)
+        active_pressure = self._pressure(active_usage)
         if (
             active_pressure is None
             or active_pressure < cfg.capacity_rebalance_min_pressure
@@ -531,6 +727,8 @@ class SubscriptionManager:
         best: tuple[str, float] | None = None
         for sub in self.capacity_aware_fallback_order(now=current_time):
             if sub == active:
+                continue
+            if self.slot_credential_is_stale(sub, now=current_time)[0]:
                 continue
             pressure = self._pressure_from_observation(
                 observations.get(sub, {}), current_time
@@ -590,6 +788,7 @@ class SubscriptionManager:
             active
             and isinstance(_weekly_resets_in, int | float)
             and _weekly_resets_in > 0
+            and not usage.get("_stale")
         ):
             self.record_sub_reset_time(active, float(_weekly_resets_in), usage)
 
@@ -689,6 +888,10 @@ class SubscriptionManager:
                     for _next_sub in cfg.fallback_order:
                         if _next_sub == active:
                             continue
+                        if self.slot_credential_is_stale(_next_sub, now=current_time)[
+                            0
+                        ]:
+                            continue  # skip stale slots in forward routing
                         _last_s = self.seconds_since_last_switch_to(_next_sub)
                         if _last_s is None or _last_s > _idle_threshold_s:
                             _hold_until = current_time + timedelta(
@@ -713,25 +916,39 @@ class SubscriptionManager:
             d.action = "switch"
             d.target = primary
             fallback_status = (
-                f"{weekly:.0%} weekly, {five_hour:.0%} 5h, {sonnet_weekly:.0%} Sonnet"
+                f"{_format_utilization(weekly)} weekly, "
+                f"{_format_utilization(five_hour)} 5h, "
+                f"{_format_utilization(sonnet_weekly)} Sonnet"
             )
             d.reason = f"on fallback ({active}) [{fallback_status}] — probe {primary}"
             return d
 
         # On primary
         exhausted = False
-        if weekly >= cfg.weekly_exhausted:
+        if isinstance(weekly, int | float) and weekly >= cfg.weekly_exhausted:
             exhausted = True
             d.reason = f"weekly at {weekly:.0%} (≥{cfg.weekly_exhausted:.0%})"
-        elif five_hour >= cfg.five_hour_exhausted and five_hour_resets_in > 7200:
+        elif (
+            isinstance(five_hour, int | float)
+            and isinstance(five_hour_resets_in, int | float)
+            and five_hour >= cfg.five_hour_exhausted
+            and five_hour_resets_in > 7200
+        ):
             exhausted = True
             d.reason = (
                 f"5h at {five_hour:.0%} (≥{cfg.five_hour_exhausted:.0%}), "
-                f"resets in {five_hour_resets_in // 60}m (>2h)"
+                f"resets in {int(five_hour_resets_in) // 60}m (>2h)"
             )
-        elif sonnet_weekly >= cfg.sonnet_weekly_exhausted:
+        elif (
+            isinstance(sonnet_weekly, int | float)
+            and sonnet_weekly >= cfg.sonnet_weekly_exhausted
+        ):
             exhausted = True
-            resets_h = sonnet_resets_in // 3600
+            resets_h = (
+                int(sonnet_resets_in) // 3600
+                if isinstance(sonnet_resets_in, int | float)
+                else 0
+            )
             d.reason = (
                 f"Sonnet weekly at {sonnet_weekly:.0%} "
                 f"(≥{cfg.sonnet_weekly_exhausted:.0%}), resets in {resets_h}h"
@@ -805,26 +1022,37 @@ class SubscriptionManager:
         rebalance_stale_note: str | None = None
         candidates: list[tuple[str, float, float]] = []
         pacing = usage.get("_pacing", {})
-        actual_overall = float(pacing.get("actual_utilization", weekly))
+        if not isinstance(pacing, dict):
+            pacing = {}
+        raw_actual = pacing.get("actual_utilization", weekly)
         target_overall = pacing.get("target_utilization")
         if (
-            isinstance(target_overall, int | float)
-            and actual_overall - float(target_overall) >= cfg.rebalance_ahead_threshold
+            isinstance(raw_actual, int | float)
+            and isinstance(target_overall, int | float)
+            and float(raw_actual) - float(target_overall)
+            >= cfg.rebalance_ahead_threshold
             and pacing.get("status") == "overusing"
         ):
-            candidates.append(("weekly", actual_overall, float(target_overall)))
+            candidates.append(("weekly", float(raw_actual), float(target_overall)))
 
         weekly_window_seconds = 7 * 24 * 3600
-        sonnet_pacing = compute_window_pacing(
-            sonnet_weekly, sonnet_resets_in, weekly_window_seconds
-        )
+        if isinstance(sonnet_weekly, int | float) and isinstance(
+            sonnet_resets_in, int | float
+        ):
+            sonnet_pacing = compute_window_pacing(
+                float(sonnet_weekly), int(sonnet_resets_in), weekly_window_seconds
+            )
+        else:
+            sonnet_pacing = None
         if sonnet_pacing is not None:
             sonnet_elapsed_frac, sonnet_gap, sonnet_status = sonnet_pacing
             if (
                 sonnet_gap >= cfg.rebalance_ahead_threshold
                 and sonnet_status == "overusing"
             ):
-                candidates.append(("sonnet weekly", sonnet_weekly, sonnet_elapsed_frac))
+                candidates.append(
+                    ("sonnet weekly", float(sonnet_weekly), sonnet_elapsed_frac)
+                )
 
         if candidates:
             label, actual_util, target_util = max(candidates, key=lambda c: c[1] - c[2])
@@ -891,10 +1119,29 @@ class SubscriptionManager:
                         d.hold_until = hold_until_ts.isoformat()
                         return d
 
-        d.reason = (
-            f"primary quota healthy: {weekly:.0%} weekly, "
-            f"{five_hour:.0%} 5h, {sonnet_weekly:.0%} Sonnet"
+        unobserved = [
+            label
+            for label, key in (
+                ("weekly", "seven_day"),
+                ("5h", "five_hour"),
+                ("Sonnet", "seven_day_sonnet"),
+            )
+            if _window_reset_unobserved(usage.get(key))
+        ]
+        status = (
+            f"{_format_utilization(weekly)} weekly, "
+            f"{_format_utilization(five_hour)} 5h, "
+            f"{_format_utilization(sonnet_weekly)} Sonnet"
         )
+        if unobserved:
+            noun = "windows" if len(unobserved) > 1 else "window"
+            prefix = "stale cache: " if usage.get("_stale") else ""
+            d.reason = (
+                f"{prefix}{', '.join(unobserved)} {noun} reset unobserved; "
+                f"not treated as healthy or exhausted ({status})"
+            )
+        else:
+            d.reason = f"primary quota healthy: {status}"
         if rebalance_stale_note:
             d.reason += f"; {rebalance_stale_note}"
         return d
@@ -918,7 +1165,7 @@ class SubscriptionManager:
                     break
             if not last_line:
                 return
-            if f"switched to {active}" not in last_line:
+            if _switch_log_target(last_line) != active:
                 self._log_switch(
                     active, "external switch detected (symlink changed outside script)"
                 )

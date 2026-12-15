@@ -1,25 +1,46 @@
 """Discover session files across agent harnesses.
 
 Scans known session directories for gptme, Claude Code, Codex CLI,
-and Copilot CLI, filtering by date range. This replaces the directory
+Copilot CLI, and Pi, filtering by date range. This replaces the directory
 scanning logic previously duplicated in gptme-activity-summary's
 session_data.py and cc_session_data.py.
+
+Discovery is read-only. In particular, Pi's native tree JSONL files are
+historical artifacts: callers may retain their paths in session records, but
+must not move, rewrite, or delete the source files during discovery or sync.
 """
 
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
-from datetime import date, datetime
+import re
+from collections.abc import Sequence
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+
+from .pi import (
+    PiSessionFormatError,
+    active_pi_records,
+    is_pi_session_header,
+    parse_finite_json_float,
+    reject_nonfinite_json,
+    validate_pi_records,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_GPTME_LOGS_DIR = Path.home() / ".local" / "share" / "gptme" / "logs"
 DEFAULT_CC_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+DEFAULT_CC_TEAMS_DIR = Path.home() / ".claude" / "teams"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 DEFAULT_COPILOT_STATE_DIR = Path.home() / ".copilot" / "session-state"
+DEFAULT_PI_SESSIONS_DIR = Path.home() / ".pi" / "agent" / "sessions"
+DEFAULT_AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 # CC emits these as the assistant `model` field when no real model ran
 # (e.g. authentication failure 401 → message with model="<synthetic>"),
@@ -43,6 +64,76 @@ def _get_cc_projects_dir() -> Path:
     return DEFAULT_CC_PROJECTS_DIR
 
 
+def _get_cc_teams_dir() -> Path:
+    """Get Claude Code Agent Teams directory from env or default."""
+    env_dir = os.environ.get("CLAUDE_HOME")
+    if env_dir:
+        return Path(env_dir) / "teams"
+    return DEFAULT_CC_TEAMS_DIR
+
+
+def _get_cc_extra_projects_dirs() -> list[Path]:
+    """Additional roots laid out like ``~/.claude/projects`` (archived sessions).
+
+    Operators that rotate closed Claude Code sessions out of the live projects
+    directory (so CC startup and scanners stop walking tens of thousands of
+    files) keep the same ``<root>/<project-slug>/<session-id>.jsonl`` layout in
+    an archive root. Set ``GPTME_CC_EXTRA_PROJECTS_DIRS`` (``os.pathsep``-
+    separated) so discovery and session-id lookups keep seeing them.
+    """
+    raw = os.environ.get("GPTME_CC_EXTRA_PROJECTS_DIRS", "")
+    return [Path(part).expanduser() for part in raw.split(os.pathsep) if part.strip()]
+
+
+def _cc_roots(cc_dir: Path | None, extra_dirs: Sequence[Path] | None) -> list[Path]:
+    """Live projects dir first, then archive roots; duplicates removed."""
+    roots: list[Path] = [cc_dir if cc_dir is not None else _get_cc_projects_dir()]
+    roots.extend(extra_dirs if extra_dirs is not None else _get_cc_extra_projects_dirs())
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for root in roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        out.append(root)
+    return out
+
+
+def find_cc_session_file(
+    session_id: str,
+    cc_dir: Path | None = None,
+    extra_dirs: Sequence[Path] | None = None,
+    project: str | None = None,
+) -> Path | None:
+    """Locate ``<root>/<project>/<session_id>.jsonl`` across live + archive roots.
+
+    The live projects dir wins over archive roots. When *project* (the CC
+    project slug, e.g. ``-home-user-repo``) is known it is probed directly;
+    otherwise every project dir under each root is checked. Never picks by
+    mtime — a session id names exactly one file.
+    """
+    if not session_id or Path(session_id).name != session_id:
+        return None
+    if project is not None and (not project or Path(project).name != project):
+        return None
+    name = f"{session_id}.jsonl"
+    for root in _cc_roots(cc_dir, extra_dirs):
+        if project is not None:
+            candidate = root / project / name
+            if candidate.is_file():
+                return candidate
+            continue
+        try:
+            project_dirs = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for project_dir in project_dirs:
+            candidate = project_dir / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def _get_codex_sessions_dir() -> Path:
     """Get Codex CLI sessions directory from env or default."""
     env_dir = os.environ.get("CODEX_SESSIONS_DIR")
@@ -51,12 +142,108 @@ def _get_codex_sessions_dir() -> Path:
     return DEFAULT_CODEX_SESSIONS_DIR
 
 
+def _get_agy_brain_dir() -> Path:
+    """Get the Antigravity CLI (agy) brain directory from env or default."""
+    env_dir = os.environ.get("AGY_BRAIN_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return DEFAULT_AGY_BRAIN_DIR
+
+
 def _get_copilot_state_dir() -> Path:
     """Get Copilot CLI session-state directory from env or default."""
     env_dir = os.environ.get("COPILOT_STATE_DIR")
     if env_dir:
         return Path(env_dir)
     return DEFAULT_COPILOT_STATE_DIR
+
+
+def _expand_pi_path(value: str) -> Path:
+    """Expand a Pi session directory string to a filesystem :class:`Path`.
+
+    Handles Pi's supported ``~`` spellings, ``file://`` URIs (as accepted by
+    Pi 0.84.4+ in ``sessionDir``), and plain filesystem paths.  Non-``file``
+    URI schemes and malformed ``file://`` values (empty path component) fail
+    closed with :exc:`ValueError`.
+
+    URI parsing runs only when the value is actually a URI (``file:`` prefix
+    or ``://``).  ``urlparse`` treats a Windows drive letter as a scheme
+    (``C:\\Users`` → scheme ``c``), so feeding every string through it would
+    reject ordinary Windows absolute paths.
+    """
+    # Gate on URI shape, not on urlparse().scheme — see docstring.
+    if value.startswith("file:") or "://" in value:
+        parsed = urlparse(value)
+        if parsed.scheme == "file":
+            # url2pathname unquotes percent-escapes and, on Windows, converts
+            # file:///C:/... to a drive-letter path.
+            path_str = url2pathname(parsed.path)
+            if not path_str:
+                raise ValueError(f"Malformed file:// URI — no path component: {value!r}")
+            return Path(path_str)
+        if parsed.scheme:
+            raise ValueError(f"Unsupported URI scheme in Pi session dir: {parsed.scheme!r}")
+    # Plain path — preserve Pi's tilde expansion without Python's user lookup.
+    if value == "~":
+        return Path.home()
+    if value.startswith("~/") or (os.name == "nt" and value.startswith("~\\")):
+        return Path.home() / value[2:]
+    return Path(value)
+
+
+def _get_pi_sessions_dir() -> Path:
+    """Get Pi's native session directory using Pi's startup precedence.
+
+    ``PI_CODING_AGENT_SESSION_DIR`` is Pi's direct session-directory override.
+    Otherwise Pi merges global and project ``settings.json`` files, with the
+    project ``sessionDir`` winning. Relative configured paths resolve from the
+    startup working directory, matching Pi's ``SessionManager``. When no
+    override is configured, sessions live below the agent directory.
+    """
+    session_dir = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    if session_dir:
+        return _expand_pi_path(session_dir)
+
+    agent_dir = _expand_pi_path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+    configured_session_dir: str | None = None
+    for scope, settings_path in (
+        ("global", agent_dir / "settings.json"),
+        ("project", Path.cwd() / ".pi" / "settings.json"),
+    ):
+        try:
+            settings = json.loads(
+                settings_path.read_text(encoding="utf-8-sig"),
+                parse_constant=reject_nonfinite_json,
+                parse_float=parse_finite_json_float,
+            )
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            logger.warning("Ignoring unreadable Pi %s settings %s: %s", scope, settings_path, exc)
+            continue
+        if not isinstance(settings, dict):
+            logger.warning("Ignoring non-object Pi %s settings: %s", scope, settings_path)
+            continue
+        if "sessionDir" not in settings:
+            continue
+        value = settings["sessionDir"]
+        # Pi's deep merge gives the project key precedence even when its value
+        # is null/empty. Such a value selects the normal default store rather
+        # than reviving a valid global override.
+        configured_session_dir = None
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str) or not value:
+            logger.warning(
+                "Ignoring invalid Pi %s sessionDir %r in %s", scope, value, settings_path
+            )
+            continue
+        configured_session_dir = value
+
+    if configured_session_dir is not None:
+        configured = _expand_pi_path(configured_session_dir)
+        return configured if configured.is_absolute() else Path.cwd() / configured
+    return agent_dir / "sessions"
 
 
 def _session_in_range(session_name: str, start: date, end: date) -> bool:
@@ -71,10 +258,13 @@ def _session_in_range(session_name: str, start: date, end: date) -> bool:
         return False
 
 
-def _quick_datetime_from_jsonl(jsonl_path: Path) -> datetime | None:
+def _quick_datetime_from_jsonl(
+    jsonl_path: Path, timestamp_key: str = "timestamp"
+) -> datetime | None:
     """Extract session start datetime from the first timestamped line of a JSONL file.
 
-    Reads only until the first valid timestamp is found (fast).
+    Reads only until the first valid timestamp is found (fast). *timestamp_key*
+    names the per-line field (agy step events use ``created_at``).
     """
     try:
         with open(jsonl_path, encoding="utf-8") as f:
@@ -88,8 +278,8 @@ def _quick_datetime_from_jsonl(jsonl_path: Path) -> datetime | None:
                     continue
                 if not isinstance(entry, dict):
                     continue
-                ts_str = entry.get("timestamp")
-                if ts_str:
+                ts_str = entry.get(timestamp_key)
+                if isinstance(ts_str, str) and ts_str:
                     try:
                         return datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
                     except (ValueError, TypeError):
@@ -106,6 +296,47 @@ def _quick_date_from_jsonl(jsonl_path: Path) -> date | None:
     """
     dt = _quick_datetime_from_jsonl(jsonl_path)
     return dt.date() if dt else None
+
+
+def _quick_pi_header(jsonl_path: Path) -> dict | None:
+    """Read Pi's small first-line session header without scanning the tree."""
+    try:
+        with jsonl_path.open(encoding="utf-8") as session_file:
+            first_line = session_file.readline(8192).strip()
+        if not first_line:
+            return None
+        header = json.loads(
+            first_line,
+            parse_constant=reject_nonfinite_json,
+            parse_float=parse_finite_json_float,
+        )
+        return header if is_pi_session_header(header) else None
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+
+
+def _pi_header_datetime(header: dict, jsonl_path: Path) -> datetime | None:
+    """Parse and UTC-normalize a Pi header timestamp without escaping failures."""
+    timestamp = header.get("timestamp")
+    if not isinstance(timestamp, str):
+        logger.warning(
+            "Skipping Pi session with invalid header timestamp %r: %s",
+            timestamp,
+            jsonl_path,
+        )
+        return None
+    try:
+        session_datetime = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if session_datetime.tzinfo is None:
+            session_datetime = session_datetime.replace(tzinfo=timezone.utc)
+        return session_datetime.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        logger.warning(
+            "Skipping Pi session with invalid header timestamp %r: %s",
+            timestamp,
+            jsonl_path,
+        )
+        return None
 
 
 def decode_cc_project_path(encoded: str) -> str:
@@ -147,26 +378,63 @@ def extract_cc_model(jsonl_path: Path) -> str | None:
         want to cover both pipelines.
     """
     try:
-        with open(jsonl_path, encoding="utf-8") as f:
-            for i, line in enumerate(f):
-                if i >= 50:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                msg = entry.get("message", {})
-                if isinstance(msg, dict) and msg.get("role") == "assistant":
-                    model = msg.get("model")
-                    if model and model not in _SENTINEL_MODELS:
-                        return str(model)
-    except (OSError, UnicodeDecodeError) as e:
+        with open(jsonl_path, encoding="utf-8", errors="replace") as f:
+            # Read at most 512 KiB to avoid blocking on huge single-line files.
+            chunk = f.read(512 * 1024)
+        for i, line in enumerate(chunk.split("\n", 50)):
+            if i >= 50:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            msg = entry.get("message", {})
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                model = msg.get("model")
+                if model and model not in _SENTINEL_MODELS:
+                    return str(model)
+    except OSError as e:
         logger.debug("Failed to read %s for model extraction: %s", jsonl_path, e)
+    return None
+
+
+def extract_cc_cwd(jsonl_path: Path) -> str | None:
+    """Return the first ``cwd`` recorded in a Claude Code JSONL file.
+
+    Claude Code stamps each user/assistant line with the session's working
+    directory. Unlike the project-dir name, it is the exact path, so it
+    disambiguates workspaces whose dir names encode identically
+    (``/a/my-ws``, ``/a/my/ws`` and ``/a/my.ws`` all become ``-a-my-ws``).
+
+    Scans up to 50 lines. Returns ``None`` when no line carries a ``cwd``
+    (e.g. stub trajectories from ``claude -p``) or the file can't be read.
+    """
+    try:
+        with open(jsonl_path, encoding="utf-8", errors="replace") as f:
+            # Read at most 512 KiB to avoid blocking on huge single-line files.
+            chunk = f.read(512 * 1024)
+    except OSError as e:
+        logger.debug("Failed to read %s for cwd extraction: %s", jsonl_path, e)
+        return None
+    for i, line in enumerate(chunk.split("\n", 50)):
+        if i >= 50:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict):
+            cwd = entry.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                return cwd
     return None
 
 
@@ -205,6 +473,7 @@ def resolve_cc_session_model(
     session_id: str,
     project_dir: Path | None = None,
     tmp_dir: Path | None = None,
+    extra_dirs: Sequence[Path] | None = None,
 ) -> str | None:
     """Resolve the model actually used by a Claude Code session.
 
@@ -236,6 +505,9 @@ def resolve_cc_session_model(
         If ``None``, only the stream log is consulted.
     :param tmp_dir: directory containing the ``cc-session-log-ref-*.txt``
         pointer files. Defaults to ``/tmp``.
+    :param extra_dirs: archive roots laid out like ``~/.claude/projects``
+        (default ``GPTME_CC_EXTRA_PROJECTS_DIRS``); consulted across project
+        slugs when the live trajectory is absent or cannot attribute a model.
     """
     if not session_id:
         return None
@@ -256,9 +528,16 @@ def resolve_cc_session_model(
                 return model
 
     if project_dir is not None:
-        trajectory = project_dir / f"{session_id}.jsonl"
-        if trajectory.is_file():
-            return extract_cc_model(trajectory)
+        name = f"{session_id}.jsonl"
+        for root in _cc_roots(project_dir.parent, extra_dirs):
+            try:
+                project_dirs = sorted(path for path in root.iterdir() if path.is_dir())
+            except OSError:
+                continue
+            for candidate_dir in project_dirs:
+                candidate = candidate_dir / name
+                if candidate.is_file() and (model := extract_cc_model(candidate)):
+                    return model
 
     return None
 
@@ -343,40 +622,72 @@ def discover_cc_sessions(
     end: date,
     cc_dir: Path | None = None,
     min_size: int = CC_MIN_SESSION_SIZE,
+    extra_dirs: Sequence[Path] | None = None,
 ) -> list[Path]:
     """Find Claude Code session JSONL files within a date range.
 
     Scans ``~/.claude/projects/`` (or ``CLAUDE_HOME/projects/``) for
-    session ``.jsonl`` files. Uses quick first-line timestamp extraction
-    for fast date filtering.
+    session ``.jsonl`` files, then any archive roots with the same layout
+    (*extra_dirs*, default ``GPTME_CC_EXTRA_PROJECTS_DIRS``). A session id
+    present in more than one root is reported once, from the first root.
+    Uses quick first-line timestamp extraction for fast date filtering.
 
     Files smaller than *min_size* bytes are skipped — these are typically
     stub sessions that never received an assistant response.
 
+    Date filtering assumes transcript mtimes are no earlier than their embedded
+    start timestamps (with one day of slack). Archive/import tools must preserve
+    those mtimes or update them to the import time, not backdate them; otherwise
+    an in-range transcript can be skipped without reading its contents.
+
     Returns sorted list of session JSONL file paths.
     """
-    if cc_dir is None:
-        cc_dir = _get_cc_projects_dir()
-    if not cc_dir.exists():
-        logger.debug("CC projects directory does not exist: %s", cc_dir)
-        return []
-
     sessions_with_dates: list[tuple[date, Path]] = []
-    try:
-        for project_dir in sorted(cc_dir.iterdir()):
-            if not project_dir.is_dir():
+    seen: set[str] = set()
+    # For normally written transcripts (or archives preserving their mtimes),
+    # mtime is no earlier than the start. Files last written before the range (with a day
+    # of slack for clock skew) cannot start in it; skipping them avoids opening
+    # every historical transcript (~110k files on a long-lived host).
+    cutoff_date = start - timedelta(days=1) if start > date.min else date.min
+    min_mtime = datetime.combine(cutoff_date, time.min, tzinfo=timezone.utc).timestamp()
+    for root in _cc_roots(cc_dir, extra_dirs):
+        if not root.exists():
+            logger.debug("CC projects directory does not exist: %s", root)
+            continue
+        try:
+            project_dirs = sorted(root.iterdir())
+        except OSError as e:
+            logger.debug("Failed to read CC projects root %s: %s", root, e)
+            continue
+        # Errors are handled per entry: one bad file or directory (e.g. a
+        # dangling symlink) must not hide everything that sorts after it.
+        for project_dir in project_dirs:
+            try:
+                if not project_dir.is_dir():
+                    continue
+                jsonl_files = sorted(project_dir.glob("*.jsonl"))
+            except OSError as e:
+                logger.debug("Failed to read CC project %s: %s", project_dir, e)
                 continue
-            for jsonl_file in sorted(project_dir.glob("*.jsonl")):
+            for jsonl_file in jsonl_files:
+                key = jsonl_file.name
+                if key in seen:
+                    continue
                 # Skip stub sessions (metadata-only, no assistant response)
-                if min_size > 0 and jsonl_file.stat().st_size < min_size:
+                try:
+                    st = jsonl_file.stat()
+                except OSError as e:
+                    logger.debug("Failed to stat CC session %s: %s", jsonl_file, e)
+                    continue
+                if min_size > 0 and st.st_size < min_size:
+                    continue
+                if st.st_mtime < min_mtime:
                     continue
                 session_date = _quick_date_from_jsonl(jsonl_file)
-                if session_date is None:
+                if session_date is None or not start <= session_date <= end:
                     continue
-                if start <= session_date <= end:
-                    sessions_with_dates.append((session_date, jsonl_file))
-    except PermissionError:
-        logger.debug("Permission denied reading: %s", cc_dir)
+                seen.add(key)
+                sessions_with_dates.append((session_date, jsonl_file))
     return [path for _, path in sorted(sessions_with_dates)]
 
 
@@ -426,6 +737,177 @@ def discover_codex_sessions(
     return [path for _, path in sorted(dated_sessions)]
 
 
+def _load_pi_native_records(jsonl_path: Path) -> list[dict] | None:
+    """Load a Pi native session candidate, returning ``None`` for non-Pi JSONL.
+
+    Once the first record identifies the file as Pi, parsing is strict: invalid
+    JSON, print-stream events, malformed trees, and unsupported versions raise
+    :class:`PiSessionFormatError`. The one exception is an unterminated final
+    fragment from a session that Pi is actively appending: discovery parses the
+    last complete newline-delimited prefix. This prevents a normal concurrent
+    write from temporarily hiding the session while still failing closed on
+    malformed complete records and future formats.
+    """
+    records: list[dict] = []
+    pi_session = False
+    try:
+        snapshot = jsonl_path.read_bytes()
+    except OSError as exc:
+        logger.warning("Skipping unreadable Pi session candidate %s: %s", jsonl_path, exc)
+        return None
+
+    if not snapshot:
+        return None
+
+    incomplete_tail = not snapshot.endswith((b"\n", b"\r"))
+    try:
+        text = snapshot.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # A concurrent append can expose only the first bytes of a UTF-8 code
+        # point. Keep the last complete newline-delimited prefix in that one
+        # case; decoding errors inside completed records remain visible.
+        if not incomplete_tail or exc.end != len(snapshot):
+            logger.warning("Skipping unreadable Pi session candidate %s: %s", jsonl_path, exc)
+            return None
+        stable_end = snapshot.rfind(b"\n") + 1
+        if stable_end <= 0:
+            return None
+        try:
+            text = snapshot[:stable_end].decode("utf-8")
+        except UnicodeDecodeError as stable_exc:
+            logger.warning(
+                "Skipping unreadable Pi session candidate %s: %s", jsonl_path, stable_exc
+            )
+            return None
+        logger.warning(
+            "Reading stable prefix of Pi session with an incomplete UTF-8 tail: %s", jsonl_path
+        )
+
+    lines = text.split("\n")
+    for line_number, line in enumerate(lines, start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(
+                line,
+                parse_constant=reject_nonfinite_json,
+                parse_float=parse_finite_json_float,
+            )
+        except json.JSONDecodeError as exc:
+            if pi_session and incomplete_tail and line_number == len(lines):
+                logger.warning(
+                    "Reading stable prefix of Pi session with an incomplete JSON tail: %s",
+                    jsonl_path,
+                )
+                break
+            if pi_session:
+                raise PiSessionFormatError(
+                    f"{jsonl_path}: invalid JSON on line {line_number}: {exc.msg}"
+                ) from exc
+            return None
+        except (ValueError, RecursionError) as exc:
+            if pi_session:
+                raise PiSessionFormatError(
+                    f"{jsonl_path}: invalid JSON on line {line_number}: {exc}"
+                ) from exc
+            return None
+
+        if not records:
+            if not is_pi_session_header(record):
+                return None
+            pi_session = True
+        if not isinstance(record, dict):
+            raise PiSessionFormatError(
+                f"{jsonl_path}: record on line {line_number} is not an object"
+            )
+        records.append(record)
+
+    if not records:
+        return None
+    try:
+        return validate_pi_records(records)
+    except PiSessionFormatError as exc:
+        raise PiSessionFormatError(f"{jsonl_path}: {exc}") from exc
+
+
+def discover_pi_sessions(
+    start: date,
+    end: date,
+    pi_dir: Path | None = None,
+) -> list[Path]:
+    """Find native Pi v3 tree-JSONL sessions within a date range.
+
+    Pi's default store is ``~/.pi/agent/sessions/`` and is organized into
+    per-workspace subdirectories, while ``--session-dir`` may point at a flat
+    custom directory. Discovery therefore scans recursively and validates each
+    Pi-looking file as the native v3 tree schema. Print-mode streams, malformed
+    trees, and future versions are visibly warned and skipped instead of
+    becoming false NOOPs or hiding readable sibling sessions.
+
+    No minimum-size filter is applied: a small, genuine NOOP is still a
+    historical session. This function is strictly read-only and never moves,
+    rewrites, truncates, or deletes a source trajectory.
+    """
+    if pi_dir is None:
+        pi_dir = _get_pi_sessions_dir()
+    # ``_get_pi_sessions_dir`` already applies exactly Pi's supported `~`
+    # spellings. A second Path.expanduser() would reinterpret literal
+    # ``~username`` paths that Pi resolves relative to its startup cwd.
+    pi_dir = pi_dir.absolute()
+    if not pi_dir.exists():
+        logger.debug("Pi sessions directory does not exist: %s", pi_dir)
+        return []
+
+    sessions_with_dates: list[tuple[datetime, Path]] = []
+    seen_paths: set[Path] = set()
+
+    def _walk_error(error: OSError) -> None:
+        logger.warning("Skipping unreadable Pi session directory: %s", error)
+
+    for root, directory_names, file_names in os.walk(
+        pi_dir, topdown=True, onerror=_walk_error, followlinks=False
+    ):
+        directory_names.sort()
+        for file_name in sorted(file_names):
+            if not file_name.endswith(".jsonl"):
+                continue
+            jsonl_file = Path(root) / file_name
+            try:
+                if not jsonl_file.is_file():
+                    continue
+            except OSError as exc:
+                logger.warning("Skipping unreadable Pi session candidate %s: %s", jsonl_file, exc)
+                continue
+
+            # Date-filter from the small header before materializing the full
+            # tree. The authoritative snapshot is checked again below in case
+            # a file changes between these two read-only operations.
+            quick_header = _quick_pi_header(jsonl_file)
+            if quick_header is not None:
+                quick_datetime = _pi_header_datetime(quick_header, jsonl_file)
+                if quick_datetime is None:
+                    continue
+                if not (start <= quick_datetime.date() <= end):
+                    continue
+            try:
+                records = _load_pi_native_records(jsonl_file)
+            except PiSessionFormatError as exc:
+                logger.warning("Skipping malformed or unsupported Pi session: %s", exc)
+                continue
+            if records is None:
+                continue
+            session_datetime = _pi_header_datetime(records[0], jsonl_file)
+            if session_datetime is None:
+                continue
+            if start <= session_datetime.date() <= end:
+                resolved = jsonl_file.resolve()
+                if resolved not in seen_paths:
+                    seen_paths.add(resolved)
+                    sessions_with_dates.append((session_datetime, resolved))
+    return [path for _, path in sorted(sessions_with_dates)]
+
+
 def session_date_from_path(harness: str, path: Path) -> date | None:
     """Extract session date from a discovered session path.
 
@@ -433,7 +915,7 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
 
     - **gptme**: parse from session directory name (``YYYY-MM-DD-…``)
     - **codex**: parse from directory structure (``…/YYYY/MM/DD/file.jsonl``)
-    - **claude-code**, **copilot**: read first timestamp from the JSONL file
+    - **claude-code**, **copilot**, **pi**: read first timestamp from the JSONL file
 
     Returns ``None`` if the date cannot be determined.
     """
@@ -444,6 +926,9 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
             return date.fromisoformat(dir_name[:10])
         except (ValueError, AttributeError):
             return None
+    elif harness == "agy":
+        dt = _quick_datetime_from_jsonl(path, "created_at")
+        return dt.date() if dt else None
     elif harness == "codex":
         # path is at …/YYYY/MM/DD/file.jsonl
         try:
@@ -452,15 +937,15 @@ def session_date_from_path(harness: str, path: Path) -> date | None:
         except (ValueError, IndexError):
             return None
     else:
-        # claude-code, copilot: date is embedded in the JSONL file
+        # claude-code, copilot, pi: date is embedded in the JSONL file
         return _quick_date_from_jsonl(path)
 
 
 def session_datetime_from_path(harness: str, path: Path) -> datetime | None:
     """Extract session start datetime from a discovered session path.
 
-    For **claude-code** and **copilot**, reads the first event timestamp from
-    the JSONL file, yielding a real datetime (not a placeholder).
+    For **claude-code**, **copilot**, and **pi**, reads the first event timestamp
+    from the JSONL file, yielding a real datetime (not a placeholder).
     For **gptme** and **codex**, the path structure only encodes a date, so this
     returns ``None`` unless the session's JSONL can be located and read.
 
@@ -476,14 +961,37 @@ def session_datetime_from_path(harness: str, path: Path) -> datetime | None:
         if jsonl.is_file():
             return _quick_datetime_from_jsonl(jsonl)
         return None
+    elif harness == "agy":
+        return _quick_datetime_from_jsonl(path, "created_at")
     elif harness == "codex":
         # path is at …/YYYY/MM/DD/file.jsonl — read first timestamp if available
         if path.is_file():
             return _quick_datetime_from_jsonl(path)
         return None
     else:
-        # claude-code, copilot: start time is embedded in the JSONL file
+        # claude-code, copilot, pi: start time is embedded in the JSONL file
         return _quick_datetime_from_jsonl(path)
+
+
+_CODEX_ROLLOUT_ID_RE = re.compile(
+    r"rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+
+
+def _codex_session_name(stem: str) -> str | None:
+    """Return a stable name for a Codex rollout filename stem.
+
+    Codex names its sessions ``rollout-YYYY-MM-DDTHH-MM-SS-<session-id>.jsonl``.
+    The first-8-chars-of-stem rule yields the literal ``rollout-`` prefix for
+    every such file, which is not a useful name. Extract the trailing Codex
+    session id and return its first 8 chars (matching the claude-code
+    convention) instead. Unknown stem shapes fall back to the old rule.
+    """
+    m = _CODEX_ROLLOUT_ID_RE.match(stem)
+    if m:
+        return m.group(1)[:8]
+    return stem[:8] if stem else None
 
 
 def extract_session_name(harness: str, path: Path) -> str | None:
@@ -494,6 +1002,8 @@ def extract_session_name(harness: str, path: Path) -> str | None:
     - **claude-code**: first 8 characters of the JSONL filename (UUID)
     - **codex**: JSONL filename stem
     - **copilot**: parent directory name (UUID, first 8 chars)
+    - **agy**: brain directory UUID, first 8 chars
+    - **pi**: latest active-branch session name, falling back to the full header ID
 
     Returns ``None`` if no meaningful name can be extracted.
     """
@@ -512,9 +1022,28 @@ def extract_session_name(harness: str, path: Path) -> str | None:
         # JSONL filename is a UUID like "abc12345-...-def67890.jsonl"
         return path.stem[:8]
     elif harness == "codex":
-        return path.stem[:8] if path.stem else None
+        return _codex_session_name(path.stem)
     elif harness == "copilot":
         return path.parent.name[:8]
+    elif harness == "agy":
+        # brain/<uuid>/.system_generated/logs/transcript.jsonl; the short prefix
+        # is display only, identity stays the full UUID. Wrapper logs and copies
+        # outside that layout have no directory-derived name.
+        if path.parent.name == "logs" and path.parent.parent.name == ".system_generated":
+            return path.parent.parent.parent.name[:8] or None
+        return None
+    elif harness == "pi":
+        records = _load_pi_native_records(path)
+        if records is None:
+            return None
+        for entry in reversed(active_pi_records(records)[1:]):
+            if entry.get("type") != "session_info":
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and name:
+                return name
+        session_id = records[0].get("id")
+        return session_id if isinstance(session_id, str) and session_id else None
     return None
 
 
@@ -525,6 +1054,7 @@ def extract_project(harness: str, path: Path) -> str | None:
       :func:`decode_cc_project_path` (e.g. ``-Users-erb-myproj`` → ``/Users/erb/myproj``)
     - **gptme**: read ``workspace`` from the session's ``config.toml``
     - **codex**: read ``payload.cwd`` from the first event in the JSONL file
+    - **pi**: read ``cwd`` from the native session header
 
     Returns ``None`` for harnesses where project cannot be determined.
     """
@@ -541,22 +1071,189 @@ def extract_project(harness: str, path: Path) -> str | None:
     elif harness == "codex":
         # Read the first event's payload.cwd from the JSONL file
         return _first_event_cwd(path)
+    elif harness == "pi":
+        header = _quick_pi_header(path)
+        if header is None:
+            return None
+        cwd = header.get("cwd")
+        return cwd if isinstance(cwd, str) and cwd else None
     return None
+
+
+# Codex's first event (``session_meta``) embeds the full base instructions,
+# so it is routinely tens of KiB. The bound only guards against pathological
+# single-line files; a too-small bound silently drops every session's cwd.
+_CODEX_FIRST_LINE_LIMIT = 1 << 20
 
 
 def _first_event_cwd(jsonl_path: Path) -> str | None:
     """Extract ``payload.cwd`` from the first event in a Codex JSONL file."""
     try:
         with jsonl_path.open(encoding="utf-8") as f:
-            first_line = f.readline().strip()
+            first_line = f.readline(_CODEX_FIRST_LINE_LIMIT).strip()
         if not first_line:
             return None
         event = json.loads(first_line)
         payload: dict[str, object] = event.get("payload", {})
         cwd: object = payload.get("cwd")
         return str(cwd) if isinstance(cwd, str) else None
-    except (OSError, json.JSONDecodeError, AttributeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         return None
+
+
+def discover_agy_sessions(
+    start: date,
+    end: date,
+    agy_dir: Path | None = None,
+) -> list[Path]:
+    """Find native Antigravity CLI (agy) transcripts within a date range.
+
+    Scans ``~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl``
+    (override with ``AGY_BRAIN_DIR``). The full-log companion beside each file is
+    read by the parser, not returned here, so each session appears once.
+
+    Returns sorted list of compact transcript paths.
+    """
+    if agy_dir is None:
+        agy_dir = _get_agy_brain_dir()
+    if not agy_dir.exists():
+        logger.debug("agy brain directory does not exist: %s", agy_dir)
+        return []
+
+    sessions_with_dates: list[tuple[date, Path]] = []
+    try:
+        for session_dir in agy_dir.iterdir():
+            transcript = session_dir / ".system_generated" / "logs" / "transcript.jsonl"
+            if not transcript.is_file():
+                continue
+            started = _quick_datetime_from_jsonl(transcript, "created_at")
+            if started is None:
+                continue
+            if start <= started.date() <= end:
+                sessions_with_dates.append((started.date(), transcript))
+    except PermissionError:
+        logger.debug("Permission denied reading: %s", agy_dir)
+    return [path for _, path in sorted(sessions_with_dates)]
+
+
+def discover_grok_sessions(
+    start: date,
+    end: date,
+    grok_dir: Path | None = None,
+) -> list[Path]:
+    """Find captured Grok Build stream-json trajectories within a date range.
+
+    Grok Build has no native transcript location; launchers capture its
+    stream-json output themselves. Scans ``*.jsonl`` directly under the
+    directory named by ``GROK_TRAJECTORY_DIR`` (or *grok_dir*). Without either,
+    nothing is discovered.
+
+    The stream lines carry no timestamps, so the file's modification date
+    (the session's last write) is used for the range filter.
+
+    Returns sorted list of trajectory paths.
+    """
+    if grok_dir is None:
+        env_dir = os.environ.get("GROK_TRAJECTORY_DIR")
+        if not env_dir:
+            return []
+        grok_dir = Path(env_dir).expanduser()
+    if not grok_dir.is_dir():
+        logger.debug("Grok trajectory directory does not exist: %s", grok_dir)
+        return []
+
+    sessions_with_dates: list[tuple[date, Path]] = []
+    try:
+        for path in grok_dir.glob("*.jsonl"):
+            try:
+                modified = datetime.fromtimestamp(path.stat().st_mtime).date()
+            except OSError:
+                continue
+            if start <= modified <= end:
+                sessions_with_dates.append((modified, path))
+    except PermissionError:
+        logger.debug("Permission denied reading: %s", grok_dir)
+    return [path for _, path in sorted(sessions_with_dates)]
+
+
+def _get_gptme_extra_logs_dirs() -> list[Path]:
+    """Extra gptme logs dirs from ``GPTME_EXTRA_LOGS_DIRS`` (``os.pathsep``-separated).
+
+    Each entry may be a glob (for example ``~/runs/gptme-logs-*``), so launchers
+    that give every run its own ``GPTME_LOGS_DIR`` can be covered by one pattern.
+    """
+    raw = os.environ.get("GPTME_EXTRA_LOGS_DIRS", "")
+    dirs: list[Path] = []
+    for part in raw.split(os.pathsep):
+        pattern = os.path.expanduser(part.strip())
+        if not pattern:
+            continue
+        if any(ch in pattern for ch in "*?["):
+            dirs.extend(Path(match) for match in sorted(glob.glob(pattern)))
+        else:
+            dirs.append(Path(pattern))
+    return dirs
+
+
+def _strip_date_prefix(name: str) -> str:
+    """Drop a leading ``YYYY-MM-DD-`` prefix from a session name, if present."""
+    try:
+        date.fromisoformat(name[:10])
+    except (ValueError, IndexError):
+        return name
+    if len(name) > 10 and name[10] == "-":
+        return name[11:]
+    return name
+
+
+def discover_gptme_extra_sessions(
+    start: date,
+    end: date,
+    logs_dirs: Sequence[Path] | None = None,
+) -> list[Path]:
+    """Find gptme conversations in extra logs dirs within a date range.
+
+    For launchers that point ``GPTME_LOGS_DIR`` at a per-run directory, so the
+    sessions never land in the default logs dir. Scans conversation dirs
+    directly under each dir from ``GPTME_EXTRA_LOGS_DIRS`` (or *logs_dirs*).
+    Without either, nothing is discovered.
+
+    Per-run conversation names often lack the ``YYYY-MM-DD-`` prefix; those
+    are dated by ``conversation.jsonl``'s modification time (the last write).
+    Eval sessions are excluded, as in :func:`discover_gptme_sessions`.
+
+    Returns sorted list of session directory paths.
+    """
+    if logs_dirs is None:
+        logs_dirs = _get_gptme_extra_logs_dirs()
+    sessions_with_dates: list[tuple[date, Path]] = []
+    for logs_dir in logs_dirs:
+        try:
+            if not logs_dir.is_dir():
+                logger.debug("gptme extra logs directory does not exist: %s", logs_dir)
+                continue
+            for entry in logs_dir.iterdir():
+                try:
+                    if entry.name.startswith(".") or not entry.is_dir():
+                        continue
+                    # Same eval-exclusion semantics as discover_gptme_sessions:
+                    # strip the optional YYYY-MM-DD- prefix (only when the name
+                    # actually carries one), then match the remainder by
+                    # prefix, not substring.
+                    if _strip_date_prefix(entry.name).startswith("gptme-evals-"):
+                        continue
+                    try:
+                        day = date.fromisoformat(entry.name[:10])
+                    except ValueError:
+                        mtime = (entry / "conversation.jsonl").stat().st_mtime
+                        day = datetime.fromtimestamp(mtime).date()
+                    if start <= day <= end:
+                        sessions_with_dates.append((day, entry))
+                except OSError as exc:
+                    logger.debug("Cannot read gptme conversation %s: %s", entry, exc)
+        except OSError as exc:
+            logger.debug("Cannot read gptme extra logs directory %s: %s", logs_dir, exc)
+    return [path for _, path in sorted(sessions_with_dates)]
 
 
 def discover_copilot_sessions(

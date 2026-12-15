@@ -1,0 +1,919 @@
+"""Parse Bash command strings for file-write and commit detection.
+
+Uses tree-sitter-bash when available for reliable heredoc, redirect, and
+git-command detection. Falls back to regex if the parser is not installed.
+
+Public API
+----------
+bash_heredoc_write_paths(cmd) -> list[str]
+    Paths written via heredoc in a Bash command (cat/tee with <<).
+
+has_git_commit_command(cmd) -> bool
+    True when cmd contains a git commit or git-safe-commit invocation.
+
+has_git_push_command(cmd) -> bool
+    True when cmd contains a git push invocation.
+"""
+
+from __future__ import annotations
+
+import os.path
+import re
+import shlex
+from typing import Any, NamedTuple
+
+# ---------------------------------------------------------------------------
+# Optional tree-sitter-bash parser
+# ---------------------------------------------------------------------------
+
+try:
+    import tree_sitter_bash as _tsb
+    from tree_sitter import Language as _Language
+    from tree_sitter import Parser as _Parser
+
+    _BASH_LANG = _Language(_tsb.language())
+    _PARSER = _Parser(_BASH_LANG)
+    _TREE_SITTER_AVAILABLE = True
+except Exception:  # ImportError or any wheel-load failure
+    _TREE_SITTER_AVAILABLE = False
+
+
+# ---------------------------------------------------------------------------
+# Tree-sitter helpers
+# ---------------------------------------------------------------------------
+
+
+def _ts_find_all(node: Any, *types: str) -> list:
+    """Depth-first collect all nodes whose .type is in *types."""
+    results: list = []
+    if node.type in types:
+        results.append(node)
+    for child in node.children:
+        results.extend(_ts_find_all(child, *types))
+    return results
+
+
+def _ts_path_text(node: Any) -> str | None:
+    """Extract the string value from a path node (word/string/raw_string/concatenation)."""
+    if node is None:
+        return None
+    node_type = node.type
+    # Double-quoted strings: the node type is 'string' and the path is in the
+    # 'string_content' child, not the node text (which includes the quotes).
+    if node_type == "string":
+        for child in node.children:
+            if child.type == "string_content":
+                return str(child.text.decode(errors="replace"))
+        return None
+    # Concatenation: e.g. /journal/$(date +%Y-%m-%d)/session.md is represented
+    # as concatenation of word("/journal/") + command_substitution + word("/session.md").
+    # Reconstruct by joining child text; preserve $(…) and ${VAR} literally so the
+    # caller can resolve date expansions or glob parameter expansions. Dropping a
+    # ${VAR} child would mangle the path (e.g. "/journal/${DATE}/x.md" ->
+    # "/journal//x.md"), and the mangled string no longer matches the caller's
+    # "${" glob branch, silently losing the journal write.
+    if node_type == "concatenation":
+        parts: list[str] = []
+        for child in node.children:
+            if child.type in ("word", "raw_string"):
+                parts.append(child.text.decode(errors="replace").strip("'\""))
+            elif child.type in ("command_substitution", "expansion", "variable_expansion"):
+                parts.append(child.text.decode(errors="replace"))
+        return "".join(parts) if parts else None
+    return str(node.text.decode(errors="replace").strip("'\""))
+
+
+def _ts_file_redirect_path(fr_node: Any) -> str | None:
+    """Return the destination path of a file_redirect node (> or >>), or None."""
+    children = list(fr_node.children)
+    has_write_op = any(c.type in (">", ">>") for c in children)
+    if not has_write_op:
+        return None
+    # A file-descriptor redirect (`2> err.log`) targets stderr, not stdout, so
+    # its path is not a heredoc *write* even when the statement also writes a
+    # heredoc to stdin. Only plain `>`/`>>` count.
+    if any(c.type == "file_descriptor" for c in children):
+        return None
+    for c in children:
+        if c.type in (
+            "word",
+            "raw_string",
+            "string",
+            "concatenation",
+            "command_substitution",
+            "expansion",
+            "variable_expansion",
+        ):
+            return _ts_path_text(c)
+    return None
+
+
+def _ts_heredoc_write_paths(cmd: str) -> list[str]:
+    """Tree-sitter implementation: paths written via heredoc."""
+    tree = _PARSER.parse(cmd.encode())
+    root = tree.root_node
+
+    paths: list[str] = []
+
+    for stmt in _ts_find_all(root, "redirected_statement"):
+        # Only process statements that contain a heredoc redirect.
+        all_heredocs = _ts_find_all(stmt, "heredoc_redirect")
+        if not all_heredocs:
+            continue
+
+        # 1. file_redirect children anywhere inside this statement (including
+        #    nested inside heredoc_redirect for `cat <<'EOF' > file` syntax).
+        for fr in _ts_find_all(stmt, "file_redirect"):
+            path = _ts_file_redirect_path(fr)
+            if path and path not in paths:
+                paths.append(path)
+
+        # 2. tee command: first non-flag word argument is the output file.
+        for cmd_node in _ts_find_all(stmt, "command"):
+            name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
+            if not name_nodes:
+                continue
+            if name_nodes[0].text.decode() != "tee":
+                continue
+            for arg in cmd_node.children:
+                if arg.type not in ("word", "raw_string", "string"):
+                    continue
+                if arg is cmd_node.children[0]:
+                    continue  # skip command_name child (shouldn't happen, but safe)
+                text = _ts_path_text(arg)
+                if text and not text.startswith("-") and text not in paths:
+                    paths.append(text)
+                    break
+
+    return paths
+
+
+# Node types that are command arguments (bare, quoted, or expanded).
+_TS_ARG_TYPES = frozenset(
+    {
+        "word",
+        "string",
+        "raw_string",
+        "concatenation",
+        "simple_expansion",
+        "expansion",
+        "command_substitution",
+        "number",
+    }
+)
+
+# git global options that consume the following token as their value.
+_GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
+
+
+def _ts_git_subcommand(cmd_node: Any) -> str | None:
+    """Return git's subcommand — the first positional (non-option) argument.
+
+    Anchoring on the subcommand avoids false positives that a bare
+    ``"commit" in args`` check produces: ``git log commit`` or
+    ``git log --grep commit`` contain the word ``commit`` but are not commit
+    invocations. This mirrors the regex fallback's ``git [-C path] commit``
+    anchoring while also tolerating value-taking options such as
+    ``git -c user.name=x commit``.
+    """
+    # Every argument counts, not just bare words: a quoted option value
+    # (`git -C "a b" commit`) is a string node, and dropping it made `-C`
+    # consume the subcommand as its value.
+    words = [
+        str(c.text.decode(errors="replace")) for c in cmd_node.children if c.type in _TS_ARG_TYPES
+    ]
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word.startswith("-"):
+            # Skip the option, and its value too for value-taking options.
+            i += 2 if word in _GIT_VALUE_OPTS else 1
+            continue
+        return word
+    return None
+
+
+def _ts_has_git_commit(cmd: str) -> bool:
+    """Tree-sitter: True when cmd contains a git commit or git-safe-commit."""
+    tree = _PARSER.parse(cmd.encode())
+    root = tree.root_node
+
+    for cmd_node in _ts_find_all(root, "command"):
+        name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
+        if not name_nodes:
+            continue
+        name = name_nodes[0].text.decode()
+        if name == "git-safe-commit":
+            return True
+        if name == "git" and _ts_git_subcommand(cmd_node) == "commit":
+            return True
+    return False
+
+
+def _ts_has_git_push(cmd: str) -> bool:
+    """Tree-sitter: True when cmd contains a git push."""
+    tree = _PARSER.parse(cmd.encode())
+    root = tree.root_node
+
+    for cmd_node in _ts_find_all(root, "command"):
+        name_nodes = [c for c in cmd_node.children if c.type == "command_name"]
+        if not name_nodes:
+            continue
+        name = name_nodes[0].text.decode()
+        if name == "git" and _ts_git_subcommand(cmd_node) == "push":
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Regex fallbacks (used when tree-sitter is unavailable)
+# ---------------------------------------------------------------------------
+
+# cat > file <<, cat >> file <<, tee file <<, tee -a file <<
+# Also handles `cat <<'EOF' > file` ordering.
+# Group 1: optional quote, Group 2: path (no quotes/redirects/pipes).
+# The cat patterns use two forms: one for paths without spaces (fast path),
+# and one using .*? up to a terminator for paths that may include shell
+# expansions like $(date +%Y-%m-%d) which contain spaces.
+_HEREDOC_WRITE_RES = (
+    # cat >> path << or cat > path <<  (unquoted paths without spaces)
+    re.compile(r"\bcat\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1\s*<<"),
+    # cat > "quoted path with spaces" << (double or single quoted paths)
+    re.compile(r'\bcat\s*>>?\s*(["\'])([^"\']*?)\1\s*<<'),
+    # cat >> "path with $(date) expansion" << (paths ending with known ext)
+    re.compile(r"\bcat\s*>>?\s*(.*?\.(?:md|txt|py|sh|json|yaml|toml))\s+<<"),
+    # cat << 'EOF' >> path  (heredoc then redirect)
+    re.compile(r"\bcat\s+<<-?\s*['\"]?\w+['\"]?\s*>>?\s*(['\"]?)([^\s'\"<>|;&]+)\1"),
+    re.compile(r"\btee\s+(?:-a\s+)?(['\"]?)([^\s'\"<>|;&-][^\s'\"<>|;&]*)\1\s*<<"),
+)
+
+# Optional git global options before the subcommand. Value-taking options
+# (-C <path>, -c <name>=<val>, --git-dir <dir>, ...) consume their following
+# token; other options are bare flags. Anchoring on the subcommand keeps
+# `git log commit` / `git log --grep push` from matching as commit/push.
+_GIT_VALUE_OPTS_RE = r"(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)"
+_GIT_OPTS = rf"(?:\s+{_GIT_VALUE_OPTS_RE}\s+\S+|\s+-{{1,2}}[A-Za-z][\w-]*(?:=\S+)?)*"
+_COMMIT_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+commit\b|\bgit-safe-commit\b")
+_PUSH_CMD_RE = re.compile(rf"\bgit{_GIT_OPTS}\s+push\b")
+
+
+def _re_heredoc_write_paths(cmd: str) -> list[str]:
+    """Regex fallback: paths written via heredoc."""
+    paths: list[str] = []
+    for pattern in _HEREDOC_WRITE_RES:
+        for m in pattern.finditer(cmd):
+            # Patterns with 2 groups: group(1)=quote, group(2)=path.
+            # Patterns with 1 group: group(1)=path directly.
+            try:
+                path = m.group(2).strip()
+            except IndexError:
+                path = m.group(1).strip()
+            if path and path not in paths:
+                paths.append(path)
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def _filter_paths(raw: list[str]) -> list[str]:
+    """Drop device/proc paths; deduplicate. Callers apply any further exclusions."""
+    out: list[str] = []
+    for path in raw:
+        if not path:
+            continue
+        if path.startswith("/dev/") or path.startswith("/proc/"):
+            continue
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def bash_heredoc_write_paths(cmd: str) -> list[str]:
+    """Return file paths written via heredoc (cat/tee + <<) in a Bash command.
+
+    Uses tree-sitter-bash when available; falls back to regex otherwise.
+    When tree-sitter is available, regex runs as a supplement to catch edge cases
+    where unusual path syntax (e.g. escaped ``\\$(date)``) confuses the parser.
+    Excludes /dev/* and /proc/*. All other paths are returned; callers apply
+    further filtering (e.g. skip /tmp/ scratch, route /journal/ separately).
+    """
+    if _TREE_SITTER_AVAILABLE:
+        raw = _ts_heredoc_write_paths(cmd)
+        # Supplement with regex: tree-sitter may truncate paths that contain
+        # escaped ``\$(...)`` sequences (parsed as subshells, not path text).
+        for p in _re_heredoc_write_paths(cmd):
+            if p not in raw:
+                raw.append(p)
+    else:
+        raw = _re_heredoc_write_paths(cmd)
+    return _filter_paths(raw)
+
+
+def has_git_commit_command(cmd: str) -> bool:
+    """True when *cmd* contains a ``git commit`` or ``git-safe-commit`` call.
+
+    Uses tree-sitter-bash when available; falls back to regex otherwise.
+    """
+    if _TREE_SITTER_AVAILABLE:
+        return _ts_has_git_commit(cmd)
+    return bool(_COMMIT_CMD_RE.search(cmd))
+
+
+def has_git_push_command(cmd: str) -> bool:
+    """True when *cmd* contains a ``git push`` call.
+
+    Uses tree-sitter-bash when available; falls back to regex otherwise.
+    """
+    if _TREE_SITTER_AVAILABLE:
+        return _ts_has_git_push(cmd)
+    return bool(_PUSH_CMD_RE.search(cmd))
+
+
+_GIT_C_RE = re.compile(r"""\bgit\s+-C\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|]+))""")
+_CD_RE = re.compile(r"""(?:^|[;&|(\n])\s*cd\s+(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s;&|)]+))""")
+
+
+def _first_group(m: re.Match[str]) -> str:
+    return next(g for g in m.groups() if g is not None)
+
+
+def _subshell_spans(cmd: str) -> list[tuple[int, int]]:
+    """(open, close) offsets of each balanced ``( … )`` the shell runs as a subshell.
+
+    Parens inside single quotes are literal; a ``$( … )`` inside double quotes
+    is still a command substitution, so it opens a span and resets quoting
+    until its ``)``, after which the enclosing double quote resumes.
+    """
+    spans: list[tuple[int, int]] = []
+    stack: list[tuple[int, str | None]] = []  # (open offset, quote to restore)
+    quote: str | None = None
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                quote = None
+            elif ch == "$" and cmd.startswith("(", i + 1):
+                i += 1
+                stack.append((i, quote))
+                quote = None
+        elif ch == "\\":
+            i += 1
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            stack.append((i, None))
+        elif ch == ")" and stack:
+            start, quote = stack.pop()
+            spans.append((start, i))
+        i += 1
+    return spans
+
+
+def command_repo_dir(cmd: str, cwd: str | None = None) -> str | None:
+    """Directory a command's ``git commit``/``git push`` runs in.
+
+    Starts at ``cwd`` and applies each ``cd <dir>`` before the git call, then
+    the call's own ``git -C <dir>``, so relative steps resolve as the shell
+    would. Returns a local directory (not a remote slug); callers resolve the
+    remote if they need one.
+    """
+    git = _COMMIT_CMD_RE.search(cmd) or _PUSH_CMD_RE.search(cmd)
+    end = git.end() if git else len(cmd)
+    line_start = cmd.rfind("\n", 0, git.start()) + 1 if git else 0
+    stmt_start = max(cmd.rfind(c, line_start, end) for c in ";&|") + 1
+    explicit = _GIT_C_RE.search(cmd, max(stmt_start, line_start), end)
+    git_start = git.start() if git else end
+    # A `cd` inside a subshell that closed before the git call, `(cd x && make)`
+    # or `$(cd x; pwd)`, does not move the parent shell.
+    closed = [(a, b) for a, b in _subshell_spans(cmd) if b < git_start]
+    steps = [
+        _first_group(m)
+        for m in _CD_RE.finditer(cmd, 0, git_start)
+        if not any(a < m.end() <= b for a, b in closed)
+    ]
+    if explicit:
+        steps.append(_first_group(explicit))
+    if not steps:
+        return cwd
+    here = cwd
+    for step in steps:
+        step = os.path.expanduser(step)
+        here = (
+            step if os.path.isabs(step) or not here else os.path.normpath(os.path.join(here, step))
+        )
+    return here
+
+
+# ---------------------------------------------------------------------------
+# Shell tokenization, heredoc stripping, and gh api parsing
+# ---------------------------------------------------------------------------
+
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+
+
+def _subst_end(cmd: str, i: int) -> int:
+    """Index just past the substitution starting at ``cmd[i]``.
+
+    ``cmd[i]`` is ``$``/``<``/``>`` followed by ``(``, or a backtick.
+    Quotes inside the body are honoured when matching the closing paren.
+    """
+    n = len(cmd)
+    if cmd[i] == "`":
+        end = cmd.find("`", i + 1)
+        return n if end < 0 else end + 1
+    j, depth, inner = i + 2, 1, None
+    while j < n:
+        d = cmd[j]
+        if d == "\\" and inner != "'":
+            j += 2
+            continue
+        if inner:
+            if d == inner:
+                inner = None
+        elif d in "'\"":
+            inner = d
+        elif d == "(":
+            depth += 1
+        elif d == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command on ``|``, ``||``, ``&&``, ``;`` and newlines.
+
+    Operators inside single or double quotes are literal text, not separators,
+    so ``--jq '.a | .b' -f body=x`` stays one segment. Backslash escapes are
+    honoured outside single quotes. Not a full shell parser: an unterminated
+    quote just runs to the end of the command.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            buf.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if quote != "'" and (
+            c == "`" or (c in "$<>" and cmd[i + 1 : i + 2] == "(" and (c == "$" or not quote))
+        ):
+            # A substitution is one word of this command: operators inside
+            # it (``$(printf 1 | cat)``) belong to the inner command.
+            end = _subst_end(cmd, i)
+            buf.append(cmd[i:end])
+            i = end
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+            buf.append(c)
+        elif c in "'\"":
+            quote = c
+            buf.append(c)
+        elif c == "#" and (not buf or buf[-1] in (" ", "\t", "(")):
+            # Unquoted comment: operators in it are not separators. Skip to
+            # the newline, which still ends the segment.
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        elif c in "|&;\n":
+            if c == "&" and (cmd[i + 1 : i + 2] == ">" or (buf and buf[-1] in "<>")):
+                buf.append(c)  # redirect (2>&1, &>, >&), not a separator
+            else:
+                segments.append("".join(buf))
+                buf = []
+                if c in "|&" and cmd[i + 1 : i + 2] == c:
+                    i += 1
+        else:
+            buf.append(c)
+        i += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _command_substitutions(cmd: str, *, heredoc: bool = False) -> list[str]:
+    """Bodies of ``$(...)``, backtick and ``<(...)``/``>(...)`` substitutions
+    that bash would execute.
+
+    Substitutions run unquoted and inside double quotes
+    (``x="$(gh api ... -f body=x)"``) but not inside single quotes or shell
+    comments, so ``printf '$(gh api ... -f x)'`` yields nothing. Process
+    substitution only happens unquoted. Only
+    outermost bodies are returned; callers recurse for nested ones.
+    In an unquoted heredoc, quotes and comment markers are literal and only
+    command substitutions (not process substitutions) expand.
+    """
+    bodies: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if heredoc:
+            if c == "`" or cmd.startswith("$(", i):
+                end = _subst_end(cmd, i)
+                offset, closing = (1, "`") if c == "`" else (2, ")")
+                body_end = end - 1 if cmd[end - 1 : end] == closing else end
+                bodies.append(cmd[i + offset : body_end])
+                i = end
+                continue
+            i += 1
+            continue
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif (c == "$" or (c in "<>" and quote is None)) and cmd[i + 1 : i + 2] == "(":
+            end = _subst_end(cmd, i)
+            body_end = end - 1 if cmd[end - 1 : end] == ")" else end
+            bodies.append(cmd[i + 2 : body_end])
+            i = end
+            continue
+        elif c == "`":
+            end = _subst_end(cmd, i)
+            body_end = end - 1 if cmd[end - 1 : end] == "`" else end
+            bodies.append(cmd[i + 1 : body_end])
+            i = end
+            continue
+        elif quote == '"':
+            if c == '"':
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n(;|&"):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        i += 1
+    return bodies
+
+
+def _shell_tokens(segment: str) -> list[str]:
+    """Shell words of a segment, with unquoted grouping/redirect punctuation
+    split into tokens of its own (``(gh ... -X GET)`` -> ``GET``, ``)``).
+
+    shlex's own comment handling is disabled: it treats a mid-word ``#`` as a
+    comment (``-H X-Issue:#5 -f body=x`` would lose ``-f``), whereas bash
+    only starts a comment at a word boundary. Segments come from
+    ``_split_shell_segments``, which already drops real comments.
+    """
+    lexer = shlex.shlex(segment, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return segment.split()
+
+
+def _mask_substitutions(segment: str) -> str:
+    """Replace each substitution in the raw segment with one opaque word.
+
+    Process substitution (``<(...)``/``>(...)``), command substitution
+    (``body=$(...)``) and backticks are separate commands whose output or
+    path becomes part of a single argument, so ``--input <(gh api -X GET
+    ...)`` or ``-f body=$(gh api -X GET ...)`` must not lend the inner
+    ``-X GET`` to the outer invocation. ``_command_substitutions`` checks each
+    body as a command of its own. Masking happens before quote removal, so a
+    single-quoted backtick (``--jq '"`"'``) stays literal data.
+    """
+    out: list[str] = []
+    quote: str | None = None
+    i, n = 0, len(segment)
+    while i < n:
+        c = segment[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(segment[i : i + 2])
+            i += 2
+            continue
+        if quote != "'" and (
+            c == "`" or (c in "$<>" and segment[i + 1 : i + 2] == "(" and (c == "$" or not quote))
+        ):
+            out.append("/dev/fd/63" if c in "<>" else "SUBST")
+            i = _subst_end(segment, i)
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _paren_delta(tok: str) -> int:
+    """Net ``(`` minus ``)`` of an unquoted punctuation token, else 0."""
+    if tok and not tok.strip("();<>|&"):
+        return tok.count("(") - tok.count(")")
+    return 0
+
+
+class _GhApiArgs(NamedTuple):
+    options: list[tuple[str, str | None]]  # (long name, value)
+    positionals: list[str]
+    value_indices: set[int]  # args indices consumed as a separate option value
+    invalid: bool  # gh would reject the flags (unknown shorthand) and send nothing
+
+
+# Short flags of ``gh api`` (see ``gh api --help``), mapped to long names.
+_GH_API_SHORT_VALUE = {
+    "F": "--field",
+    "H": "--header",
+    "q": "--jq",
+    "X": "--method",
+    "p": "--preview",
+    "f": "--raw-field",
+    "t": "--template",
+}
+_GH_API_SHORT_BOOL = {"i": "--include"}
+_GH_API_LONG_VALUE = frozenset({"--cache", "--hostname", "--input", *_GH_API_SHORT_VALUE.values()})
+
+
+def _gh_api_parse(args: list[str]) -> _GhApiArgs:
+    """Parse ``gh api`` arguments the way gh's flag parser (pflag) does.
+
+    Long options take ``--opt value`` or ``--opt=value``. Short boolean flags
+    cluster with a trailing value flag (``-if body=x``, ``-iXPOST``,
+    ``-X=POST``); the value of an option is never read as a flag
+    (``--template '-f'``). An unknown shorthand (``-sf``) makes gh exit before
+    sending anything, so the invocation is marked invalid. ``--`` ends options.
+    """
+    options: list[tuple[str, str | None]] = []
+    positionals: list[str] = []
+    value_indices: set[int] = set()
+    invalid = False
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            positionals.extend(args[i + 1 :])
+            break
+        if tok.startswith("--"):
+            name, eq, val = tok.partition("=")
+            if eq:
+                options.append((name, val))
+            elif name in _GH_API_LONG_VALUE and i + 1 < n:
+                options.append((name, args[i + 1]))
+                value_indices.add(i + 1)
+                i += 1
+            else:
+                options.append((name, None))
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            for j, ch in enumerate(tok[1:], start=1):
+                if ch in _GH_API_SHORT_VALUE:
+                    name = _GH_API_SHORT_VALUE[ch]
+                    rest = tok[j + 1 :]
+                    if rest:
+                        options.append((name, rest.removeprefix("=")))
+                    elif i + 1 < n:
+                        options.append((name, args[i + 1]))
+                        value_indices.add(i + 1)
+                        i += 1
+                    else:
+                        options.append((name, None))
+                    break
+                if ch in _GH_API_SHORT_BOOL:
+                    rest = tok[j + 1 :]
+                    if rest.startswith("="):
+                        value = rest[1:]
+                        invalid |= value not in (
+                            "1",
+                            "t",
+                            "T",
+                            "TRUE",
+                            "true",
+                            "True",
+                            "0",
+                            "f",
+                            "F",
+                            "FALSE",
+                            "false",
+                            "False",
+                        )
+                        options.append((_GH_API_SHORT_BOOL[ch], value))
+                        break
+                    options.append((_GH_API_SHORT_BOOL[ch], None))
+                else:
+                    invalid = True
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return _GhApiArgs(options, positionals, value_indices, invalid)
+
+
+def _gh_api_args(segment: str) -> list[str] | None:
+    """Arguments after an unquoted ``gh api`` in the segment, or None if absent.
+
+    The ``gh api`` pair is located anywhere among the shell tokens, so any
+    leading syntax resolves without enumerating it: ``VAR=x``, wrappers
+    (``env``, ``command``, ``timeout 5``, ``xargs``), shell keywords (``if``,
+    ``then``, ``while``, ``!``), grouping (``(gh``, ``{``).
+    Substitutions are masked first, so a ``gh api`` inside one is checked
+    separately via ``_command_substitutions``. Command names compare by
+    basename (``/usr/bin/gh``). A ``gh api`` mentioned inside a
+    quoted argument stays part of one token and does not count.
+    """
+    tokens = _shell_tokens(_mask_substitutions(segment))
+    for i in range(len(tokens) - 1):
+        name = re.split(r"[=({!$`]", tokens[i])[-1].rsplit("/", 1)[-1]
+        if name == "gh" and tokens[i + 1] == "api":
+            args = tokens[i + 2 :]
+            values = _gh_api_parse(args).value_indices
+            depth = 0
+            for j, tok in enumerate(args):
+                if j in values:
+                    continue
+                depth += _paren_delta(tok)
+                if depth < 0:
+                    return args[:j]
+            return args
+    return None
+
+
+def _gh_api_endpoint(args: list[str]) -> str | None:
+    """The endpoint (first positional argument) of a ``gh api`` invocation."""
+    positionals = _gh_api_parse(args).positionals
+    return positionals[0] if positionals else None
+
+
+def _gh_api_writes(args: list[str]) -> bool:
+    """True if ``gh api`` arguments describe a write (non-GET) request.
+
+    Flags are read from shell tokens, not raw text, so a quoted argument value
+    such as ``-f body='Use -X GET'`` is not mistaken for a method flag, and the
+    value of an option like ``--jq``/``--template`` is never read as a flag.
+    gh switches to POST when any field or ``--input`` is given.
+    """
+    parsed = _gh_api_parse(args)
+    if parsed.invalid:
+        return False
+    method: str | None = None
+    has_field = False
+    for name, value in parsed.options:
+        if name == "--method":
+            method = value
+        elif name in ("--field", "--raw-field", "--input"):
+            has_field = True
+    if method is not None:
+        return method.upper() not in ("GET", "HEAD")
+    return has_field
+
+
+def _shell_reads_stdin(segment: str) -> bool:
+    """Whether a shell invocation consumes stdin as an executable script.
+
+    Document producers mentioning a shell (``cat bash``) are not interpreters;
+    only direct invocations and the usual command wrappers are recognized.
+    ``-c``, a script-file operand and noexec mode do not execute stdin.
+    """
+    segment = re.sub(
+        r"(?<!\S)\d*(?:>>?|<|>&|<&|&>)(?:\s*)(?:'[^']*'|\"[^\"]*\"|[^\s;|&]+)", " ", segment
+    )
+    tokens = _shell_tokens(segment)
+    for i, tok in enumerate(tokens):
+        if tok.rsplit("/", 1)[-1] not in _SHELLS:
+            continue
+        prefix = tokens[:i]
+        if (
+            prefix
+            and prefix[0].rsplit("/", 1)[-1]
+            not in {
+                "env",
+                "timeout",
+                "command",
+                "exec",
+                "sudo",
+            }
+            and not all("=" in word for word in prefix)
+        ):
+            return False
+        stdin = False
+        j = i + 1
+        while j < len(tokens):
+            opt = tokens[j]
+            if opt == "--":
+                j += 1
+                break
+            if opt in ("-o", "+o", "-O", "+O"):
+                if opt == "-o" and tokens[j + 1 : j + 2] == ["noexec"]:
+                    return False
+                j += 2
+                continue
+            if opt.startswith("--"):
+                j += 1
+                continue
+            if opt.startswith("-") and len(opt) > 1:
+                if "c" in opt[1:] or "n" in opt[1:]:
+                    return False
+                stdin = stdin or "s" in opt[1:]
+                j += 1
+                continue
+            break
+        return stdin or j == len(tokens)
+    return False
+
+
+_HEREDOC_OP_RE = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]*)'|\"([^\"\n]*)\"|(\\?)([A-Za-z0-9_.@%+-]+))")
+
+
+def _strip_heredoc_bodies(cmd: str) -> str:
+    """Drop here-document bodies, which bash feeds as data, not commands.
+
+    A body line such as ``gh api ... -f body=x`` inside ``cat > doc.md <<'EOF'``
+    is text, not a command. With a quoted delimiter (``<<'EOF'``, ``<<"EOF"``,
+    ``<<\\EOF``) the body is fully literal and is removed. With an unquoted
+    delimiter bash still expands ``$(...)``/backticks in it, so only those
+    substitutions are kept, one per line. ``<<-`` strips leading tabs before
+    matching the terminator; ``<<<`` (here-string) is not a heredoc. Bodies
+    supplied as a shell's stdin script are retained for recursive matching.
+    """
+    out: list[str] = []
+    pending: list[tuple[str, bool, bool, int]] = []  # delimiter, quoted, strip_tabs, header_start
+    quote: str | None = None
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and quote != "'" and i + 1 < n:
+            out.append(cmd[i : i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&("):
+            end = cmd.find("\n", i)
+            end = n if end < 0 else end
+            out.append(cmd[i:end])
+            i = end
+            continue
+        elif cmd.startswith("$((", i) or cmd.startswith("((", i):
+            end = _subst_end(cmd, i) if c == "$" else i + _subst_end("$" + cmd[i:], 0) - 1
+            out.append(cmd[i:end])
+            i = end
+            continue
+        elif cmd.startswith("<<<", i):
+            out.append("<<<")
+            i += 3
+            continue
+        elif c == "<" and cmd.startswith("<<", i):
+            m = _HEREDOC_OP_RE.match(cmd, i)
+            if m:
+                bare = m.group(5)
+                word = m.group(2) if m.group(2) is not None else m.group(3)
+                quoted = bare is None or bool(m.group(4))
+                header = "".join(out)
+                start = len(header) - len(_split_shell_segments(header)[-1])
+                pending.append((bare if word is None else word, quoted, bool(m.group(1)), start))
+                out.append(" ")
+                i = m.end()
+                continue
+        elif c == "\n" and pending:
+            header = "".join(out)
+            out.append(c)
+            i += 1
+            for word, quoted, strip_tabs, start in pending:
+                script = _shell_reads_stdin(_split_shell_segments(header[start:])[0])
+                body: list[str] = []
+                while i < n:
+                    end = cmd.find("\n", i)
+                    end = n if end < 0 else end
+                    line = cmd[i:end]
+                    i = end + 1
+                    if (line.lstrip("\t") if strip_tabs else line) == word:
+                        break
+                    body.append(line.lstrip("\t") if strip_tabs else line)
+                if script:
+                    script_body = "\n".join(body)
+                    out.append(f"$({script_body})\n")
+                elif not quoted:
+                    out.extend(
+                        f"$({sub})\n"
+                        for sub in _command_substitutions("\n".join(body), heredoc=True)
+                    )
+            pending = []
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)

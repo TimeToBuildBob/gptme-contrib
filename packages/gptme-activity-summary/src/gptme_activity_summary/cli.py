@@ -24,6 +24,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import click
 
+from .drift_cli import drift
+
 from .cc_session_data import fetch_cc_session_stats_range
 from .generator import (
     JOURNAL_DIR,
@@ -152,12 +154,13 @@ def _build_external_signals(result: dict) -> list[ExternalSignal]:
 def _fetch_data(
     start: date,
     end: date,
+    repos: list[str] | None = None,
 ) -> tuple[GitHubActivity, SessionStats]:
     """Fetch GitHub activity and session stats for a date range.
 
     Merges gptme session stats with Claude Code session stats.
     """
-    activity = fetch_activity(start, end, workspace=str(WORKSPACE))
+    activity = fetch_activity(start, end, repos=repos, workspace=str(WORKSPACE))
     if start == end:
         gptme_stats = fetch_session_stats(start)
     else:
@@ -223,7 +226,8 @@ def _build_extra_context(
                 f", {len(aw_activity.top_domains)} domains" if aw_activity.top_domains else ""
             )
             click.echo(
-                f"  ActivityWatch: {aw_activity.total_active_hours:.1f}h active"
+                f"  ActivityWatch: {aw_activity.total_active_hours:.1f}h "
+                f"{'active' if aw_activity.afk_filtered else 'unfiltered window time'}"
                 f", {len(aw_activity.top_apps)} apps{domain_info}"
             )
 
@@ -295,7 +299,11 @@ def _load_weekly_summary_dict(weekly_path_base: str) -> dict[str, object] | None
     return None
 
 
-def generate_daily_with_cc(target_date: date, verbose: bool = False) -> DailySummary:
+def generate_daily_with_cc(
+    target_date: date,
+    verbose: bool = False,
+    repos: list[str] | None = None,
+) -> DailySummary:
     """Generate daily summary using Claude Code backend."""
     from .cc_backend import summarize_daily_with_cc
 
@@ -309,7 +317,7 @@ def generate_daily_with_cc(target_date: date, verbose: bool = False) -> DailySum
     # Fetch data once, use for both prompt context and metrics
     if verbose:
         click.echo("Fetching real data sources...")
-    activity, session_stats = _fetch_data(target_date, target_date)
+    activity, session_stats = _fetch_data(target_date, target_date, repos=repos)
     extra_context = _build_extra_context(
         target_date, target_date, activity, session_stats, verbose=verbose
     )
@@ -362,7 +370,24 @@ def generate_daily_with_cc(target_date: date, verbose: bool = False) -> DailySum
     )
 
 
-def generate_weekly_summary_cc(week: str, verbose: bool = False):
+def _cli_errors(func, *args, **kwargs):
+    """Run a summary generator, reporting expected failures without a traceback."""
+    try:
+        return func(*args, **kwargs)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except FileNotFoundError as exc:
+        message = f"{exc.filename} not found" if exc.filename else str(exc)
+        if exc.filename == "claude":
+            message += ": install the Claude Code CLI or put it on PATH"
+        raise click.ClickException(message) from exc
+
+
+def generate_weekly_summary_cc(
+    week: str,
+    verbose: bool = False,
+    repos: list[str] | None = None,
+):
     """Generate weekly summary using Claude Code backend."""
     from .cc_backend import summarize_weekly_with_cc
     from .schemas import Decision, Metrics, WeeklySummary
@@ -398,7 +423,7 @@ def generate_weekly_summary_cc(week: str, verbose: bool = False):
     # Fetch data once, use for both prompt context and metrics
     if verbose:
         click.echo("Fetching real data sources...")
-    activity, session_stats = _fetch_data(start_date, end_date)
+    activity, session_stats = _fetch_data(start_date, end_date, repos=repos)
     extra_context = _build_extra_context(
         start_date, end_date, activity, session_stats, verbose=verbose
     )
@@ -478,7 +503,11 @@ def extract_single_from_md(content: str, section: str) -> str:
     return ""
 
 
-def generate_monthly_summary_cc(month: str, verbose: bool = False):
+def generate_monthly_summary_cc(
+    month: str,
+    verbose: bool = False,
+    repos: list[str] | None = None,
+):
     """Generate monthly summary using Claude Code backend."""
     from .cc_backend import summarize_monthly_with_cc
     from .schemas import Decision, Metrics
@@ -513,7 +542,7 @@ def generate_monthly_summary_cc(month: str, verbose: bool = False):
     # Fetch data once, use for both prompt context and metrics
     if verbose:
         click.echo("Fetching real data sources...")
-    activity, session_stats = _fetch_data(first_day, last_day)
+    activity, session_stats = _fetch_data(first_day, last_day, repos=repos)
     extra_context = _build_extra_context(
         first_day, last_day, activity, session_stats, verbose=verbose
     )
@@ -570,6 +599,7 @@ def _run_human_summary(
     period_str: str,
     period: str,
     github_user: str | None,
+    aw_host: str | None,
     raw: bool,
     verbose: bool,
 ) -> None:
@@ -579,7 +609,8 @@ def _run_human_summary(
     parts: list[str] = []
 
     # ActivityWatch time tracking (primary source)
-    aw_activity = fetch_aw_activity(start_date, end_date)
+    aw_activity = fetch_aw_activity(start_date, end_date, hostname=aw_host)
+    has_activity = bool(aw_activity.top_apps)
     aw_text = format_aw_activity_for_prompt(aw_activity)
     if aw_text:
         parts.append(aw_text)
@@ -588,7 +619,8 @@ def _run_human_summary(
                 f", {len(aw_activity.top_domains)} domains" if aw_activity.top_domains else ""
             )
             click.echo(
-                f"  ActivityWatch: {aw_activity.total_active_hours:.1f}h active, "
+                f"  ActivityWatch: {aw_activity.total_active_hours:.1f}h "
+                f"{'active' if aw_activity.afk_filtered else 'unfiltered window time'}, "
                 f"{len(aw_activity.top_apps)} apps{domain_info}"
             )
     elif not aw_activity.available:
@@ -599,6 +631,7 @@ def _run_human_summary(
         gh_activity = fetch_user_activity(start_date, end_date, github_user)
         gh_text = format_activity_for_prompt(gh_activity)
         if gh_text:
+            has_activity = True
             parts.append(gh_text)
             if verbose:
                 click.echo(
@@ -607,7 +640,9 @@ def _run_human_summary(
                     f"{gh_activity.total_issues_closed} issues"
                 )
 
-    if not parts:
+    if not has_activity:
+        if aw_text:
+            click.echo(f"\n{aw_text}")
         click.echo("No activity data found for this period.")
         return
 
@@ -617,15 +652,15 @@ def _run_human_summary(
         click.echo(f"\n{combined_context}")
         return
 
+    for warning in aw_activity.warnings:
+        click.echo(f"  ActivityWatch coverage: {warning}")
+
     # Generate LLM summary
     if github_user and period != "daily":
         from .cc_backend import summarize_github_activity_with_cc
 
         click.echo("Generating summary with Claude Code...")
         result = summarize_github_activity_with_cc(combined_context, github_user, period_str)
-
-        click.echo(f"\n## Activity Summary: @{github_user}")
-        click.echo(f"**Period**: {period_str}\n")
     else:
         from .cc_backend import summarize_human_day_with_cc
 
@@ -633,6 +668,16 @@ def _run_human_summary(
         click.echo("Generating summary with Claude Code...")
         result = summarize_human_day_with_cc(combined_context, username, period_str)
 
+    if result.get("_cc_failed"):
+        raise click.ClickException(
+            "Summary generation failed. Check the generation logs and retry, "
+            "or use --raw to print the source data."
+        )
+
+    if github_user and period != "daily":
+        click.echo(f"\n## Activity Summary: @{github_user}")
+        click.echo(f"**Period**: {period_str}\n")
+    else:
         click.echo(f"\n## Daily Summary: {period_str}")
         if github_user:
             click.echo(f"**GitHub**: @{github_user}\n")
@@ -689,6 +734,25 @@ def cli(ctx: click.Context, verbose: bool, dry_run: bool) -> None:
     ctx.obj["dry_run"] = dry_run
 
 
+def _repo_option(command):
+    """Shared ``--repo`` option for agent-mode summaries.
+
+    Overrides the repos fetched from GitHub. Defaults to the workspace's own
+    repository (derived from its ``origin`` remote) plus the gptme project
+    repos.
+    """
+    return click.option(
+        "--repo",
+        "repos",
+        multiple=True,
+        metavar="OWNER/NAME",
+        help=(
+            "GitHub repo to summarize (repeatable). Defaults to the workspace's "
+            "origin remote plus the gptme project repos. Agent mode only."
+        ),
+    )(command)
+
+
 @cli.command()
 @click.option(
     "--date",
@@ -707,9 +771,23 @@ def cli(ctx: click.Context, verbose: bool, dry_run: bool) -> None:
     default=None,
     help="GitHub username for human mode (optional)",
 )
+@click.option(
+    "--aw-host",
+    default=None,
+    help="ActivityWatch hostname (human mode); required when multiple window hosts exist",
+)
 @click.option("--raw", is_flag=True, help="Print raw data without LLM summarization (human mode)")
+@_repo_option
 @click.pass_context
-def daily(ctx: click.Context, date_str: str, mode: str, github_user: str | None, raw: bool) -> None:
+def daily(
+    ctx: click.Context,
+    date_str: str,
+    mode: str,
+    github_user: str | None,
+    aw_host: str | None,
+    raw: bool,
+    repos: tuple[str, ...],
+) -> None:
     """Generate daily summary."""
     verbose = ctx.obj["verbose"]
     dry_run = ctx.obj["dry_run"]
@@ -723,6 +801,7 @@ def daily(ctx: click.Context, date_str: str, mode: str, github_user: str | None,
             period_str=target_date.isoformat(),
             period="daily",
             github_user=github_user,
+            aw_host=aw_host,
             raw=raw,
             verbose=verbose,
         )
@@ -736,7 +815,9 @@ def daily(ctx: click.Context, date_str: str, mode: str, github_user: str | None,
 
     click.echo(f"Generating daily summary for {target_date} ({len(entries)} entries)...")
 
-    summary = generate_daily_with_cc(target_date, verbose=verbose)
+    summary = _cli_errors(
+        generate_daily_with_cc, target_date, verbose=verbose, repos=list(repos) or None
+    )
 
     if dry_run:
         click.echo("\n--- DRY RUN OUTPUT ---")
@@ -768,9 +849,23 @@ def daily(ctx: click.Context, date_str: str, mode: str, github_user: str | None,
     default=None,
     help="GitHub username for human mode (optional)",
 )
+@click.option(
+    "--aw-host",
+    default=None,
+    help="ActivityWatch hostname (human mode); required when multiple window hosts exist",
+)
 @click.option("--raw", is_flag=True, help="Print raw data without LLM summarization (human mode)")
+@_repo_option
 @click.pass_context
-def weekly(ctx: click.Context, week: str, mode: str, github_user: str | None, raw: bool) -> None:
+def weekly(
+    ctx: click.Context,
+    week: str,
+    mode: str,
+    github_user: str | None,
+    aw_host: str | None,
+    raw: bool,
+    repos: tuple[str, ...],
+) -> None:
     """Generate weekly summary."""
     verbose = ctx.obj["verbose"]
     dry_run = ctx.obj["dry_run"]
@@ -798,6 +893,7 @@ def weekly(ctx: click.Context, week: str, mode: str, github_user: str | None, ra
             period_str=f"{start_date.isoformat()} to {end_date.isoformat()}",
             period="weekly",
             github_user=github_user,
+            aw_host=aw_host,
             raw=raw,
             verbose=verbose,
         )
@@ -805,7 +901,9 @@ def weekly(ctx: click.Context, week: str, mode: str, github_user: str | None, ra
 
     click.echo(f"Generating weekly summary for {week}...")
 
-    summary = generate_weekly_summary_cc(week, verbose=verbose)
+    summary = _cli_errors(
+        generate_weekly_summary_cc, week, verbose=verbose, repos=list(repos) or None
+    )
 
     if dry_run:
         click.echo("\n--- DRY RUN OUTPUT ---")
@@ -837,9 +935,23 @@ def weekly(ctx: click.Context, week: str, mode: str, github_user: str | None, ra
     default=None,
     help="GitHub username for human mode (optional)",
 )
+@click.option(
+    "--aw-host",
+    default=None,
+    help="ActivityWatch hostname (human mode); required when multiple window hosts exist",
+)
 @click.option("--raw", is_flag=True, help="Print raw data without LLM summarization (human mode)")
+@_repo_option
 @click.pass_context
-def monthly(ctx: click.Context, month: str, mode: str, github_user: str | None, raw: bool) -> None:
+def monthly(
+    ctx: click.Context,
+    month: str,
+    mode: str,
+    github_user: str | None,
+    aw_host: str | None,
+    raw: bool,
+    repos: tuple[str, ...],
+) -> None:
     """Generate monthly summary."""
     verbose = ctx.obj["verbose"]
     dry_run = ctx.obj["dry_run"]
@@ -865,6 +977,7 @@ def monthly(ctx: click.Context, month: str, mode: str, github_user: str | None, 
             period_str=month,
             period="monthly",
             github_user=github_user,
+            aw_host=aw_host,
             raw=raw,
             verbose=verbose,
         )
@@ -872,7 +985,9 @@ def monthly(ctx: click.Context, month: str, mode: str, github_user: str | None, 
 
     click.echo(f"Generating monthly summary for {month}...")
 
-    summary = generate_monthly_summary_cc(month, verbose=verbose)
+    summary = _cli_errors(
+        generate_monthly_summary_cc, month, verbose=verbose, repos=list(repos) or None
+    )
 
     if dry_run:
         click.echo("\n--- DRY RUN OUTPUT ---")
@@ -894,8 +1009,9 @@ def monthly(ctx: click.Context, month: str, mode: str, github_user: str | None, 
     default="yesterday",
     help="Date to process (YYYY-MM-DD, 'today', or 'yesterday')",
 )
+@_repo_option
 @click.pass_context
-def smart(ctx: click.Context, date_str: str) -> None:
+def smart(ctx: click.Context, date_str: str, repos: tuple[str, ...]) -> None:
     """Smart summarization: daily + auto weekly/monthly when due.
 
     Weekly summaries run on Mondays. Monthly summaries run on the 1st.
@@ -903,6 +1019,7 @@ def smart(ctx: click.Context, date_str: str) -> None:
     verbose = ctx.obj["verbose"]
     dry_run = ctx.obj["dry_run"]
     target_date = _parse_date_arg(date_str)
+    repo_list = list(repos) or None
 
     results: list[tuple[str, bool | None]] = []
 
@@ -911,7 +1028,7 @@ def smart(ctx: click.Context, date_str: str) -> None:
     entries = get_journal_entries_for_date(target_date)
     if entries:
         try:
-            summary = generate_daily_with_cc(target_date, verbose=verbose)
+            summary = generate_daily_with_cc(target_date, verbose=verbose, repos=repo_list)
             if not dry_run:
                 output_path = save_summary(summary)
                 click.echo(f"Daily: Saved to {output_path}")
@@ -931,7 +1048,7 @@ def smart(ctx: click.Context, date_str: str) -> None:
         last_week = target_date - timedelta(days=7)
         week = last_week.strftime("%G-W%V")
         try:
-            summary = generate_weekly_summary_cc(week, verbose=verbose)
+            summary = generate_weekly_summary_cc(week, verbose=verbose, repos=repo_list)
             if not dry_run:
                 output_path = save_summary(summary)
                 click.echo(f"Weekly: Saved to {output_path}")
@@ -951,7 +1068,7 @@ def smart(ctx: click.Context, date_str: str) -> None:
         last_month = first_of_month - timedelta(days=1)
         month = last_month.strftime("%Y-%m")
         try:
-            summary = generate_monthly_summary_cc(month, verbose=verbose)
+            summary = generate_monthly_summary_cc(month, verbose=verbose, repos=repo_list)
             if not dry_run:
                 output_path = save_summary(summary)
                 click.echo(f"Monthly: Saved to {output_path}")
@@ -974,17 +1091,28 @@ def smart(ctx: click.Context, date_str: str) -> None:
         else:
             click.echo(f"  {name}: skipped")
 
+    if any(success is False for _, success in results):
+        ctx.exit(1)
+
 
 @cli.command()
 @click.option("--from", "from_date", required=True, help="Start date (YYYY-MM-DD)")
 @click.option("--to", "to_date", default=None, help="End date (YYYY-MM-DD, defaults to today)")
 @click.option("--force", is_flag=True, help="Overwrite existing summaries")
+@_repo_option
 @click.pass_context
-def backfill(ctx: click.Context, from_date: str, to_date: str | None, force: bool) -> None:
+def backfill(
+    ctx: click.Context,
+    from_date: str,
+    to_date: str | None,
+    force: bool,
+    repos: tuple[str, ...],
+) -> None:
     """Backfill summaries for a date range."""
     verbose = ctx.obj["verbose"]
     start = date.fromisoformat(from_date)
     end = date.fromisoformat(to_date) if to_date else date.today()
+    repo_list = list(repos) or None
 
     click.echo(f"Backfilling daily summaries from {start} to {end}...")
 
@@ -1003,7 +1131,7 @@ def backfill(ctx: click.Context, from_date: str, to_date: str | None, force: boo
                 skipped += 1
             else:
                 try:
-                    summary = generate_daily_with_cc(current, verbose=verbose)
+                    summary = generate_daily_with_cc(current, verbose=verbose, repos=repo_list)
                     save_summary(summary)
                     generated += 1
                     if verbose:
@@ -1014,6 +1142,66 @@ def backfill(ctx: click.Context, from_date: str, to_date: str | None, force: boo
         current += timedelta(days=1)
 
     click.echo(f"\nBackfill complete: {generated} generated, {skipped} skipped, {failed} failed")
+
+
+@cli.command()
+@click.option(
+    "--since",
+    default="24h",
+    help="Lookback window: '24h', '48h', '3d', or ISO timestamp (default: 24h)",
+)
+@click.option(
+    "--format",
+    "output_format",
+    default="json",
+    type=click.Choice(["json", "text"]),
+    help="Output format (default: json)",
+)
+@click.option(
+    "--limit",
+    default=8,
+    type=click.IntRange(min=0),
+    help="Maximum number of journal summaries to include (default: 8)",
+)
+@click.option(
+    "--include-low-signal",
+    is_flag=True,
+    help="Include low-signal entries (typecheck, lint, etc.) as fallback",
+)
+def standup(since: str, output_format: str, limit: int, include_low_signal: bool) -> None:
+    """Generate standup context block from journal outcome summaries.
+
+    Reads journal outcomes from sessions completed since --since, filtered to
+    remove internal bookkeeping noise. Output is a structured JSON
+    block (or text) suitable for injection into voice standup sessions.
+
+    Replaces raw `git log --oneline` context with high-level session outcomes.
+    """
+    import json as _json
+
+    from .standup_data import StandupContext, get_standup_context, parse_since
+
+    try:
+        since_dt = parse_since(since)
+    except (ValueError, TypeError) as e:
+        raise click.ClickException(f"Invalid --since value '{since}': {e}") from e
+
+    ctx: StandupContext = get_standup_context(
+        JOURNAL_DIR,
+        since_dt,
+        limit=limit,
+        include_low_signal=include_low_signal,
+    )
+
+    if output_format == "json":
+        click.echo(_json.dumps(ctx.to_dict(), indent=2))
+    else:
+        if not ctx.journal_summaries:
+            click.echo(f"No journal summaries found since {since}.")
+            return
+        click.echo(f"Recent work since {since}:")
+        for s in ctx.journal_summaries:
+            click.echo(f"  [{s.date}] {s.summary}")
 
 
 @cli.command()
@@ -1061,6 +1249,9 @@ def stats() -> None:
             click.echo(f"  {level}: {count}")
         else:
             click.echo(f"  {level}: 0")
+
+
+cli.add_command(drift)
 
 
 def main() -> None:

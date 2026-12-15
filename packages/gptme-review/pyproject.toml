@@ -1,0 +1,22 @@
+[project]
+name = "gptme-review"
+version = "0.1.0"
+description = "Self-hosted AI PR reviewer engine (lifted from ErikBjare/bob)"
+requires-python = ">=3.11"
+dependencies = [
+    "gptme-agent-utils",
+    "gptme-block-registry",
+    "gptme-usage",
+]
+
+[tool.uv.sources]
+gptme-agent-utils = { workspace = true }
+gptme-block-registry = { workspace = true }
+gptme-usage = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gptme_review"]

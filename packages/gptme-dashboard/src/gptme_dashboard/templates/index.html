@@ -150,6 +150,7 @@ th {
 }
 tr:hover { background: var(--accent-dim); }
 .task-hint { font-size: 0.8rem; color: var(--text-dim); margin-top: 0.2rem; }
+.filter-note { font-size: 0.85rem; color: var(--text-dim); margin: 0.25rem 0 0.5rem; }
 
 /* Tags */
 .tag {
@@ -613,8 +614,10 @@ tr:hover { background: var(--accent-dim); }
     <div class="dashboard-nav-group">
       <h3 class="dashboard-nav-group-title">Workspace</h3>
       <div class="dashboard-nav-links">
+        {% if codesize %}<a href="#codesize"><span>Code size</span></a>{% endif %}
         <a href="#packages"><span>Packages</span><span class="nav-count">{{ stats.total_packages }}</span></a>
         <a href="#plugins"><span>Plugins</span><span class="nav-count">{{ stats.total_plugins }}</span></a>
+        {% if community_plugins %}<a href="#community-plugins"><span>Community</span><span class="nav-count">{{ stats.total_community_plugins }}</span></a>{% endif %}
         <a href="#guidance"><span>Lessons &amp; Skills</span><span class="nav-count">{{ stats.total_guidance }}</span></a>
       </div>
     </div>
@@ -753,7 +756,8 @@ tr:hover { background: var(--accent-dim); }
 {% if tasks %}
 <!-- Tasks -->
 <section id="tasks">
-  <h2>Tasks <span class="count-badge">({{ stats.total_tasks }})</span></h2>
+  <h2>Tasks <span class="count-badge">({{ stats.total_tasks }}{% if stats.tasks_filtered %} of {{ stats.total_tasks_all }}{% endif %})</span></h2>
+  {% if stats.tasks_filtered %}<p class="filter-note">Showing active tasks only (done/cancelled excluded). <a href="tasks/">Browse all {{ stats.total_tasks_all }} tasks →</a></p>{% endif %}
   {% if stats.task_states %}
   <div class="filter-row" id="task-state-filters">
     <button class="filter-btn active" data-state="all">All <span class="chip-count">{{ stats.total_tasks }}</span></button>
@@ -771,13 +775,14 @@ tr:hover { background: var(--accent-dim); }
       <tr data-state="{{ task.state }}"{% if loop.index > 15 %} class="collapsed-row" style="display:none"{% endif %}>
         <td>
           <strong><a href="{{ task.page_url }}">{{ task.title }}</a></strong>
+          {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
           {% if task.state in ('active', 'ready_for_review') and task.next_action %}<div class="task-hint">→ {{ task.next_action }}</div>{% endif %}
           {% if task.state == 'waiting' and task.waiting_for %}<div class="task-hint">⏳ {{ task.waiting_for }}</div>{% endif %}
           {% if task.age_label %}<div class="task-hint">{{ task.age_label }}</div>{% endif %}
         </td>
-        <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
+        <td><span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span></td>
         <td>{% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}</td>
-        <td>{% for t in task.tags %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
+        <td>{% for t in task.tags[:5] %}<span class="tag tag-category">{{ t }}</span>{% endfor %}</td>
         <td>{% if task.assigned_to %}{{ task.assigned_to }}{% endif %}</td>
         {% if gh_repo_url %}<td>{% if task.gh_url %}<a href="{{ task.gh_url }}" title="View on GitHub" class="gh-link">src</a>{% endif %}</td>{% endif %}
       </tr>
@@ -907,6 +912,8 @@ tr:hover { background: var(--accent-dim); }
 </section>
 {% endif %}
 
+{% if codesize %}{% include "codesize.html" %}{% endif %}
+
 <!-- Packages & Plugins (short, infrastructure overview) -->
 <div class="two-col">
   <section id="packages">
@@ -943,6 +950,31 @@ tr:hover { background: var(--accent-dim); }
     </table>
   </section>
 </div>
+
+<!-- Community Extensions (third-party repos tagged with gptme topics) -->
+{% if community_plugins %}
+<section id="community-plugins">
+  <h2>Community Extensions <span class="count-badge">({{ community_plugins | length }})</span></h2>
+  <p style="color:var(--text-dim);font-size:0.85rem;margin:0.25rem 0 0.75rem">
+    Third-party repos tagged with <code>gptme-plugin</code>, <code>gptme-skill</code>, or <code>gptme-mcp-server</code> on GitHub.
+    To get listed, <a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics">add a topic</a> to your repo.
+  </p>
+  <table>
+    <thead><tr><th>Repo</th><th>Type</th><th>Language</th><th>⭐</th><th>Description</th></tr></thead>
+    <tbody>
+    {% for ext in community_plugins %}
+      <tr>
+        <td><strong>{% if ext.url %}<a href="{{ ext.url }}" target="_blank" rel="noopener">{{ ext.name }}</a>{% else %}{{ ext.name }}{% endif %}</strong></td>
+        <td>{% for t in ext.topics %}<span class="tag">{{ t | replace("gptme-", "") }}</span> {% endfor %}</td>
+        <td>{{ ext.language or "" }}</td>
+        <td>{{ ext.stars or "" }}</td>
+        <td>{{ ext.description or "" }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 
 <!-- Lessons & Skills (reference — collapsed by default) -->
 <section id="guidance">
@@ -1192,8 +1224,9 @@ async function initDynamic() {
   try {
     const resp = await fetch('/api/status');
     if (!resp.ok) {
+      // Static deploy: do NOT fetch data.json here — it is multi-MB on real
+      // workspaces. runSearch()/openSearch() load it on first user intent.
       _apiAvailable = false;
-      await _loadStaticSearchIndex();
     } else {
       _apiAvailable = true;
       // Each load* function calls show()/hide() for its own section.
@@ -1210,15 +1243,17 @@ async function initDynamic() {
       if (document.getElementById('dynamic-journals')) loadJournals();
     }
   } catch (e) {
-    // No backend — load static index for client-side search
+    // No backend — the static index is loaded lazily on first user intent.
     _apiAvailable = false;
-    await _loadStaticSearchIndex();
   }
   // Re-trigger any search typed while we were probing (the null guard showed "Loading…")
   const overlay = document.getElementById('search-overlay');
   if (overlay && overlay.classList.contains('open')) {
     const pending = document.getElementById('global-search-input').value.trim();
-    if (pending && pending.length >= 2) runSearch(pending, document.getElementById('search-type-filter').value);
+    if (pending && pending.length >= 2) {
+      clearTimeout(_searchTimer);  // cancel any pending debounce to avoid duplicate runSearch
+      runSearch(pending, document.getElementById('search-type-filter').value);
+    }
   }
 }
 
@@ -1544,7 +1579,7 @@ async function loadServiceHealth() {
       const healthCls = 'tag-' + s.health;
       const statusCls = s.active === 'active' ? 'tag-active' : s.active === 'failed' ? 'tag-failed' : 'tag-deprecated';
       const restartBtn = _restartToken
-        ? '<button class="restart-btn" onclick="restartService(' + JSON.stringify(s.name).replace(/"/g, '&quot;') + ')" title="Restart service">↺</button>'
+        ? '<button class="restart-btn" onclick="restartService(' + esc(JSON.stringify(s.name)) + ')" title="Restart service">↺</button>'
         : '<span class="restart-btn restart-btn-disabled" title="Restart not available">↺</span>';
       return '<tr>'
         + '<td><strong>' + esc(s.name) + '</strong></td>'
@@ -1605,7 +1640,9 @@ function show(id) {
   if (liveGroup && liveGroup.contains(link)) liveGroup.style.display = '';
 }
 function card(v, l) { return '<div class="stat-card"><div class="number">' + v + '</div><div class="label">' + l + '</div></div>'; }
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+// Escapes quotes too: callers interpolate the result into attribute values
+// (href="...", data-service="..."). textContent/innerHTML only escapes & < >.
+function esc(s) { return (s == null ? '' : String(s)).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
 
 // Service log viewer
 let _logsService = '';
@@ -1763,11 +1800,15 @@ let _searchAbortController = null;
 let _apiAvailable = null;
 // Client-side search index loaded from data.json when API is unavailable
 let _staticSearchIndex = null;
+let _staticSearchIndexPromise = null;
 
 function openSearch() {
   document.getElementById('search-overlay').classList.add('open');
   document.getElementById('global-search-input').focus();
   _searchSelected = -1;
+  // Static index is fetched lazily on first query intent (first keystroke), not
+  // on overlay-open. Visitors who open and close search without typing never
+  // download the multi-MB data.json.
 }
 
 function closeSearch() {
@@ -1780,13 +1821,13 @@ function closeSearch() {
   document.getElementById('search-result-count').textContent = '';
 }
 
-function safeUrl(u) { const s = String(u || ''); return (/^https?:\/\//i.test(s) || /^\/[^/]/.test(s)) ? s : '#'; }
+function safeUrl(u) { const s = String(u || '').replace(/^[\u0000-\u0020]+/, ''); if (/^https?:\/\//i.test(s) || /^\/[^/]/.test(s)) return s; if (s && s[0] !== '/' && s[0] !== '\\' && !/[a-zA-Z][a-zA-Z0-9+\-.]*:/.test(s)) return s; return '#'; }
 
 /** Build a flat search index from data.json for client-side search on static sites. */
 function _buildClientIndex(data) {
   const items = [];
-  // Returns '/path' when page_url or path is present; null when both absent (avoids broken links)
-  const pageUrl = (x) => (x.page_url || x.path) ? '/' + (x.page_url || x.path) : null;
+  // Returns a relative path when page_url or path is present; null when both absent (avoids broken links)
+  const pageUrl = (x) => (x.page_url || x.path) ? (x.page_url || x.path) : null;
   const addItem = (type, title, category, source, keywords, excerpt, url) => {
     if (url) items.push({ type, title: title || '', category: category || '',
       source: source || '', keywords: keywords || [], excerpt: excerpt || '', url });
@@ -1832,20 +1873,32 @@ function _clientSearch(q, typeFilter, limit) {
   return { results: scored.slice(0, limit).map(r => r.item), total: scored.length };
 }
 
-/** Load data.json and build the static search index (called once when API is unavailable).
- *  Sets _staticSearchIndex to an array on success or false on failure (never stays null). */
-async function _loadStaticSearchIndex() {
-  if (_staticSearchIndex !== null) return;  // already loaded (or failed)
-  try {
-    const resp = await fetch('/data.json');
-    if (!resp.ok) {
-      console.warn('gptme-dashboard: /data.json fetch failed (' + resp.status + ') — static search unavailable');
+/** Load data.json and build the static search index, lazily, on first user intent.
+ *  Never called during page load: data.json is multi-MB on real workspaces, so
+ *  fetching it eagerly blows the cold-load transfer budget for every visitor who
+ *  never searches. Concurrent callers share one in-flight request. A failed request
+ *  shows the unavailable state for the current attempt, then becomes retryable. */
+function _loadStaticSearchIndex() {
+  if (Array.isArray(_staticSearchIndex)) return Promise.resolve();  // already loaded
+  if (_staticSearchIndexPromise) return _staticSearchIndexPromise;  // in flight
+  _staticSearchIndex = null;
+  _staticSearchIndexPromise = (async () => {
+    try {
+      const resp = await fetch('./data.json');
+      if (!resp.ok) {
+        console.warn('gptme-dashboard: /data.json fetch failed (' + resp.status + ') — static search unavailable');
+        _staticSearchIndex = false;
+        return;
+      }
+      const data = await resp.json();
+      _staticSearchIndex = _buildClientIndex(data);
+    } catch (_) {
       _staticSearchIndex = false;
-      return;
+    } finally {
+      _staticSearchIndexPromise = null;
     }
-    const data = await resp.json();
-    _staticSearchIndex = _buildClientIndex(data);
-  } catch (_) { _staticSearchIndex = false; }
+  })();
+  return _staticSearchIndexPromise;
 }
 
 /** Render a list of result objects into the search results area. */
@@ -1889,17 +1942,31 @@ async function runSearch(q, typeFilter) {
 
   // Static mode: use client-side index built from data.json
   if (_apiAvailable === false) {
-    if (_staticSearchIndex === null) {
-      // Index still loading (race: _apiAvailable set false before _loadStaticSearchIndex resolves)
+    if (_staticSearchIndex === null || _staticSearchIndex === false) {
+      // Not loaded yet (null) or a previous attempt failed (false) — (re-)start the
+      // lazy fetch. Guard with !_staticSearchIndexPromise so that rapid keystrokes
+      // while the fetch is in-flight attach only one re-run callback instead of one
+      // per keystroke (which would cause redundant O(n) rescans when data lands).
+      const isRetry = (_staticSearchIndex === false);
       document.getElementById('search-results-area').innerHTML =
-        '<div class="search-empty">Loading search index…</div>';
+        '<div class="search-empty">' + (isRetry ? 'Retrying search index…' : 'Loading search index…') + '</div>';
       document.getElementById('search-result-count').textContent = '';
-      return;
-    }
-    if (_staticSearchIndex === false) {
-      document.getElementById('search-results-area').innerHTML =
-        '<div class="search-empty">Search unavailable — could not load static index</div>';
-      document.getElementById('search-result-count').textContent = '';
+      if (!_staticSearchIndexPromise) {
+        _loadStaticSearchIndex().then(() => {
+          const input = document.getElementById('global-search-input');
+          const liveQuery = input ? input.value.trim() : '';
+          const liveFilter = document.getElementById('search-type-filter').value;
+          if (Array.isArray(_staticSearchIndex)) {
+            if (liveQuery.length >= 2) runSearch(liveQuery, liveFilter);
+          } else if (_staticSearchIndex === false) {
+            // Retry also failed — show a definitive failure message so the user
+            // knows search is unavailable (not just "still retrying").
+            document.getElementById('search-results-area').innerHTML =
+              '<div class="search-empty">Search unavailable — could not load index. Reopen search to retry.</div>';
+            document.getElementById('search-result-count').textContent = '';
+          }
+        });
+      }
       return;
     }
     const { results, total } = _clientSearch(q, typeFilter, 20);

@@ -1,0 +1,69 @@
+# Agent changelog
+
+Written for agents that pin this repo as a submodule. A pin bump moves code;
+it does not tell an agent which new hooks, env vars, config keys, or migrations
+to adopt. This file does.
+
+**Code-only changes do not need an entry.** No row means action class `none`.
+Add a row when an existing agent must or should *do* something after pulling
+the new pin.
+
+After a bump, print the new action items (`OLD` and `NEW` are the previous and
+current gitlink SHAs). From the agent workspace root, with the submodule at
+`gptme-contrib/` (adjust the path if yours differs):
+
+```txt
+python3 gptme-contrib/scripts/print-agent-changelog.py OLD NEW
+```
+
+The printer emits `recommended` and `required` rows by default (`--all`
+includes `optional`). File those as tasks in the agent workspace.
+
+## Action classes
+
+| Class | Meaning |
+|-------|---------|
+| `optional` | New capability. Adopt if useful. |
+| `recommended` | Safety or hardening. Adopt unless there is a reason not to. |
+| `required` | Breaking change or migration. Must act. |
+
+## Entry format
+
+Newest first, below [Entries](#entries). The heading date is UTC. Editing an
+existing row (heading, Action or Do) prints it again on the next bump.
+Everything from `Do` to the next heading is the instruction, so do not add notes
+or footers between entries or after the last one.
+
+````markdown
+## YYYY-MM-DD - short title
+
+- **Action:** optional | recommended | required
+- **Do:** one or two lines of what the agent should do
+````
+
+## Entries
+
+## 2026-12-06 - gptme-user-memories plugin retired
+
+- **Action:** required
+- **Do:** If you use `gptme-user-memories`, uninstall it from gptme's Python environment (`pip uninstall gptme-user-memories`, or `pipx uninject gptme gptme-user-memories` for a pipx-installed gptme); installed entry-point plugins can still auto-load after their source is removed. Remove `gptme_user_memories` / `user_memories` from `[plugins] enabled` and its directory from `[plugins] paths` in your `gptme.toml` or `~/.config/gptme/config.toml`, and drop any scheduled `gptme-user-memories` backfill job. Stop reinstalling/upgrading its removed git-subdirectory install target. Your existing `~/.config/gptme/user-memories/*.md` files are left alone and can still be included through user-config `[prompt] files`. Save new user facts through gptme's built-in memory (`memory` tool or `gptme-util memory save`); configure each harness to read the same memory directory.
+
+## 2026-12-06 - gptme-cc-memory retired
+
+- **Action:** required
+- **Do:** If you use `gptme-cc-memory`, remove calls to `gptme-cc-memory-prompt-submit`, `gptme-cc-memory-stop-hook` and `gptme-cc-memory-extract` from your Claude Code `UserPromptSubmit`/`Stop` hooks (including `.claude/settings.json` and `.claude/settings.local.json`) and any scheduled jobs. The package and its git-subdirectory install target have been removed; stop reinstalling/upgrading that target, or pin the install to a pre-removal commit if you still need it. Keep your existing memory files; this retirement does not require deleting them.
+
+## 2026-12-03 - bobutils import alias removed
+
+- **Action:** required
+- **Do:** Replace `bobutils` imports with `gptme_agent_utils` (same module names), and replace any `packages/bobutils` symlink, uv workspace source, `sys.path` or `pythonpath` entry with `packages/gptme-agent-utils`. Find them with `git grep -n bobutils`.
+
+## 2026-12-02 - git-safe-commit --scope-only
+
+- **Action:** optional
+- **Do:** To commit your own paths from a checkout other sessions have left dirty, run `git-safe-commit --scope-only <paths> -m "..."` instead of `--no-verify`. See `scripts/git/README.md`.
+
+## 2026-11-27 - Agent changelog convention
+
+- **Action:** recommended
+- **Do:** After each gptme-contrib pin bump, run `python3 gptme-contrib/scripts/print-agent-changelog.py OLD NEW` (adjust to your submodule path) and file any printed rows as tasks in the agent workspace.

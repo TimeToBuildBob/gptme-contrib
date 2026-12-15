@@ -23,12 +23,18 @@ gemini = [
 dalle = [
     "openai>=1.0.0",
 ]
+a1111 = [
+    "requests>=2.0",
+]
 all = [
-    "gptme-imagen[gptme,cli,gemini,dalle]",
+    "gptme-imagen[gptme,cli,gemini,dalle,a1111]",
 ]
 
 [project.scripts]
 gptme-imagen = "gptme_imagen.cli:main"
+
+[project.entry-points."gptme.plugins"]
+gptme-imagen = "gptme_imagen.tools.image_gen:image_gen_tool"
 
 [build-system]
 requires = ["hatchling"]

@@ -29,9 +29,13 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple, cast
 
 import frontmatter
+
+# Non-lesson markdown files that live alongside lessons but must be excluded
+# from similarity/staleness analysis.
+NON_LESSON_FILES = ("README.md", "TODO.md", "lesson-template.md")
 
 
 @dataclass
@@ -92,8 +96,19 @@ def extract_keywords(lesson_path: Path) -> Set[str]:
     try:
         with open(lesson_path) as f:
             post = frontmatter.load(f)
-            if "match" in post.metadata and "keywords" in post.metadata["match"]:
-                return set(post.metadata["match"]["keywords"])
+            metadata = cast(dict[str, Any], post.metadata)
+            if "match" in metadata and "keywords" in metadata["match"]:
+                keywords = metadata["match"]["keywords"]
+                # Mirror gptme's lesson parser: a str is one keyword (set() of
+                # a str would yield characters), and only non-empty strings
+                # count. YAML-resolved int/float/bool/date values never match
+                # in gptme, and str() would not reproduce their source text
+                # (0755 resolves to 493).
+                if isinstance(keywords, str):
+                    keywords = [keywords]
+                elif not isinstance(keywords, list):
+                    return set()
+                return {k for k in keywords if isinstance(k, str) and k.strip()}
     except Exception:
         pass
     return set()
@@ -232,7 +247,7 @@ def find_similar_lessons(
 
     # Compare against all other lessons
     for other_path in lessons_dir.rglob("*.md"):
-        if other_path.name in ("README.md", "TODO.md", "lesson-template.md"):
+        if other_path.name in NON_LESSON_FILES:
             continue
         if other_path == lesson_path:
             continue
@@ -341,7 +356,7 @@ def calculate_recency_scores(
     now = datetime.now().astimezone()
 
     for lesson_path in lessons_dir.rglob("*.md"):
-        if lesson_path.name in ("README.md", "TODO.md", "lesson-template.md"):
+        if lesson_path.name in NON_LESSON_FILES:
             continue
 
         # Get git modification date
@@ -402,11 +417,7 @@ def find_duplicates(
     """
     duplicates = []
     lessons = list(lessons_dir.rglob("*.md"))
-    lessons = [
-        lesson
-        for lesson in lessons
-        if lesson.name not in ("README.md", "TODO.md", "lesson-template.md")
-    ]
+    lessons = [lesson for lesson in lessons if lesson.name not in NON_LESSON_FILES]
 
     # Compare all pairs
     for i, lesson1 in enumerate(lessons):

@@ -21,7 +21,18 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+# Keep the documented direct-Python invocation working from a source checkout.
+# An installed workspace environment exposes gptme_agent_utils; a bare clone does not.
+_AGENT_UTILS_SRC = (
+    Path(__file__).resolve().parents[2] / "packages/gptme-agent-utils/src"
+)
+if _AGENT_UTILS_SRC.is_dir():
+    sys.path.insert(0, str(_AGENT_UTILS_SRC))
+
+from gptme_agent_utils.datetimes import parse_datetime  # noqa: E402
 
 # Default repos to scan — override via GPTME_TRACKED_REPOS env var
 DEFAULT_TRACKED_REPOS = [
@@ -145,23 +156,13 @@ def fetch_prs_for_repo(repo: str, author: str) -> list[dict[str, Any]] | None:
     return result
 
 
-def parse_datetime(dt_str: str) -> datetime | None:
-    """Parse GitHub datetime string."""
-    if not dt_str:
-        return None
-    for fmt in ["%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"]:
-        try:
-            dt = datetime.strptime(dt_str, fmt)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt
-        except ValueError:
-            continue
-    return None
-
-
 def get_ci_status(pr: dict[str, Any]) -> str:
-    """Extract CI status from PR check rollup."""
+    """Extract CI status from PR check rollup.
+
+    SKIPPED and NEUTRAL checks are treated as acceptable (not failures):
+    GitHub does not let them block a PR from being mergeable, so a PR whose
+    only non-SUCCESS checks are SKIPPED/NEUTRAL is classified as "passing".
+    """
     checks = pr.get("statusCheckRollup") or []
     if not checks:
         return "none"
@@ -171,7 +172,7 @@ def get_ci_status(pr: dict[str, Any]) -> str:
         return "failing"
     if any(s in ("PENDING", "IN_PROGRESS", "QUEUED") for s in states):
         return "pending"
-    if all(s == "SUCCESS" for s in states):
+    if all(s in ("SUCCESS", "SKIPPED", "NEUTRAL") for s in states):
         return "passing"
     return "mixed"
 

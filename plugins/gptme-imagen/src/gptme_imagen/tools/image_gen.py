@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import os
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 try:
-    from gptme.tools.base import ToolSpec
+    from gptme.tools.base import ToolFunction, ToolSpec
 
     _HAS_GPTME = True
 except ImportError:
@@ -32,7 +33,7 @@ def _get_api_key(env_var: str) -> str | None:
         return os.environ.get(env_var)
 
 
-Provider = Literal["gemini", "dalle", "dalle2"]
+Provider = Literal["gemini", "dalle", "dalle2", "a1111"]
 Style = Literal[
     "photo",
     "illustration",
@@ -61,7 +62,11 @@ PROVIDER_ENV_VAR = {
     "gemini": "GOOGLE_API_KEY",
     "dalle": "OPENAI_API_KEY",
     "dalle2": "OPENAI_API_KEY",
+    "a1111": "AUTOMATIC1111_BASE_URL",
 }
+
+# Default AUTOMATIC1111 base URL
+A1111_DEFAULT_BASE_URL = "http://localhost:7860"
 
 
 @dataclass
@@ -132,7 +137,7 @@ def generate_image(
         raise ValueError(f"count must be >= 1, got {count}")
 
     # Validate provider early
-    valid_providers = ("gemini", "dalle", "dalle2")
+    valid_providers = ("gemini", "dalle", "dalle2", "a1111")
     if provider not in valid_providers:
         raise ValueError(
             f"Unknown provider: {provider}. Must be one of: {valid_providers}"
@@ -146,7 +151,7 @@ def generate_image(
             images = [images]
 
         # Only Gemini supports multimodal generation with images
-        if provider != "gemini":
+        if provider not in ("gemini",):
             raise ValueError(
                 f"Image references only supported for gemini provider, got {provider}. "
                 "For DALL-E, use generate_variation() for variations without text guidance."
@@ -223,6 +228,8 @@ def generate_image(
                 result = _generate_dalle(
                     prompt, size, quality, current_path, model="dall-e-2"
                 )
+            elif provider == "a1111":
+                result = _generate_a1111(prompt, size, current_path)
             else:
                 raise ValueError(f"Unknown provider: {provider}")
 
@@ -487,6 +494,79 @@ def _generate_dalle(
             "quality": quality,
             "cost_usd": cost,
         },
+    )
+
+
+def _generate_a1111(
+    prompt: str,
+    size: str,
+    output_path: Path,
+) -> ImageResult:
+    """Generate image using a local AUTOMATIC1111 Stable Diffusion WebUI instance.
+
+    Requires a running AUTOMATIC1111 server. Set AUTOMATIC1111_BASE_URL to override
+    the default http://localhost:7860.
+    """
+    try:
+        import requests
+    except ImportError:
+        raise ImportError("requests not installed. Install with: pip install requests")
+
+    base_url = os.environ.get("AUTOMATIC1111_BASE_URL", A1111_DEFAULT_BASE_URL).rstrip(
+        "/"
+    )
+
+    # Parse size string "WxH"
+    width, height = 512, 512
+    if "x" in size:
+        try:
+            w, h = size.lower().split("x")
+            width, height = int(w), int(h)
+        except ValueError:
+            pass  # keep defaults
+
+    payload = {
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "steps": 20,
+    }
+
+    try:
+        resp = requests.post(f"{base_url}/sdapi/v1/txt2img", json=payload, timeout=120)
+        resp.raise_for_status()
+    except requests.exceptions.ConnectionError:
+        raise RuntimeError(
+            f"Could not connect to AUTOMATIC1111 at {base_url}. "
+            "Make sure the server is running, or set AUTOMATIC1111_BASE_URL."
+        )
+
+    data = resp.json()
+    images = data.get("images", [])
+    if not images:
+        raise RuntimeError("No images returned from AUTOMATIC1111")
+
+    img_bytes = base64.b64decode(images[0])
+    with open(output_path, "wb") as f:
+        f.write(img_bytes)
+
+    cost_tracker = get_cost_tracker()
+    cost_tracker.record_generation(
+        provider="a1111",
+        prompt=prompt,
+        cost=0.0,
+        model="stable-diffusion",
+        size=size,
+        quality="standard",
+        count=1,
+        output_path=str(output_path),
+    )
+
+    return ImageResult(
+        provider="a1111",
+        prompt=prompt,
+        image_path=output_path,
+        metadata={"model": "stable-diffusion", "size": size, "base_url": base_url},
     )
 
 
@@ -899,6 +979,93 @@ def get_generation_history(
     return tracker.get_generation_history(limit, provider)
 
 
+def _execute_image_gen_block(
+    content: str | None,
+    args: list[str] | None,
+    kwargs: dict[str, str] | None,
+) -> Generator[Any, None, None]:
+    """Execute an image_gen block, yielding output with image file attachments."""
+    if not _HAS_GPTME:
+        return
+
+    from gptme.constants import DECLINED_CONTENT  # type: ignore[import-untyped]
+    from gptme.hooks import (  # type: ignore[import-untyped]
+        ConfirmAction,
+        get_confirmation,
+    )
+    from gptme.message import Message  # type: ignore[import-untyped]
+    from gptme.tools.python import (  # type: ignore[import-untyped]
+        _get_ipython,
+        capture_and_display,
+    )
+
+    if content is None:
+        yield Message("system", "No code to execute")
+        return
+
+    code = content.strip()
+
+    confirm = get_confirmation()
+    if confirm.action != ConfirmAction.CONFIRM:
+        yield Message("system", DECLINED_CONTENT)
+        return
+
+    ipython = _get_ipython()
+
+    with capture_and_display() as (stdout_capture, _stderr_capture):
+        result = ipython.run_cell(code, silent=False, store_history=False)
+
+    captured_stdout = stdout_capture.getvalue()
+
+    if result.error_in_exec:
+        error_text = f"Error: {result.error_in_exec}"
+        if captured_stdout:
+            error_text = f"{captured_stdout.strip()}\n{error_text}"
+        yield Message("system", error_text)
+        return
+
+    # If the code returned a Message (e.g. from view_image), yield it directly
+    if isinstance(result.result, Message):
+        yield result.result
+        return
+
+    # Collect image paths from ImageResult return values for inline preview
+    image_files: list[Path] = []
+    if isinstance(result.result, ImageResult):
+        image_files.append(result.result.image_path.absolute())
+    elif isinstance(result.result, list):
+        for r in result.result:
+            if isinstance(r, ImageResult):
+                image_files.append(r.image_path.absolute())
+
+    output = captured_stdout.strip()
+    if not output:
+        if image_files:
+            names = ", ".join(p.name for p in image_files)
+            output = f"Generated {len(image_files)} image(s): {names}"
+        else:
+            output = "Executed image_gen block"
+
+    # Yield the text result with image files attached (webui renders these inline)
+    yield Message("system", output, files=image_files if image_files else None)
+
+    # Also yield view_image messages so the LLM can see the generated images
+    if image_files:
+        try:
+            from gptme.tools.vision import view_image  # type: ignore[import-untyped]
+
+            for path in image_files:
+                yield view_image(path)
+        except ImportError:
+            pass
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).exception(
+                "Failed to display generated image(s) to LLM"
+            )
+
+
 # Tool specification (only available when gptme is installed)
 def _make_tool_spec() -> Any:
     if not _HAS_GPTME:
@@ -1166,11 +1333,12 @@ generate_image(
 > System: 🎨 Generating with gemini (using 1 reference image)...
 > ✅ Image saved: portrait_with_accessories.png
     """,
+        execute=_execute_image_gen_block,
         functions=[
-            generate_image,
-            generate_variation,
-            batch_generate,
-            compare_providers,
+            ToolFunction.from_callable(generate_image),
+            ToolFunction.from_callable(generate_variation),
+            ToolFunction.from_callable(batch_generate),
+            ToolFunction.from_callable(compare_providers),
         ],
         block_types=["image_gen"],
     )

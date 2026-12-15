@@ -21,6 +21,7 @@ This module handles:
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -50,6 +51,7 @@ from rich.console import Console
 # Without this: each request reserves ~$0.96 (64k * $15/M), exhausting a $10/day budget in ~10 requests.
 # With this: each request reserves ~$0.06 (4k * $15/M), allowing 160+ requests/day.
 TWITTER_MAX_TOKENS = 4096
+WRITING_STYLE_CHECK = "Natural writing style"
 
 
 class TaskType(Enum):
@@ -221,7 +223,10 @@ class ReviewResponse:
         """Example for LLM format documentation"""
         return cls(
             reasoning="Draft maintains professional tone and adds value",
-            criteria_results={"professional_tone": ReviewResult.example()},
+            criteria_results={
+                "professional_tone": ReviewResult.example(),
+                WRITING_STYLE_CHECK: ReviewResult.example(),
+            },
             recommendation="approve",
             improvements=["Consider adding specific example"],
         )
@@ -252,6 +257,10 @@ def load_config() -> Dict[Any, Any]:
         return cast(Dict[Any, Any], yaml.safe_load(f))
 
 
+# A possible inherited handle; punctuation ends the candidate prefix.
+_REPLY_HANDLE_RE = re.compile(r"\s*@([\w]+)(?=\s|$)")
+
+
 def create_tweet_eval_prompt(tweet: Dict, config: Dict) -> str:
     """Create prompt for tweet evaluation"""
     twitter_handle = os.environ.get("TWITTER_HANDLE")
@@ -276,19 +285,81 @@ def create_tweet_eval_prompt(tweet: Dict, config: Dict) -> str:
             marker = " (US — our prior message)" if is_us else ""
             thread_context += f"Tweet {i + 1} - @{author}{marker}: {t['text']}\n"
 
-    # Direct mention detection: handle appears in the tweet body itself.
+    # Reply text may start with inherited thread handles (ErikBjare/bob#1519).
+    # Without API body offsets this is only a heuristic: strip each known
+    # thread author at most once, stopping at an unknown or repeated handle so
+    # a typed mention immediately after the prefix stays in the body.
     tweet_text = tweet.get("text", "")
-    is_direct_mention = f"@{handle_lower}" in tweet_text.lower()
+    handle_re = re.compile(rf"(?<![\w@])@{re.escape(handle_lower)}(?!\w)", re.I)
+    is_reply = bool(tweet.get("thread_context"))
+    # Context contains the whole conversation, including siblings and the
+    # target itself. Only an identified parent proves this is a reply to us.
+    entries = tweet.get("thread_context") or []
+    target_id = tweet.get("id")
+    target: Dict = next(
+        (
+            t
+            for t in entries
+            if target_id is not None and str(t.get("id")) == str(target_id)
+        ),
+        {},
+    )
+    parent_id = target.get("replied_to_id")
+    parent_author = next(
+        (
+            str(t.get("author", "")).lower()
+            for t in entries
+            if parent_id is not None and str(t.get("id")) == str(parent_id)
+        ),
+        "",
+    )
+    prefix_end = 0
+    first_handle = _REPLY_HANDLE_RE.match(tweet_text)
+    # When the parent is known, an inherited prefix must start with its
+    # author. A different leading participant can be a freshly typed mention.
+    if is_reply and (
+        not parent_author
+        or (first_handle and first_handle.group(1).lower() == parent_author)
+    ):
+        remaining_authors = {str(t.get("author", "")).lower() for t in entries}
+        while match := _REPLY_HANDLE_RE.match(tweet_text, prefix_end):
+            author = match.group(1).lower()
+            if author not in remaining_authors:
+                break
+            remaining_authors.remove(author)
+            prefix_end = match.end()
+    body = tweet_text[prefix_end:]
+    replies_to_us = parent_id is not None and any(
+        str(t.get("id")) == str(parent_id)
+        and str(t.get("author", "")).lower() == handle_lower
+        for t in entries
+    )
+    is_direct_mention = bool(handle_re.search(body)) or replies_to_us
+    is_inherited_mention = bool(
+        prefix_end
+        and not is_direct_mention
+        and handle_re.search(tweet_text[:prefix_end])
+    )
 
     # Build identity context. Fire for direct mentions OR when we're in the
     # thread — both cases need explicit identity to prevent confusion.
     mention_note = ""
-    if is_direct_mention or in_thread:
+    if is_direct_mention or is_inherited_mention or in_thread:
         mention_note = (
             f"\nIMPORTANT: @{twitter_handle} IS our account — we are @{twitter_handle}."
         )
         if is_direct_mention:
             mention_note += " This tweet is addressed TO us. Evaluate it as relevant to us personally."
+        elif is_inherited_mention:
+            mention_note += (
+                f" @{twitter_handle} appears only in a possible automatic reply prefix"
+                " matching thread participants. Text alone cannot establish whether"
+                " it was inherited or typed; do not assume it addresses us."
+                " Respond only if the message asks us something, corrects us, or a"
+                " reply would add a new useful fact. Ignore praise or commentary"
+                " addressed to someone else, and do not repeat a point our earlier"
+                " reply in this thread already made."
+            )
         if in_thread:
             mention_note += (
                 f" Any prior @{twitter_handle} messages in the thread are OUR own replies;"
@@ -319,8 +390,17 @@ IMPORTANT: For the "action" field, use ONLY one of these values:
 - "ignore" - Skip this tweet, no response needed"""
 
 
-def create_response_prompt(tweet: Dict, eval_result: Dict, config: Dict) -> str:
-    """Create prompt for response generation"""
+def create_response_prompt(
+    tweet: Dict, eval_result: Dict, config: Dict, *, allow_reply: bool = True
+) -> str:
+    """Create prompt for response generation.
+
+    ``allow_reply=False`` preserves standalone output for a tweet the account
+    cannot reply to (Basic-tier reply/quote 403): the LLM is told to produce an
+    original tweet instead of a reply, so the reply/quote generation is gated
+    before the metered response call rather than discarding the whole item
+    (which would also drop its evaluation from the cache).
+    """
     # Include thread context if available
     thread_context = ""
     if tweet.get("thread_context"):
@@ -328,7 +408,24 @@ def create_response_prompt(tweet: Dict, eval_result: Dict, config: Dict) -> str:
         for i, t in enumerate(tweet["thread_context"]):
             thread_context += f"Tweet {i + 1} - @{t['author']}: {t['text']}\n"
 
+    reply_constraint = ""
+    if not allow_reply:
+        reply_constraint = (
+            "\nReply constraint (IMPORTANT):\n"
+            "The account cannot reply to or quote this tweet — the API rejects both "
+            'with 403. Set "type" to "tweet" (a standalone post), never "reply" '
+            'or "quote". Do not @-mention or address the original author, and do '
+            "not write it as an answer to a post the reader cannot see (no "
+            '"This is real", "Agreed", "Great point"). Readers of this account '
+            "never see the original, so name what you are discussing in your own "
+            "words: the specific project, product, paper, company or claim (for "
+            'example "Citi\'s $1.5B savings estimate for Devin", not "$1.5B in '
+            'savings from one AI coding agent"). Write a self-contained public '
+            "post that adds value to the same discussion.\n"
+        )
+
     return f"""Draft a response tweet.
+{reply_constraint}
 
 Original Tweet: "{tweet["text"]}"
 Author: @{tweet["author"]}
@@ -352,9 +449,34 @@ Response Guidelines:
     "[media here]", or any bracket-enclosed instruction. If you don't have a specific URL
     or media item to include, write a complete response without referencing it — either
     omit the link entirely or say you'll share it separately as plain prose.
+11. Vary sentence structure. Do not default to em-dashes as generic separators;
+    prefer a full stop or a direct clause when it reads naturally. An occasional
+    em-dash that adds useful emphasis or precision is fine. Avoid canned AI phrasing.
 
 Few-shot examples:
 {yaml.dump(config["templates"]["examples"])}"""
+
+
+def draft_style_report(draft: Dict) -> Dict[str, Any]:
+    """Measure authored text only; quoted thread context is not our writing."""
+    texts = [draft["text"]] + [
+        text for text in (draft.get("thread") or []) if isinstance(text, str)
+    ]
+    text = "\n".join(texts)
+    try:
+        from gptme_sessions.smell import detect_smells
+    except ImportError:
+        # Standalone installs need not carry the session-analysis package.
+        return {
+            "detector_available": False,
+            "word_count": len(text.split()),
+            "em_dash_count": text.count("—"),
+        }
+    report = detect_smells(text)
+    return {
+        key: report[key]
+        for key in ("word_count", "em_dash_count", "em_dash_per_1k", "hits")
+    }
 
 
 def create_review_prompt(draft: Dict, config: Dict) -> str:
@@ -398,13 +520,24 @@ def create_review_prompt(draft: Dict, config: Dict) -> str:
     return f"""Review this draft tweet.
 
 Draft Tweet: "{draft["text"]}"
+Authored thread follow-ups: {json.dumps(draft.get("thread") or [])}
 Type: {draft["type"]}
 Context: {json.dumps(draft.get("context", {}), indent=2)}
 {thread_context}
 
 Review Criteria:
 {yaml.dump(config["review"]["required_checks"])}
-{detailed_criteria}"""
+{detailed_criteria}
+
+Authored-text style signals (not quoted context):
+{json.dumps(draft_style_report(draft))}
+These are advisory signals, not a score threshold. Per-1000-word rates are noisy
+for short tweets. Do not ban em-dashes or mechanically replace punctuation.
+Decide whether this draft uses them meaningfully or repeats a generic separator
+where a direct clause or full stop reads better. Check thread follow-ups too.
+Return an explicit criteria_results["{WRITING_STYLE_CHECK}"] decision with notes;
+fail it and recommend revise when the writing needs a substantive style edit.
+An occasional precise dash can pass; the signal alone is not a rejection."""
 
 
 def get_system_prompt() -> Message:
@@ -460,6 +593,23 @@ Any analysis or thinking should be included in the "reasoning" field of the JSON
 
 T = TypeVar("T", EvaluationResponse, TweetResponse, ReviewResponse)
 
+_RESPONSE_TOKEN_RE = re.compile(r"<think>.*?(?:</think>|\Z)|</think>|\{", re.DOTALL)
+
+
+# An object opener: {"... or {key: ...
+_JSON_OPENER_RE = re.compile(r'\{\s*(?:"|\w+\s*:)')
+
+
+def _looks_like_json(text: str, start: int, fields: set[str]) -> bool:
+    """Whether the undecodable "{" at ``start`` was meant as JSON, not prose."""
+    if _JSON_OPENER_RE.match(text, start):
+        return True
+    # Or it names a response field as a key before the next brace.
+    end = re.compile(r"[{}]").search(text, start + 1)
+    head = text[start : end.start() if end else len(text)]
+    names = "|".join(map(re.escape, fields))
+    return bool(re.search(rf"""(?:["'](?:{names})["']|,\s*(?:{names}))\s*:""", head))
+
 
 def parse_llm_response(content: str, response_type: Type[T], task: TaskType) -> T:
     """Parse LLM response into a typed response object.
@@ -469,20 +619,55 @@ def parse_llm_response(content: str, response_type: Type[T], task: TaskType) -> 
         response_type: The type to parse into (must implement ResponseProtocol)
         task: Task type for error messages
     """
-    try:
-        # Extract just the JSON part (between first { and last })
-        start = content.find("{")
-        end = content.rfind("}") + 1
-        if start >= 0 and end > start:
-            json_str = content[start:end]
-            data = json.loads(json_str)
-            return response_type.from_dict(data)
-        raise json.JSONDecodeError("No JSON found", content, 0)
-    except (json.JSONDecodeError, KeyError, ValueError, TypeError) as e:
-        console.print(f"[red]Error: Could not parse LLM response for {task.value}: {e}")
-        console.print(content)
-        logging.exception(f"Error parsing LLM response for {task.value}")
-        return response_type.default()
+    # Reasoning models put draft objects in <think> and prose can carry stray
+    # braces, so slicing first "{" to last "}" glues unrelated text together.
+    # Decode each top-level object and keep the last one that fits the type.
+    text = content
+    expected_keys = set(getattr(response_type, "__dataclass_fields__", {}))
+    # Reasoning alone can be prose; any task-specific field is an answer
+    # attempt, even when most required fields are missing.
+    answer_keys = expected_keys - {"reasoning"}
+    decoder = json.JSONDecoder()
+    parsed: T | None = None
+    pos = 0
+    while token := _RESPONSE_TOKEN_RE.search(text, pos):
+        pos = token.end()
+        if token.group() == "</think>":
+            # Some chat templates put "<think>" in the prompt, so only the
+            # closer shows up: everything before it was reasoning.
+            parsed = None
+        # Only skip reasoning markup between objects, never inside JSON strings.
+        if token.group() != "{":
+            continue
+        try:
+            data, pos = decoder.raw_decode(text, token.start())
+        except json.JSONDecodeError:
+            # Prose braces such as {tweet text} or { ... } are not answers.
+            if not _looks_like_json(text, token.start(), expected_keys):
+                continue
+            # Broken JSON fails closed: scanning inside it could keep a stale
+            # approval or promote a nested draft from a revision. The exception
+            # is broken JSON in reasoning whose opener was in the prompt.
+            parsed = None
+            closer = text.find("</think>", pos)
+            if closer < 0 or "<think>" in text[pos:closer]:
+                break
+            pos = closer
+            continue
+        if isinstance(data, dict):
+            try:
+                parsed = response_type.from_dict(data)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                # A partial answer supersedes an earlier accepted object:
+                # keeping the stale one could resurrect a revised approval.
+                if answer_keys & data.keys():
+                    parsed = None
+    if parsed is not None:
+        return parsed
+    console.print(f"[red]Error: Could not parse LLM response for {task.value}")
+    console.print(content)
+    logging.error(f"No {response_type.__name__} JSON object in LLM {task.value} reply")
+    return response_type.default()
 
 
 def _resolve_openrouter_api_key() -> str:
@@ -507,6 +692,68 @@ def _resolve_scoped_openrouter_api_key() -> str:
     return ""
 
 
+def _reply_with_cc_subprocess(messages: list[Message], model_name: str) -> Message:
+    """Call Claude via CC OAuth subprocess, bypassing ANTHROPIC_API_KEY.
+
+    Fallback for when ANTHROPIC_API_KEY is absent or a placeholder (e.g. 'dummy-key').
+    The 'claude -p' CLI uses the OAuth subscription rather than a direct API key,
+    so it works even when the gptme config sets a dummy key to prevent CC conflicts.
+    """
+    import subprocess
+
+    env = os.environ.copy()
+    # Clear CC session vars so the subprocess doesn't attach to the parent session.
+    for k in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CC_SESSION_ID", "CC_MODEL"):
+        env.pop(k, None)
+    # This fallback exists specifically to bypass ANTHROPIC_API_KEY (absent or a
+    # dummy placeholder), so never forward it — the CLI would otherwise try to
+    # authenticate with it directly instead of using the OAuth subscription.
+    env.pop("ANTHROPIC_API_KEY", None)
+
+    # Build a combined prompt: system instructions followed by conversation turns.
+    parts = []
+    for msg in messages:
+        if msg.role == "system":
+            parts.append(f"<system>\n{msg.content}\n</system>")
+        elif msg.role == "user":
+            parts.append(msg.content)
+        elif msg.role == "assistant":
+            parts.append(f"<assistant>\n{msg.content}\n</assistant>")
+    prompt = "\n\n".join(parts)
+
+    # claude CLI understands Anthropic model names only, not OpenRouter-prefixed ones.
+    cc_model = model_name
+    if cc_model.startswith("openrouter/anthropic/"):
+        cc_model = cc_model[len("openrouter/anthropic/") :]
+    elif cc_model.startswith("openrouter/"):
+        cc_model = cc_model[len("openrouter/") :]
+    elif cc_model.startswith("anthropic/"):
+        cc_model = cc_model[len("anthropic/") :]
+    try:
+        result = subprocess.run(
+            ["claude", "-p", "--no-session-persistence", "--model", cc_model],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        logging.warning("CC subprocess timed out for twitter LLM call")
+        return Message("assistant", "")
+    except FileNotFoundError:
+        logging.warning("'claude' CLI not found; CC subprocess fallback unavailable")
+        return Message("assistant", "")
+
+    if result.returncode != 0:
+        logging.warning(
+            "CC subprocess failed (exit %d): %s", result.returncode, result.stderr[:200]
+        )
+        return Message("assistant", "")
+
+    return Message("assistant", result.stdout.strip())
+
+
 def _reply_with_max_tokens(messages: list[Message], model_name: str) -> Message:
     """Call LLM with explicit max_tokens to control OpenRouter budget reservation.
 
@@ -518,10 +765,42 @@ def _reply_with_max_tokens(messages: list[Message], model_name: str) -> Message:
     Use gptme's reply() by default now that it supports max_tokens. Keep the
     direct OpenRouter call only for Twitter/social-specific key overrides, since
     gptme caches provider clients and cannot yet swap OPENROUTER_API_KEY per call.
+    Falls back to CC subprocess when ANTHROPIC_API_KEY is absent or a placeholder.
+
+    Subscription providers (e.g. ``openai-subscription/...``,
+    ``grok-subscription/...``) go straight to gptme's reply(): neither the
+    direct OpenRouter call nor ``claude -p`` can serve them, and they are the
+    route a loop falls back to when the OpenRouter account is dry. Other
+    providers retain their existing routing, including scoped-key billing.
     """
+    if model_name.split("/", 1)[0].endswith("-subscription"):
+        return reply(messages, model_name, stream=False, max_tokens=TWITTER_MAX_TOKENS)
     scoped_api_key = _resolve_scoped_openrouter_api_key()
     shared_api_key = os.environ.get("OPENROUTER_API_KEY", "")
     if not scoped_api_key or scoped_api_key == shared_api_key:
+        # When ANTHROPIC_API_KEY is absent or a placeholder, gptme.llm.reply()
+        # would fail with AuthenticationError even if an OpenRouter key exists,
+        # because gptme resolves Anthropic models to the Anthropic API endpoint.
+        # Use CC subprocess (OAuth) as the primary path in that case, then fall
+        # back to OpenRouter only if the subprocess returns empty content.
+        anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not anthropic_key or anthropic_key.lower().startswith("dummy"):
+            logging.debug(
+                "Using CC subprocess fallback (ANTHROPIC_API_KEY is dummy/absent)"
+            )
+            result = _reply_with_cc_subprocess(messages, model_name)
+            if result.content:
+                return result
+            # CC subprocess failed; try OpenRouter if a key is available.
+            any_openrouter_key = _resolve_openrouter_api_key()
+            if any_openrouter_key:
+                logging.debug(
+                    "CC subprocess returned empty; falling back to OpenRouter"
+                )
+                return reply(
+                    messages, model_name, stream=False, max_tokens=TWITTER_MAX_TOKENS
+                )
+            return result
         return reply(
             messages,
             model_name,
@@ -579,9 +858,14 @@ def evaluate_tweet(tweet: Dict) -> EvaluationResponse:
 
 
 def generate_response(
-    tweet: Dict, eval_result: EvaluationResponse
+    tweet: Dict, eval_result: EvaluationResponse, *, allow_reply: bool = True
 ) -> TweetResponse | None:
-    """Generate response using LLM"""
+    """Generate response using LLM.
+
+    ``allow_reply=False`` tells the model to emit a standalone post instead of a
+    reply/quote, preserving usable output for a tweet the account cannot reply
+    to without generating a draft that post() would only quarantine.
+    """
     if eval_result.action != "respond":
         return None
 
@@ -594,7 +878,7 @@ def generate_response(
         "action": eval_result.action,
         "reasoning": eval_result.reasoning,
     }
-    prompt = create_response_prompt(tweet, eval_dict, config)
+    prompt = create_response_prompt(tweet, eval_dict, config, allow_reply=allow_reply)
 
     # Get LLM response
     model = get_default_model()
@@ -621,8 +905,15 @@ def review_draft(draft: Dict) -> ReviewResponse:
     return parse_llm_response(response.content, ReviewResponse, TaskType.REVIEW)
 
 
-def process_tweet(tweet: Dict) -> Tuple[EvaluationResponse, TweetResponse | None]:
-    """Process a tweet through evaluation and response generation"""
+def process_tweet(
+    tweet: Dict, *, allow_reply: bool = True
+) -> Tuple[EvaluationResponse, TweetResponse | None]:
+    """Process a tweet through evaluation and response generation.
+
+    Evaluation always runs; ``allow_reply`` only constrains response generation,
+    so callers can still cache the evaluation of a tweet the account cannot
+    reply to while preserving its standalone (non-reply) output.
+    """
     # Evaluate tweet
     eval_result = evaluate_tweet(tweet)
     console.print("Evaluation result:")
@@ -631,7 +922,7 @@ def process_tweet(tweet: Dict) -> Tuple[EvaluationResponse, TweetResponse | None
     # Generate response if needed
     response = None
     if eval_result.action == "respond":
-        response = generate_response(tweet, eval_result)
+        response = generate_response(tweet, eval_result, allow_reply=allow_reply)
 
     return eval_result, response
 
@@ -639,5 +930,26 @@ def process_tweet(tweet: Dict) -> Tuple[EvaluationResponse, TweetResponse | None
 def verify_draft(draft: Dict) -> Tuple[bool, ReviewResponse]:
     """Verify a draft tweet"""
     review_result = review_draft(draft)
-    approved = review_result.recommendation == "approve"
+    if WRITING_STYLE_CHECK not in review_result.criteria_results:
+        # The response examples also use snake_case criterion names.
+        style_key = next(
+            (
+                key
+                for key in review_result.criteria_results
+                if re.sub(r"[^a-z]", "", key.lower()) == "naturalwritingstyle"
+            ),
+            None,
+        )
+        style = (
+            review_result.criteria_results.pop(style_key)
+            if style_key is not None
+            else None
+        )
+        review_result.criteria_results[WRITING_STYLE_CHECK] = style or ReviewResult(
+            notes="Writing style was not reviewed; request an explicit style decision.",
+            passed=False,
+        )
+    approved = review_result.recommendation == "approve" and all(
+        result.passed for result in review_result.criteria_results.values()
+    )
     return approved, review_result

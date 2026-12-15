@@ -95,7 +95,7 @@ def test_claim_active_already_owned_is_noop(workspace: Path) -> None:
 
 
 def test_claim_active_reassigns_owner(workspace: Path) -> None:
-    """Reassignment updates owner and bumps assigned_at."""
+    """Forced reassignment updates owner and bumps assigned_at."""
     path = write_task(
         workspace,
         "active-task",
@@ -105,7 +105,7 @@ def test_claim_active_reassigns_owner(workspace: Path) -> None:
         assigned_at="2026-04-25T12:00:00+00:00",
     )
 
-    result = CliRunner().invoke(cli, ["claim", "active-task", "--agent", "erik"])
+    result = CliRunner().invoke(cli, ["claim", "active-task", "--agent", "erik", "--force"])
 
     assert result.exit_code == 0
     meta = load_meta(path)
@@ -114,6 +114,52 @@ def test_claim_active_reassigns_owner(workspace: Path) -> None:
     # Timestamp was bumped (no longer the original).
     bumped = str(meta["assigned_at"])
     assert not (bumped.startswith("2026-04-25") and "12:00:00" in bumped)
+
+
+def test_claim_active_owned_by_other_refuses(workspace: Path) -> None:
+    """Without --force, claiming another agent's active task must not steal it."""
+    path = write_task(
+        workspace,
+        "active-task",
+        state="active",
+        created="2026-04-26T00:00:00+00:00",
+        assigned_to="alice",
+        assigned_at="2026-04-25T12:00:00+00:00",
+    )
+
+    result = CliRunner().invoke(cli, ["claim", "active-task", "--agent", "bobby"])
+
+    assert result.exit_code != 0
+    assert "owned by 'alice'" in result.output
+    meta = load_meta(path)
+    assert meta["assigned_to"] == "alice"
+    assert str(meta["assigned_at"]).startswith("2026-04-25")
+
+
+@pytest.mark.parametrize("source", ["config", "flag", "env"])
+def test_claim_same_owner_different_case_is_noop(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    path = write_task(
+        workspace,
+        "case-task",
+        state="active",
+        created="2026-04-26T00:00:00+00:00",
+        assigned_to="Bob" if source == "config" else "bob",
+        assigned_at="2026-04-25T12:00:00+00:00",
+    )
+    original = path.read_bytes()
+    args = ["claim", "case-task"]
+    if source == "flag":
+        args.extend(["--agent", "Bob"])
+    elif source == "env":
+        monkeypatch.setenv("GPTODO_AGENT_NAME", "Bob")
+
+    result = CliRunner().invoke(cli, args)
+
+    assert result.exit_code == 0, result.output
+    assert "Already claimed" in result.output
+    assert path.read_bytes() == original
 
 
 def test_claim_waiting_task_refuses(workspace: Path) -> None:
@@ -136,7 +182,7 @@ def test_claim_waiting_task_refuses(workspace: Path) -> None:
     assert "assigned_at" not in meta
 
 
-@pytest.mark.parametrize("state", ["done", "cancelled", "ready_for_review", "someday"])
+@pytest.mark.parametrize("state", ["done", "cancelled", "ready_for_review", "someday", "draft"])
 def test_claim_terminal_or_deferred_refuses(workspace: Path, state: str) -> None:
     path = write_task(workspace, f"{state}-task", state=state, created="2026-04-26T00:00:00+00:00")
 
@@ -252,3 +298,45 @@ def test_claim_unknown_task_fails(workspace: Path) -> None:
 # Sanity check: GPTODO_AGENT_NAME must not leak from the test runner's environment.
 def test_runner_env_does_not_leak(workspace: Path) -> None:
     assert "GPTODO_AGENT_NAME" not in os.environ
+
+
+def _added_meta(workspace: Path, title_slug: str) -> dict:
+    return load_meta(workspace / "tasks" / f"{title_slug}.md")
+
+
+def test_add_defaults_assignee_from_gptme_toml(workspace: Path) -> None:
+    """``add`` without --assigned-to uses the workspace agent, not a hardcoded name."""
+    (workspace / "gptme.toml").write_text('[agent]\nname = "Erik"\n')
+
+    result = CliRunner().invoke(cli, ["add", "Some task"])
+
+    assert result.exit_code == 0, result.output
+    assert _added_meta(workspace, "some-task")["assigned_to"] == "erik"
+
+
+def test_add_defaults_assignee_from_env(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GPTODO_AGENT_NAME", "alice")
+
+    result = CliRunner().invoke(cli, ["add", "Env task"])
+
+    assert result.exit_code == 0, result.output
+    assert _added_meta(workspace, "env-task")["assigned_to"] == "alice"
+
+
+def test_add_defaults_assignee_to_agent_without_config(workspace: Path) -> None:
+    (workspace / "gptme.toml").unlink()
+    (workspace / ".git").mkdir()  # keep find_repo_root anchored at the workspace
+
+    result = CliRunner().invoke(cli, ["add", "Bare task"])
+
+    assert result.exit_code == 0, result.output
+    assert _added_meta(workspace, "bare-task")["assigned_to"] == "agent"
+
+
+def test_add_explicit_assignee_wins(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GPTODO_AGENT_NAME", "alice")
+
+    result = CliRunner().invoke(cli, ["add", "Explicit task", "--assigned-to", "gordon"])
+
+    assert result.exit_code == 0, result.output
+    assert _added_meta(workspace, "explicit-task")["assigned_to"] == "gordon"

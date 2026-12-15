@@ -9,28 +9,13 @@ from gptme_voice.realtime.openai_client import (
     _MAX_PENDING_AUDIO_CHUNKS,
     OpenAIRealtimeClient,
     SessionConfig,
+    _display_name,
     _load_project_instructions,
 )
 from websockets.datastructures import Headers
 from websockets.http11 import Response
 
-
-class _FakeWebSocket:
-    def __init__(self) -> None:
-        self.sent: list[dict] = []
-        self.closed = False
-
-    async def send(self, message: str) -> None:
-        self.sent.append(json.loads(message))
-
-    def __aiter__(self) -> "_FakeWebSocket":
-        return self
-
-    async def __anext__(self) -> str:
-        raise StopAsyncIteration
-
-    async def close(self) -> None:
-        self.closed = True
+from .voice_fakes import _FakeWebSocket
 
 
 class _QueuedWebSocket(_FakeWebSocket):
@@ -96,6 +81,7 @@ def test_connect_exposes_subagent_tool_as_focused_lookup_only() -> None:
         description = tool["description"]
 
         assert session_update["type"] == "session.update"
+        assert session_update["session"]["type"] == "realtime"
         assert tool["name"] == "subagent"
         assert "small, focused workspace lookup or action" in description
         assert "broad investigations" in description
@@ -128,7 +114,10 @@ def test_connect_omits_output_key_when_speed_not_configured() -> None:
 
         session_update = fake_ws.sent[0]
         assert session_update["type"] == "session.update"
+        assert session_update["session"]["type"] == "realtime"
+        assert session_update["session"]["output_modalities"] == ["audio"]
         assert "output" not in session_update["session"]
+        assert "speed" not in session_update["session"]["audio"]["output"]
         assert "reasoning" not in session_update["session"]
 
     asyncio.run(_exercise())
@@ -162,6 +151,7 @@ def test_connect_uses_current_openai_headers_and_reasoning_effort() -> None:
         assert captured_headers == {"Authorization": "Bearer test-key"}
         assert "OpenAI-Beta" not in captured_headers
         assert session_update["session"]["reasoning"] == {"effort": "low"}
+        assert session_update["session"]["audio"]["output"]["voice"] == "echo"
 
     asyncio.run(_exercise())
 
@@ -259,7 +249,9 @@ def test_connect_includes_output_speed_when_configured() -> None:
 
         session_update = fake_ws.sent[0]
         assert session_update["type"] == "session.update"
-        assert session_update["session"]["output"] == {"speed": 1.15}
+        # GA nests speed under audio.output; a top-level "output" key is beta-only.
+        assert "output" not in session_update["session"]
+        assert session_update["session"]["audio"]["output"]["speed"] == 1.15
         assert fake_ws.closed is True
 
     asyncio.run(_exercise())
@@ -314,11 +306,11 @@ def test_load_project_instructions_blocks_fake_live_lookup_narration(
     )
 
 
-def test_send_audio_buffers_until_session_created() -> None:
-    """Audio arriving before session.created must be buffered, not forwarded.
+def test_send_audio_buffers_until_session_ready() -> None:
+    """Audio arriving before session.updated must be buffered, not forwarded.
 
     Regression for silent-call-on-startup: Twilio media frames can arrive
-    before the provider confirms the session with ``session.created``. Sending
+    before the provider confirms the session with ``session.updated``. Sending
     audio before then is a no-op on the provider side — the caller hears
     silence because Grok has not started listening.
     """
@@ -341,7 +333,7 @@ def test_send_audio_buffers_until_session_created() -> None:
             assert fake_ws.sent[0]["type"] == "session.update"
             baseline = len(fake_ws.sent)
 
-            # Audio before session.created must be buffered, not sent.
+            # Audio before session.updated must be buffered, not sent.
             await client.send_audio(b"\x01\x02\x03")
             await client.send_audio(b"\x04\x05\x06")
             assert len(fake_ws.sent) == baseline
@@ -349,7 +341,7 @@ def test_send_audio_buffers_until_session_created() -> None:
 
             # Simulate provider confirming the session — the flush should
             # replay buffered chunks in order.
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
 
             assert client._session_ready is not None
             assert client._session_ready.is_set()
@@ -376,7 +368,7 @@ def test_send_audio_buffers_until_session_created() -> None:
 
 
 def test_send_audio_buffer_is_bounded() -> None:
-    """Buffer must be capped so a never-arriving session.created cannot leak memory."""
+    """Buffer must be capped so a never-arriving ready event cannot leak memory."""
 
     async def _exercise() -> None:
         fake_ws = _FakeWebSocket()
@@ -422,7 +414,10 @@ def test_initial_response_is_sent_once_after_session_ready() -> None:
             )
             await client.connect()
 
+            # session.created carries OpenAI's *default* config — not ready yet.
             await client._handle_event({"type": "session.created"})
+            assert not any(e.get("type") == "response.create" for e in fake_ws.sent)
+            await client._handle_event({"type": "session.updated"})
             await client._handle_event({"type": "session.updated"})
 
             response_creates = [
@@ -440,6 +435,50 @@ def test_initial_response_is_sent_once_after_session_ready() -> None:
             await client.disconnect()
 
     asyncio.run(_exercise())
+
+
+def test_display_name_preserves_multi_word_names() -> None:
+    """Only the first character is normalized — surnames must survive.
+
+    ``str.capitalize()`` returns "Alice smith" for "Alice Smith", which mangles
+    every workspace-declared display name longer than one word.
+    """
+    assert _display_name("Alice Smith") == "Alice Smith"
+    assert _display_name("alice smith") == "Alice smith"
+    assert _display_name("nova") == "Nova"
+    assert _display_name("Nova") == "Nova"
+    assert _display_name("") == ""
+
+
+def test_load_project_instructions_handoff_section_follows_roster(
+    tmp_path: Path,
+) -> None:
+    """The HANDOFF preamble is emitted only when a roster can be served.
+
+    Regression: the client drops ``handoff_to_agent`` when ``available_agents``
+    is empty, but the static preamble still told the model to call it — the
+    model announced a transfer the API could not perform.
+    """
+    (tmp_path / "gptme.toml").write_text('[prompt]\nfiles = ["ABOUT.md"]\n')
+    (tmp_path / "ABOUT.md").write_text("# ABOUT\nYou are Bob.\n")
+
+    without = _load_project_instructions(str(tmp_path))
+    assert "HANDOFF TO ANOTHER AGENT:" not in without
+    assert "handoff_to_agent" not in without
+
+    empty = _load_project_instructions(str(tmp_path), available_agents=[])
+    assert "HANDOFF TO ANOTHER AGENT:" not in empty
+
+    served = _load_project_instructions(
+        str(tmp_path), available_agents=["alice", "gordon", "sven"]
+    )
+    assert "HANDOFF TO ANOTHER AGENT:" in served
+    assert "Alice, Gordon, Sven" in served
+
+    # A non-default roster is described with its own names, not the defaults.
+    custom = _load_project_instructions(str(tmp_path), available_agents=["dave"])
+    assert "Dave" in custom
+    assert "Gordon" not in custom
 
 
 def test_load_project_instructions_guards_present_without_personality_files(
@@ -524,7 +563,7 @@ def test_function_call_subagent_dispatch_does_not_auto_create_response() -> None
                 on_function_call=_on_function_call,
             )
             await client.connect()
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
 
             baseline = len(fake_ws.sent)
             await client._handle_event(
@@ -592,7 +631,7 @@ def test_function_call_subagent_status_still_auto_creates_response() -> None:
                 on_function_call=_on_function_call,
             )
             await client.connect()
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
 
             baseline = len(fake_ws.sent)
             await client._handle_event(
@@ -658,11 +697,14 @@ def test_disconnect_drains_late_transcript_events_without_sending_late_audio() -
             )
             client = OpenAIRealtimeClient(
                 api_key="test-key",
-                on_user_transcript=user_transcripts.append,
+                on_user_transcript=lambda text, _item_id=None: user_transcripts.append(
+                    text
+                ),
                 on_audio=audio_chunks.append,
             )
             await client.connect()
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
+            await client.send_audio(b"\x01\x02\x03")
 
             async def _emit_late_events() -> None:
                 await asyncio.sleep(0.01)
@@ -742,7 +784,7 @@ def test_hold_initial_response_suppresses_greeting() -> None:
             client._hold_initial_response = True
             await client.connect()
 
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
             assert client._session_ready is not None
             assert client._session_ready.is_set()
 
@@ -778,7 +820,7 @@ def test_activate_session_releases_held_greeting() -> None:
             )
             client._hold_initial_response = True
             await client.connect()
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
 
             # Session is ready but greeting is still held
             assert client._session_ready is not None
@@ -801,10 +843,11 @@ def test_activate_session_releases_held_greeting() -> None:
 
 
 def test_activate_session_before_session_ready_sends_greeting_on_ready() -> None:
-    """activate_session() before session.created must still send greeting once ready.
+    """activate_session() before session ready must still send greeting once ready.
 
-    Race: Twilio's "start" event can arrive before xAI confirms the session on
-    a cold connection.  The greeting must fire only after session.created/updated.
+    Race: Twilio's "start" event can arrive before the provider confirms the
+    session on a cold connection.  The greeting must fire only after
+    session.updated.
     """
 
     async def _exercise() -> None:
@@ -826,7 +869,7 @@ def test_activate_session_before_session_ready_sends_greeting_on_ready() -> None
             client._hold_initial_response = True
             await client.connect()
 
-            # Activate before session.created arrives
+            # Activate before session.updated arrives
             await client.activate_session()
 
             # Still no response.create — session not ready yet
@@ -836,7 +879,7 @@ def test_activate_session_before_session_ready_sends_greeting_on_ready() -> None
             assert response_creates == []
 
             # Now session arrives
-            await client._handle_event({"type": "session.created"})
+            await client._handle_event({"type": "session.updated"})
 
             response_creates = [
                 e for e in fake_ws.sent if e.get("type") == "response.create"
@@ -891,5 +934,756 @@ def test_connect_emits_g711_ulaw_audio_format_when_passthrough_enabled() -> None
         session_update = fake_ws.sent[0]
         assert session_update["type"] == "session.update"
         session = session_update["session"]
-        assert session["input_audio_format"] == "g711_ulaw"
-        assert session["output_audio_format"] == "g711_ulaw"
+        assert session["audio"]["input"]["format"] == {"type": "audio/pcmu"}
+        assert session["audio"]["output"]["format"] == {"type": "audio/pcmu"}
+        assert "input_audio_format" not in session
+        assert "output_audio_format" not in session
+
+
+# ── on_user_transcript backward-compat ─────────────────────────────────────
+
+
+def test_one_arg_on_user_transcript_callback_is_wrapped_for_backward_compat() -> None:
+    """A 1-arg on_user_transcript callback must not raise TypeError when item_id is passed.
+
+    Prior to the backward-compat wrapper, any external caller who registered a
+    `lambda text: ...` callback received a TypeError when the client started passing
+    the optional item_id as a second positional argument.
+    """
+    received: list[str] = []
+
+    # Register a legacy 1-arg callback (simulates an external caller who hasn't updated).
+    client = OpenAIRealtimeClient(
+        api_key="test-key",
+        on_user_transcript=lambda text: received.append(text),
+    )
+
+    # Simulate the client calling the callback with 2 args (transcript + item_id).
+    import asyncio
+
+    async def _run() -> None:
+        await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+    assert received == [
+        "hello"
+    ], "1-arg callback should receive transcript and ignore item_id"
+
+
+def test_async_one_arg_on_user_transcript_callback_is_awaited() -> None:
+    """An async 1-arg on_user_transcript callback must be awaited, not dropped.
+
+    The backward-compat wrapper must return _cb(text) so that _call_callback can
+    detect the coroutine and await it.  Without 'return', the wrapper returns None,
+    _call_callback sees no coroutine, and the async callback body never runs.
+    """
+    received: list[str] = []
+
+    async def async_callback(text: str) -> None:
+        received.append(text)
+
+    client = OpenAIRealtimeClient(
+        api_key="test-key",
+        on_user_transcript=async_callback,
+    )
+
+    import asyncio
+
+    async def _run() -> None:
+        await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+    assert received == [
+        "hello"
+    ], "async 1-arg callback must be awaited; received was empty (coroutine dropped)"
+
+
+def test_two_arg_on_user_transcript_callback_receives_item_id() -> None:
+    """A 2-arg on_user_transcript callback receives both transcript and item_id."""
+    received: list[tuple] = []
+
+    client = OpenAIRealtimeClient(
+        api_key="test-key",
+        on_user_transcript=lambda text, item_id=None: received.append((text, item_id)),
+    )
+
+    import asyncio
+
+    async def _run() -> None:
+        await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+    assert received == [
+        ("hello", "item-001")
+    ], "2-arg callback should receive both args"
+
+
+def test_non_introspectable_callback_is_wrapped_conservatively() -> None:
+    """A non-introspectable callback (e.g. C-extension) must not TypeError when item_id is passed.
+
+    When inspect.signature raises ValueError/TypeError (as it does for many built-ins
+    and C-extension callables), the backward-compat wrapper must still wrap the callback
+    conservatively, not skip wrapping. Previously, the except branch did 'pass', leaving
+    the original 1-arg callback unwrapped, which caused TypeError on the 2-arg call site.
+    """
+    import asyncio
+
+    # Simulate a non-introspectable callable by patching inspect.signature to raise.
+    import inspect
+    import unittest.mock
+
+    received: list[str] = []
+    inner = lambda text: received.append(text)  # noqa: E731
+
+    # Temporarily make inspect.signature raise for our callback.
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner,
+        )
+
+    # Must not raise TypeError when called with (text, item_id).
+    async def _run() -> None:
+        await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+    assert received == [
+        "hello"
+    ], "Non-introspectable 1-arg callback should work via conservative wrap"
+
+
+def test_non_introspectable_two_arg_callback_receives_item_id() -> None:
+    """A non-introspectable 2-arg callback must receive both (text, item_id).
+
+    When inspect.signature raises (e.g. for a C-extension callable) the
+    conservative wrapper must try calling with 2 args first.  A 2-arg
+    non-introspectable callback that expects item_id would otherwise receive
+    only the transcript text and raise TypeError at runtime.
+    """
+    import asyncio
+    import inspect
+    import unittest.mock
+
+    received: list[tuple] = []
+    inner = lambda text, item_id: received.append((text, item_id))  # noqa: E731
+
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner,
+        )
+
+    async def _run() -> None:
+        await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+    assert received == [
+        ("hello", "item-001")
+    ], "Non-introspectable 2-arg callback should receive both text and item_id"
+
+
+def test_non_introspectable_callback_internal_typeerror_propagates() -> None:
+    """An internal TypeError from within a non-introspectable callback must propagate.
+
+    The conservative wrapper catches arity TypeErrors to fall back to 1-arg, but
+    a TypeError raised *inside* the callback body (e.g. from invalid data) must NOT
+    be swallowed and silently rerouted to the 1-arg path — that would mask the real
+    error and produce a confusing 'missing argument' error instead.
+    """
+    import asyncio
+    import inspect
+    import unittest.mock
+
+    def inner(text: str, item_id: str | None) -> None:
+        # Internal TypeError, not an arity error — must propagate
+        raise TypeError("expected str, got int")
+
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner,
+        )
+
+    async def _run() -> None:
+        with pytest.raises(TypeError, match="expected str, got int"):
+            await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+
+
+def test_non_introspectable_callback_internal_typeerror_with_argument_in_message_propagates() -> (
+    None
+):
+    """Internal TypeErrors whose message contains 'argument' must still propagate.
+
+    The old string-heuristic (``"argument" not in str(exc)``) was superseded by
+    traceback-depth detection, which was itself superseded by the try-both
+    approach because traceback depth is unreliable for C-extension callbacks
+    (they produce no Python frames, so tb_next is None even for internal errors).
+
+    With the try-both approach, if _cb(text, item_id) raises an internal
+    TypeError, _cb(text) raises an arity TypeError (1 arg, 2 expected), and we
+    re-raise the original internal error — so callers see the real cause
+    regardless of whether 'argument' appears in the message.
+    """
+    import asyncio
+    import inspect
+    import unittest.mock
+
+    def inner(text: str, item_id: str | None) -> None:
+        # Internal TypeError whose message CONTAINS "argument" — must propagate.
+        raise TypeError("bad argument type for this operation")
+
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner,
+        )
+
+    async def _run() -> None:
+        with pytest.raises(TypeError, match="bad argument type for this operation"):
+            await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+
+
+def test_non_introspectable_one_arg_callback_internal_typeerror_propagates() -> None:
+    """A 1-arg non-introspectable callback that raises internally must surface its error.
+
+    The try-both approach calls _cb(text, item_id) first (arity TypeError for a
+    1-arg callback) then falls back to _cb(text).  If _cb(text) raises an internal
+    TypeError, the wrapper must re-raise THAT error — not the arity TypeError from
+    the first call — so callers see the real cause, not a confusing argument-count
+    message.
+
+    Regression for finding fp=92222357dcc1: the inner ``except TypeError:`` was
+    re-raising ``original_exc`` (the arity error) unconditionally, masking the
+    internal error from the 1-arg path.
+    """
+    import asyncio
+    import inspect
+    import unittest.mock
+
+    def inner_1arg(text: str) -> None:
+        # 1-arg callback that raises an internal TypeError (not arity-related)
+        raise TypeError("internal error from 1-arg callback")
+
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner_1arg:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner_1arg,
+        )
+
+    async def _run() -> None:
+        with pytest.raises(TypeError, match="internal error from 1-arg callback"):
+            await client._call_callback(client.on_user_transcript, "hello", "item-001")
+
+    asyncio.run(_run())
+
+
+def test_non_introspectable_two_arg_internal_typeerror_propagates_when_fallback_would_succeed() -> (
+    None
+):
+    """Internal TypeError from 2-arg non-introspectable callback must propagate even if 1-arg fallback succeeds.
+
+    P2 masking path (fp=6b93c880806c): a non-introspectable callback that
+    - raises TypeError *internally* when called with 2 args (not an arity error), AND
+    - would succeed when called with 1 arg (item_id has a default),
+    must NOT silently run with incomplete data. The original TypeError must surface.
+
+    Before the fix: the except-TypeError branch tried _cb(text) and if that
+    succeeded, original_exc was swallowed — the callback ran with item_id missing
+    and no error surfaced.
+
+    After the fix: an else clause checks whether original_exc looks like a Python
+    "too many positional arguments" arity error. If not, it re-raises it.
+    """
+    import asyncio
+    import inspect
+    import unittest.mock
+
+    calls: list[tuple[str, str | None]] = []
+
+    def inner(text: str, item_id: str | None = None) -> None:
+        if item_id is None:
+            # Internal TypeError — not an arity error.
+            raise TypeError("item_id must not be None")
+        calls.append((text, item_id))
+
+    original_sig = inspect.signature
+
+    def patched_signature(obj, **kwargs):
+        if obj is inner:
+            raise ValueError("cannot introspect")
+        return original_sig(obj, **kwargs)
+
+    with unittest.mock.patch("inspect.signature", side_effect=patched_signature):
+        client = OpenAIRealtimeClient(
+            api_key="test-key",
+            on_user_transcript=inner,
+        )
+
+    async def _run() -> None:
+        # item_id=None triggers an internal TypeError in the callback; the
+        # 1-arg fallback _cb(text) would succeed (item_id has a default), but
+        # the original error must propagate rather than be silently discarded.
+        with pytest.raises(TypeError, match="item_id must not be None"):
+            await client._call_callback(client.on_user_transcript, "hello", None)
+
+    asyncio.run(_run())
+    # Callback must NOT have run with incomplete data.
+    assert calls == []
+
+
+def test_send_text_message_delivers_verbatim_user_turn() -> None:
+    """A text turn must arrive as the caller's own words, not a subagent result.
+
+    ``inject_message`` prefixes ``[Subagent result]:`` because it delivers async
+    tool output. The ``/local`` headless-test path needs a real user utterance so
+    the model treats it as a spoken turn and may call tools (e.g. ``look``).
+    """
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            client = OpenAIRealtimeClient(api_key="test-key")
+            await client.connect()
+            baseline = len(fake_ws.sent)
+
+            send_task = asyncio.create_task(
+                client.send_text_message("what do you see?")
+            )
+            await asyncio.sleep(0)
+            assert not send_task.done()
+            assert fake_ws.sent[baseline:] == []
+
+            await client._handle_event({"type": "session.updated"})
+            await send_task
+
+            events = fake_ws.sent[baseline:]
+            assert [e["type"] for e in events] == [
+                "conversation.item.create",
+                "response.create",
+            ]
+            item = events[0]["item"]
+            assert item["role"] == "user"
+            assert item["content"] == [
+                {"type": "input_text", "text": "what do you see?"}
+            ]
+
+            # Contrast: inject_message still tags its payload.
+            await client.inject_message("what do you see?")
+            injected = fake_ws.sent[-2]["item"]["content"][0]["text"]
+            assert injected.startswith("[Subagent result]:")
+
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_send_text_message_times_out_if_session_never_becomes_ready() -> None:
+    """A missing provider ready event must not pin the local handler forever."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+
+        async def _fake_connect(*_args, **_kwargs):
+            return fake_ws
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+            )
+            mp.setattr(
+                "gptme_voice.realtime.openai_client._SESSION_READY_TIMEOUT_SECONDS",
+                0.01,
+            )
+            client = OpenAIRealtimeClient(api_key="test-key")
+            await client.connect()
+            baseline = len(fake_ws.sent)
+
+            with pytest.raises(RuntimeError, match="session was not ready in time"):
+                await client.send_text_message("what do you see?")
+
+            assert fake_ws.sent[baseline:] == []
+            await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+# ── GA session shape + fail-closed session.update ──────────────────────────
+
+
+async def _connect_with(ws, **client_kwargs) -> OpenAIRealtimeClient:
+    async def _fake_connect(*_args, **_kwargs):
+        return ws
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            "gptme_voice.realtime.openai_client.websockets.connect", _fake_connect
+        )
+        client = OpenAIRealtimeClient(api_key="test-key", **client_kwargs)
+        await client.connect()
+    return client
+
+
+def test_connect_sends_ga_session_shape() -> None:
+    """OpenAI's GA API rejects the beta shape (missing session.type)."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(
+            fake_ws,
+            session_config=SessionConfig(instructions="You are Bob.", voice="cedar"),
+        )
+        await client.disconnect()
+
+        session = fake_ws.sent[0]["session"]
+        assert session["type"] == "realtime"
+        assert session["output_modalities"] == ["audio"]
+        assert session["instructions"] == "You are Bob."
+        assert session["audio"] == {
+            "input": {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "turn_detection": {
+                    "type": "server_vad",
+                    "threshold": 0.7,
+                    "silence_duration_ms": 500,
+                    "prefix_padding_ms": 300,
+                },
+                "transcription": {"model": "whisper-1"},
+            },
+            "output": {
+                "format": {"type": "audio/pcm", "rate": 24000},
+                "voice": "cedar",
+            },
+        }
+        for legacy_key in (
+            "modalities",
+            "voice",
+            "input_audio_format",
+            "output_audio_format",
+            "turn_detection",
+            "input_audio_transcription",
+            "output",
+        ):
+            assert legacy_key not in session, legacy_key
+
+    asyncio.run(_exercise())
+
+
+def test_session_created_alone_does_not_mark_openai_session_ready() -> None:
+    """session.created carries default config; audio/greeting must wait."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(
+            fake_ws,
+            session_config=SessionConfig(initial_response_instructions="Say hi."),
+        )
+        await client.send_audio(b"\x01\x02")
+        await client._handle_event({"type": "session.created"})
+
+        assert client._session_ready is not None
+        assert not client._session_ready.is_set()
+        assert [e["type"] for e in fake_ws.sent] == ["session.update"]
+
+        await client._handle_event({"type": "session.updated"})
+        assert client._session_ready.is_set()
+        assert [e["type"] for e in fake_ws.sent] == [
+            "session.update",
+            "input_audio_buffer.append",
+            "response.create",
+        ]
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+_REJECTED_SESSION_UPDATE = {
+    "type": "error",
+    "error": {
+        "type": "invalid_request_error",
+        "code": "missing_required_parameter",
+        "message": "Missing required parameter: 'session.type'.",
+        "param": "session.type",
+    },
+}
+
+
+def test_rejected_session_update_fails_closed(caplog) -> None:
+    """A rejected session.update must never yield a live unconfigured call."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+        failures: list[str] = []
+        client = await _connect_with(
+            fake_ws,
+            session_config=SessionConfig(initial_response_instructions="Say hi."),
+            on_session_failed=failures.append,
+        )
+        await client.send_audio(b"\x01\x02")
+        await client._handle_event({"type": "session.created"})
+        with caplog.at_level("ERROR"):
+            await client._handle_event(_REJECTED_SESSION_UPDATE)
+        # A late session.updated (should never happen) must not revive it.
+        await client._handle_event({"type": "session.updated"})
+        await client.send_audio(b"\x03\x04")
+
+        assert client.session_error == "Missing required parameter: 'session.type'."
+        assert failures == ["Missing required parameter: 'session.type'."]
+        assert client._session_ready is not None
+        assert not client._session_ready.is_set()
+        assert client._pending_audio == []
+        # No audio flush, no greeting — only the original session.update.
+        assert [e["type"] for e in fake_ws.sent] == ["session.update"]
+        assert fake_ws.closed is True
+        assert "refusing to run unconfigured session" in caplog.text
+
+        with pytest.raises(RuntimeError, match="configuration was rejected"):
+            await client.send_text_message("hello?")
+
+        await client.disconnect(commit_audio=True)
+        assert [e["type"] for e in fake_ws.sent] == ["session.update"]
+
+    asyncio.run(_exercise())
+
+
+class _StrictCloseWebSocket(_QueuedWebSocket):
+    """A socket whose second close() raises, like some websockets versions."""
+
+    async def close(self) -> None:
+        if self.closed:
+            raise websockets.ConnectionClosed(None, None)
+        await super().close()
+
+
+def test_disconnect_after_rejected_session_does_not_raise() -> None:
+    """Teardown after a fail-closed session must not raise on the double close,
+    or the server's finally block skips transcript persistence / post-call work."""
+
+    async def _exercise() -> None:
+        fake_ws = _StrictCloseWebSocket()
+        client = await _connect_with(fake_ws)
+        await client._handle_event(_REJECTED_SESSION_UPDATE)
+        assert fake_ws.closed is True
+
+        await client.disconnect(commit_audio=True, stop_audio_output=True)
+        assert client._ws is None
+
+    asyncio.run(_exercise())
+
+
+def test_send_text_message_fails_fast_when_session_update_rejected() -> None:
+    """Waiters must not sit out the full ready timeout on a rejected session."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(fake_ws)
+        send_task = asyncio.create_task(client.send_text_message("hello?"))
+        await asyncio.sleep(0)
+        assert not send_task.done()
+
+        await client._handle_event(_REJECTED_SESSION_UPDATE)
+        with pytest.raises(RuntimeError, match="configuration was rejected"):
+            await asyncio.wait_for(send_task, timeout=1.0)
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_error_before_session_ready_fails_closed_even_without_session_param() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(fake_ws)
+        await client._handle_event(
+            {"type": "error", "error": {"message": "Invalid value: 'rex'."}}
+        )
+        assert client.session_error == "Invalid value: 'rex'."
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_runtime_error_after_ready_does_not_tear_down_session() -> None:
+    """Ordinary in-call errors (e.g. empty commit) keep the call alive."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        failures: list[str] = []
+        client = await _connect_with(fake_ws, on_session_failed=failures.append)
+        await client._handle_event({"type": "session.updated"})
+        await client._handle_event(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "input_audio_buffer_commit_empty",
+                    "message": "buffer too small",
+                    "param": None,
+                },
+            }
+        )
+        assert client.session_error is None
+        assert failures == []
+        assert client._session_ready is not None
+        assert client._session_ready.is_set()
+        assert fake_ws.closed is False
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_activate_session_notifies_failure_on_prewarmed_rejected_session() -> None:
+    """A pre-warm can fail before it is claimed; activation must surface it."""
+
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(
+            fake_ws,
+            session_config=SessionConfig(initial_response_instructions="Say hi."),
+            hold_initial_response=True,
+        )
+        await client._handle_event(_REJECTED_SESSION_UPDATE)
+
+        failures: list[str] = []
+        client.on_session_failed = failures.append
+        await client.activate_session()
+        await client.activate_session()
+
+        assert failures == ["Missing required parameter: 'session.type'."]
+        assert not any(e.get("type") == "response.create" for e in fake_ws.sent)
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def test_wait_until_ready_returns_once_session_updated() -> None:
+    async def _exercise() -> None:
+        fake_ws = _FakeWebSocket()
+        client = await _connect_with(fake_ws)
+        waiter = asyncio.create_task(client.wait_until_ready(timeout=1.0))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await client._handle_event({"type": "session.updated"})
+        await waiter
+        await client.disconnect()
+
+    asyncio.run(_exercise())
+
+
+def _commits(ws) -> list[dict]:
+    return [e for e in ws.sent if e.get("type") == "input_audio_buffer.commit"]
+
+
+def test_disconnect_skips_commit_when_input_audio_already_committed() -> None:
+    """Teardown must not emit an empty commit after server VAD already committed."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+        client = await _connect_with(fake_ws)
+        await client._handle_event({"type": "session.updated"})
+        await client.send_audio(b"\x01\x02\x03")
+        await client._handle_event({"type": "input_audio_buffer.committed"})
+        await client.disconnect(commit_audio=True, stop_audio_output=True)
+
+        assert _commits(fake_ws) == []
+        assert fake_ws.closed is True
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    ("g711", "silence"),
+    [(False, b"\x00" * 32), (True, b"\xff\x7f" * 80)],
+    ids=["pcm16", "g711_ulaw"],
+)
+def test_disconnect_skips_commit_for_silence_only_audio(
+    g711: bool, silence: bytes
+) -> None:
+    """Silence-only input should not count as pending speech at teardown."""
+
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+        client = await _connect_with(
+            fake_ws, session_config=SessionConfig(g711_passthrough=g711)
+        )
+        await client._handle_event({"type": "session.updated"})
+        await client.send_audio(silence)
+        await client.disconnect(commit_audio=True, stop_audio_output=True)
+
+        assert _commits(fake_ws) == []
+
+    asyncio.run(_exercise())
+
+
+def test_disconnect_commits_pending_non_silent_audio() -> None:
+    async def _exercise() -> None:
+        fake_ws = _QueuedWebSocket()
+        client = await _connect_with(fake_ws)
+        # Buffered before ready, flushed on ready — still counts as pending.
+        await client.send_audio(b"\x00\x01")
+        await client._handle_event({"type": "session.updated"})
+        await client.disconnect(commit_audio=True, stop_audio_output=True)
+
+        assert len(_commits(fake_ws)) == 1
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.parametrize(
+    "event_type",
+    ["response.output_audio.delta", "response.audio.delta"],
+)
+def test_audio_delta_handled_for_ga_and_beta_event_names(event_type: str) -> None:
+    async def _exercise() -> None:
+        received: list[bytes] = []
+        client = OpenAIRealtimeClient(api_key="test-key", on_audio=received.append)
+        await client._handle_event(
+            {"type": event_type, "delta": base64.b64encode(b"\x01\x02").decode()}
+        )
+        assert received == [b"\x01\x02"]
+
+    asyncio.run(_exercise())

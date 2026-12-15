@@ -10,7 +10,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
+
+from credential_slots import reason_is_refreshable
 
 from gptme_subscription.auth import (
     check_credential_file,
@@ -350,6 +353,54 @@ def _cmd_switch(args: argparse.Namespace, sm: SubscriptionManager) -> int:
         print("  use --execute to apply")
         return 0
     ok = sm.switch_to(target, f"manual switch via --switch {target}", force=True)
+    failure_detail: str | None = None
+    # Whether we got in via the probe_ok retry below. That path deliberately
+    # accepts a slot whose access token is still expired, so the post-flip usage
+    # check cannot succeed and must not be reported as a credential problem.
+    switched_via_probe_ok = False
+    if not ok:
+        # Retry with probe_ok=True if the slot has an expired access token but a
+        # valid refresh token — CC auto-refreshes on first use, so this is safe.
+        # ``reason_is_refreshable`` lives next to ``slot_is_fresh`` so the two
+        # can't drift; it covers both "expired Nm ago" and "expires within
+        # grace", and excludes missing/unreadable slots (no probe can fix those).
+        fresh, fresh_reason = sm.slot_is_fresh(target)
+        if not fresh:
+            failure_detail = fresh_reason
+        if not fresh and reason_is_refreshable(fresh_reason):
+            if not sm.slot_has_refresh_token(target):
+                failure_detail = f"{fresh_reason}; slot holds no refresh token"
+            else:
+                print(
+                    f"  Access token stale ({fresh_reason}); "
+                    f"probing {target!r} to verify refresh token...",
+                    file=sys.stderr,
+                )
+                _, probe_ok, probe_msg = probe_credential(
+                    sm.config.slot_path(target),
+                    target,
+                    usage_script=sm.config.usage_script,
+                )
+                if probe_ok:
+                    ok = sm.switch_to(
+                        target,
+                        f"manual switch via --switch {target} (probe_ok)",
+                        force=True,
+                        probe_ok=True,
+                    )
+                    switched_via_probe_ok = ok
+                    if not ok:
+                        retry_fresh, retry_reason = sm.slot_is_fresh(target)
+                        failure_detail = (
+                            retry_reason
+                            if not retry_fresh
+                            else "switch refused after successful probe"
+                        )
+                else:
+                    print(
+                        f"  Probe failed ({probe_msg}); cannot switch.",
+                        file=sys.stderr,
+                    )
     if ok:
         # Protect the operator's explicit choice: write a manual-switch hold so a
         # concurrent automated --execute doesn't immediately rebalance / forward-
@@ -357,9 +408,57 @@ def _cmd_switch(args: argparse.Namespace, sm: SubscriptionManager) -> int:
         # manual switch unprotected for the next decision.
         sm.record_manual_switch_hold(target)
         print(f"Switched to {target}")
-        sm.check_usage(no_cache=True)
+        # Post-flip validation: this runs the usage script against the *live*
+        # credential, i.e. the slot we just switched into. Don't discard the
+        # result — a failure here is the one signal we have that the credential
+        # is not usable after the flip. ``check_usage`` also returns None when
+        # no usage script is configured, which says nothing about the
+        # credential, so only warn when a script was actually available to run.
+        #
+        # Use a falsy test, matching ``_execute_switch_decision``: a script that
+        # exits 0 printing ``{}`` yields an empty dict, which is just as useless
+        # a post-flip signal as None. And keep the wording honest — check_usage
+        # also returns None when the *script* failed (not executable, timed out,
+        # non-zero exit, unparseable output), which says nothing about the
+        # credential. Don't send an operator to /login for their own script bug.
+        usage_script = sm.config.usage_script
+        if not sm.check_usage(no_cache=True) and (
+            usage_script is not None and usage_script.exists()
+        ):
+            if switched_via_probe_ok:
+                # Expected, not a fault: we got here precisely because the access
+                # token is expired but refreshable. Claude Code refreshes it on
+                # first use, so the usage script is querying with a token that is
+                # still stale and will 401. Reporting this as "the credential did
+                # not answer" would raise an alarm on every successful retry.
+                print(
+                    f"  Note: post-switch usage check against {target} returned "
+                    "no data, which is expected here — the switch was allowed on "
+                    "a verified refresh token while the access token is still "
+                    "expired. Claude Code refreshes it on first use; usage data "
+                    "appears after that.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"  WARNING: post-switch usage check against {target} returned "
+                    "no usage data — the switch DID happen and is recorded. Either "
+                    f"the credential did not answer, or {usage_script} itself failed "
+                    "(not executable / timed out / bad output). Verify with "
+                    f"`--status --probe` before assuming {target} needs a re-login.",
+                    file=sys.stderr,
+                )
         return 0
+    # Never exit 1 in silence: a bare non-zero exit is the diagnosis-free
+    # failure this command's retry path exists to remove. Say what blocked it.
+    detail = f": {failure_detail}" if failure_detail else ""
+    print(f"Failed to switch to {target}{detail}", file=sys.stderr)
     return 1
+
+
+def _pct(utilization: float | None) -> str:
+    """A window that reset without a fresh reading is unknown, not 0%."""
+    return "?" if utilization is None else f"{utilization:.0%}"
 
 
 def _execute_switch_decision(
@@ -447,11 +546,11 @@ def _execute_switch_decision(
         return 0, payload
 
     payload["verified"] = True
-    w = new_usage.get("seven_day", {}).get("utilization", 0)
-    f5 = new_usage.get("five_hour", {}).get("utilization", 0)
-    s = new_usage.get("seven_day_sonnet", {}).get("utilization", 0)
+    w = new_usage.get("seven_day", {}).get("utilization")
+    f5 = new_usage.get("five_hour", {}).get("utilization")
+    s = new_usage.get("seven_day_sonnet", {}).get("utilization")
     if emit_text:
-        print(f"  New usage: {w:.0%} weekly, {f5:.0%} 5h, {s:.0%} Sonnet")
+        print(f"  New usage: {_pct(w)} weekly, {_pct(f5)} 5h, {_pct(s)} Sonnet")
     weekly_resets = new_usage.get("seven_day", {}).get("resets_in_seconds")
     if (
         target != cfg.primary
@@ -501,7 +600,12 @@ def _cmd_evaluate(args: argparse.Namespace, sm: SubscriptionManager) -> int:
     sm.detect_external_switch()
 
     active = sm.get_active_subscription()
-    usage = sm.check_usage()
+    # Fall back to the per-slot stale cache when the live probe fails (e.g. lock
+    # contention from a concurrent subscription-usage-history.py scrape).
+    stale_cache = (
+        Path(tempfile.gettempdir()) / f"claude-usage-{active}.json" if active else None
+    )
+    usage = sm.check_usage(stale_cache=stale_cache)
     rebalance_state = sm.load_rebalance_state()
     decision = sm.evaluate(usage, active, rebalance_state=rebalance_state)
     decision_dict = decision.to_dict()
@@ -518,12 +622,11 @@ def _cmd_evaluate(args: argparse.Namespace, sm: SubscriptionManager) -> int:
 
     print(f"Active:   {active}")
     print(f"Decision: {decision.action}")
-    if decision.weekly_utilization is not None:
-        print(
-            f"Usage:    {decision.weekly_utilization:.0%} weekly, "
-            f"{decision.five_hour_utilization or 0:.0%} 5h, "
-            f"{decision.sonnet_weekly_utilization or 0:.0%} Sonnet"
-        )
+    print(
+        f"Usage:    {_pct(decision.weekly_utilization)} weekly, "
+        f"{_pct(decision.five_hour_utilization)} 5h, "
+        f"{_pct(decision.sonnet_weekly_utilization)} Sonnet"
+    )
     print(f"Reason:   {decision.reason}")
 
     if decision.action != "switch":

@@ -8,14 +8,19 @@ voice conversations.
 import asyncio
 import base64
 import contextlib
+import contextvars
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal, Sequence
 
-import websockets  # type: ignore
+import websockets
 from gptme.config import get_config, get_project_config
+
+from . import call_record
+from .latency import VoiceLatencyTrace
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +39,45 @@ _PERSONALITY_FILES = ["ABOUT.md", "README.md"]
 # Max chars for instructions (realtime API has limits)
 _MAX_INSTRUCTIONS_LEN = 4096
 
-# Max audio chunks to buffer before session.created arrives. Twilio sends
+# Max audio chunks to buffer before the session is ready. Twilio sends
 # media frames every 20ms (50/sec), so 500 chunks ≈ 10s of audio — more
 # than enough for any realistic session-handshake delay while still capping
 # memory growth if the provider never confirms the session.
 _MAX_PENDING_AUDIO_CHUNKS = 500
+# A provider handshake should normally complete in under a second. Bound text
+# turns so a missing ready event cannot pin a /local connection forever.
+# How long a typed message waits for an interrupted reply to end.
+_TYPED_CANCEL_WAIT_SECONDS = 2.0
+# How long teardown waits for response.done after cancelling a reply that
+# outlived the drain cap. The cancelled reply's response.done carries its usage.
+_DRAIN_CANCEL_GRACE_SECONDS = 0.5
+# How long disconnect() waits for cancelled tool tasks to finish. A tool whose
+# cancellation cleanup is slow (or that swallows the cancel) must not hold the
+# socket open and stall call teardown; it is left to finish on its own.
+_TOOL_CANCEL_GRACE_SECONDS = 0.5
+# The provider socket a tool task was started on. A tool left running past
+# disconnect() must not send its output onto a later connection's socket.
+_TOOL_TASK_SOCKET: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_TOOL_TASK_SOCKET"
+)
+
+
+class _StaleToolOutput(RuntimeError):
+    """A tool from an earlier connection tried to send on the current one."""
+
+
+# response.create metadata key that identifies a typed message's own reply.
+_TYPED_RESPONSE_KEY = "typed_message"
+_SESSION_READY_TIMEOUT_SECONDS = 10.0
 # OpenAI's model catalog currently markets `gpt-realtime-2`, while the
 # Realtime API reference may still enumerate the older generic alias instead.
 # Keep the newer default, but retry once with the generic alias if the
 # websocket handshake rejects the newer name.
 _OPENAI_MODEL_FALLBACKS = {"gpt-realtime-2": "gpt-realtime"}
+# Function-call events run their tool off the receive loop (see _receive_loop).
+_FUNCTION_CALL_EVENT_TYPES = frozenset(
+    {"response.function_call", "response.function_call_arguments.done"}
+)
 # Event types that carry transcript text — only these reset the drain idle timer.
 _TRANSCRIPT_EVENT_TYPES = frozenset(
     {
@@ -74,11 +108,63 @@ def _detect_agent_repo() -> str | None:
     return None
 
 
-def _load_project_instructions(workspace: str | None = None) -> str:
+def _detect_agent_name(workspace: str | Path | None = None) -> str | None:
+    """Read the agent's declared name from the workspace's ``gptme.toml``.
+
+    Agents declare their identity under ``[agent] name = "..."``. Returns
+    ``None`` when there is no workspace, no config, or no declared name, so
+    callers can keep their own fallback instead of inventing an identity.
+    Never raises: a malformed or unreadable config must not break a live call.
+    """
+    if not workspace:
+        return None
+    try:
+        project_config = get_project_config(Path(workspace))
+    except Exception as e:
+        logger.warning(f"Failed to read agent name from {workspace}: {e}")
+        return None
+    agent = getattr(project_config, "agent", None)
+    name = getattr(agent, "name", None) if agent is not None else None
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return name.strip()
+
+
+def _without_handoff_tool(tools: list[dict]) -> list[dict]:
+    """Drop the handoff tool when there is no target to hand off to.
+
+    Advertising ``handoff_to_agent`` with an empty (or unservable) roster
+    makes the model offer transfers that then fail. Callers pass the built-in
+    tool list when ``available_agents`` is empty.
+    """
+    return [tool for tool in tools if tool.get("name") != "handoff_to_agent"]
+
+
+def _display_name(name: str) -> str:
+    """Capitalize the first character, preserving the rest of the name.
+
+    ``str.capitalize()`` lowercases every later character, so it mangles
+    multi-word display names: ``"Alice Smith".capitalize() == "Alice smith"``.
+    Workspace-declared names are display names, so only the first character
+    should be normalized.
+    """
+    return name[:1].upper() + name[1:] if name else name
+
+
+def _load_project_instructions(
+    workspace: str | None = None,
+    available_agents: Sequence[str] | None = None,
+) -> str:
     """Load personality/instructions from gptme project config files.
 
     Loads personality-relevant files from the workspace's gptme.toml config,
     prioritizing ABOUT.md and keeping instructions concise for voice mode.
+
+    ``available_agents`` is the deployment's live handoff roster. The HANDOFF
+    section is only emitted when it is non-empty, so the prompt never directs
+    the model to call ``handoff_to_agent`` in a deployment where the tool is
+    absent (no handoff writer) — the model would otherwise announce a transfer
+    and leave the caller hanging on an API error.
     """
     if not workspace:
         return _DEFAULT_INSTRUCTIONS
@@ -143,12 +229,20 @@ def _load_project_instructions(workspace: str | None = None) -> str:
         "or queue follow-up work. That is handled automatically by the server after the "
         "call ends. Just say goodbye naturally — the post-call job fires on its own.\n"
         "- When asked about recent activity, tasks, journal entries, or workspace facts, "
-        "use the subagent tool to look up the specific thing asked. Never guess.\n\n"
+        "use workspace_search if that tool is available; otherwise use the subagent "
+        "tool. Never guess. Recap / 'last hour' questions belong on workspace_search "
+        "so they do not hit the subagent timeout.\n\n"
         "SUBAGENT STATUS AND CANCEL:\n"
         "- If the caller asks what the subagent is doing, call the subagent_status tool "
-        "to list pending tasks — do not use a fresh subagent dispatch for this.\n"
+        "to list pending tasks — do not use a fresh subagent dispatch for this. "
+        "Report lifecycle (startup/working/silent), not first stdout; one sentence, "
+        "no progress dump. After reconnect, source=prior_leg is this caller's last task.\n"
         "- If the caller asks to cancel the subagent, call the subagent_cancel tool. "
         "Pass task_id for a specific task, or omit task_id to cancel all pending tasks.\n"
+        "- Never cancel a lookup only because it seems slow or the caller doubts it will "
+        "help. While subagent_status shows remaining_seconds above zero, the task is "
+        "still within its budget: say how long it may take and keep talking, or ask the "
+        "caller whether to stop it.\n"
         "- Do not promise to 'try to stop it' verbally without calling subagent_cancel.\n\n"
         "POST-CALL FOLLOW-UP:\n"
         "- Post-call analysis and follow-up run automatically after the call ends. "
@@ -169,20 +263,25 @@ def _load_project_instructions(workspace: str | None = None) -> str:
         "- Do not say 'I'll end the call now', 'one moment while I end the call', or "
         "similar without calling the hangup tool in the same turn. Saying it without "
         "calling the tool is the failure mode.\n"
-        "- Say a brief farewell first if you want; then call the tool. The 5-second "
-        "farewell delay gives your goodbye time to play before the line drops.\n"
+        "- Say a brief farewell first if you want; then call the tool in the same "
+        "response. The server waits for farewell playback before ending a phone call.\n"
         "- If you have already said goodbye verbally and the caller is still on the "
         "line, that means you forgot to call the tool. Call it now.\n\n"
-        "HANDOFF TO ANOTHER AGENT:\n"
-        "- Use handoff_to_agent ONLY when the caller explicitly asks to speak with "
-        "Alice, Gordon, or Sven, or when the topic is clearly outside your expertise "
-        "and another specific agent is better suited.\n"
-        "- Always say a brief handoff notice before calling the tool "
-        "(e.g. 'I'll transfer you to Alice now — one moment.').\n"
-        "- The full transcript is forwarded automatically. You don't need to summarise "
-        "the conversation unless there's important context not obvious from the transcript.\n"
-        "- Do not use handoff as a way to avoid answering a question.\n\n"
     )
+
+    if available_agents:
+        roster = ", ".join(_display_name(a) for a in sorted(available_agents))
+        preamble += (
+            "HANDOFF TO ANOTHER AGENT:\n"
+            "- Use handoff_to_agent ONLY when the caller explicitly asks to speak with "
+            f"{roster}, or when the topic is clearly outside your expertise "
+            "and another specific agent is better suited.\n"
+            "- Always say a brief handoff notice before calling the tool "
+            "(e.g. 'I'll transfer you to Alice now — one moment.').\n"
+            "- The full transcript is forwarded automatically. You don't need to summarise "
+            "the conversation unless there's important context not obvious from the transcript.\n"
+            "- Do not use handoff as a way to avoid answering a question.\n\n"
+        )
 
     if not parts:
         return preamble  # guards still apply even with no personality files
@@ -221,9 +320,10 @@ class SessionConfig:
     vad_threshold: float = 0.7
     vad_silence_duration_ms: int = 500
     vad_prefix_padding_ms: int = 300
-    available_agents: list[str] = field(
-        default_factory=lambda: ["alice", "gordon", "sven"]
-    )
+    available_agents: list[str] = field(default_factory=list)
+    # Extra function-tool schemas appended to the built-in tool set —
+    # e.g. capability-gated body_* tools from gptme_voice.body.
+    extra_tools: list[dict] = field(default_factory=list)
     # When True, configure the OpenAI session to send/receive G.711 μ-law at
     # 8kHz directly. The Twilio bridge uses this to skip an otherwise-required
     # PCM16 ↔ μ-law and 8k ↔ 24k resampling round on the OpenAI branch.
@@ -238,6 +338,13 @@ class SessionConfig:
             self.output_sample_rate = 8000
 
 
+def _typed_response_tag(event: dict) -> str | None:
+    """The typed-message tag echoed on a response event, if any."""
+    response = event.get("response")
+    metadata = response.get("metadata") if isinstance(response, dict) else None
+    return metadata.get(_TYPED_RESPONSE_KEY) if isinstance(metadata, dict) else None
+
+
 class OpenAIRealtimeClient:
     """
     WebSocket client for OpenAI Realtime API.
@@ -249,6 +356,15 @@ class OpenAIRealtimeClient:
     """
 
     WS_URL = "wss://api.openai.com/v1/realtime"
+    # Provider events that confirm our session.update was applied. OpenAI
+    # emits session.created on connect with its *default* config (no persona,
+    # default voice, no tools), so only session.updated proves the configured
+    # session is live. Audio flush and the greeting wait for it.
+    _SESSION_READY_EVENTS: frozenset[str] = frozenset({"session.updated"})
+    # When True, a rejected session.update (an ``error`` whose ``param`` is a
+    # ``session.*`` field, or any error before the session is ready) tears the
+    # provider connection down instead of letting an unconfigured model answer.
+    _FAIL_CLOSED_ON_SESSION_ERROR: bool = True
 
     def __init__(
         self,
@@ -258,10 +374,16 @@ class OpenAIRealtimeClient:
         on_audio_end: Callable[[], None] | None = None,
         on_transcript: Callable[[str], None] | None = None,
         on_ai_transcript: Callable[[str], None] | None = None,
-        on_user_transcript: Callable[[str], None] | None = None,
+        on_user_transcript: Callable[[str], None]
+        | Callable[[str, str | None], None]
+        | None = None,
         on_function_call: Callable[[str, dict], Any] | None = None,
         on_speech_started: Callable[[], None] | None = None,
         hold_initial_response: bool = False,
+        latency_trace: VoiceLatencyTrace | None = None,
+        on_session_failed: Callable[[str], Any] | None = None,
+        on_response_start: Callable[[], None] | None = None,
+        on_response_end: Callable[[], None] | None = None,
     ):
         self.api_key = api_key or _get_openai_api_key()
         if not self.api_key:
@@ -272,26 +394,153 @@ class OpenAIRealtimeClient:
         self.session_config = session_config or SessionConfig()
         self.on_audio = on_audio
         self.on_audio_end = on_audio_end
+        self.on_response_start = on_response_start
+        self.on_response_end = on_response_end
+        # Gets each finished response (with the provider's ``usage``) for
+        # billing; see gateway.UsageReporter. Must not block.
+        self.on_response_usage: Callable[[dict], Any] | None = None
         self.on_transcript = on_transcript
         self.on_ai_transcript = on_ai_transcript
+        # Backward-compat: wrap a legacy 1-arg callback so the call site can
+        # always pass (transcript, item_id) without breaking callers that only
+        # declared one positional parameter.
+        if on_user_transcript is not None:
+            import inspect
+
+            try:
+                sig = inspect.signature(on_user_transcript)
+                n_pos = sum(
+                    1
+                    for p in sig.parameters.values()
+                    if p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                )
+                has_var = any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL
+                    for p in sig.parameters.values()
+                )
+                if not has_var and n_pos < 2:
+                    _cb1 = on_user_transcript
+
+                    def on_user_transcript(  # noqa: F811
+                        text: str, item_id: str | None = None, _cb: Any = _cb1
+                    ) -> None:
+                        return _cb(text)  # type: ignore[no-any-return]  # propagate coroutine for async callbacks
+
+            except (ValueError, TypeError):
+                # Cannot introspect (e.g. built-in / C-extension callable).
+                # Try 2-arg first so a non-introspectable 2-arg callback
+                # (e.g. a C-extension that expects both transcript and item_id)
+                # still receives item_id.  Fall back to 1-arg on TypeError so
+                # a non-introspectable 1-arg callback works unchanged.
+                _cb1 = on_user_transcript
+
+                def on_user_transcript(  # noqa: F811
+                    text: str, item_id: str | None = None, _cb: Any = _cb1
+                ) -> None:
+                    try:
+                        _cb(text, item_id)
+                    except TypeError as original_exc:
+                        # Fall back to 1-arg for arity TypeErrors.  We cannot
+                        # reliably distinguish arity errors from internal
+                        # TypeErrors via traceback depth because C-extension
+                        # callbacks produce no Python frames even for internal
+                        # errors (tb_next is always None).  Instead, try the
+                        # 1-arg call and inspect which error is the real one:
+                        #
+                        # - 2-arg callback: original_exc is internal, fallback
+                        #   raises arity ("missing N arg" / "but 1 was given").
+                        # - 1-arg callback: original_exc is arity, fallback
+                        #   raises the real internal error.
+                        #
+                        # Python's "too few args" messages consistently contain
+                        # "missing" or "but 1 was given" — use that to tell
+                        # which failure is the real one.
+                        try:
+                            _cb(text)
+                        except TypeError as fallback_exc:
+                            _fm = str(fallback_exc)
+                            if "missing" in _fm or "but 1 was given" in _fm:
+                                # fallback is arity noise → _cb is ≥2-arg →
+                                # original_exc is the real internal error
+                                raise original_exc from None
+                            # fallback is the real internal error from a 1-arg
+                            # callback — surface it instead of the arity error
+                            raise fallback_exc from original_exc
+                        else:
+                            # _cb(text) succeeded without raising.  Two cases:
+                            #   a) original_exc was an arity error ("but 2
+                            #      were given") → _cb is 1-arg, fallback correct.
+                            #   b) original_exc was an internal TypeError from a
+                            #      2-arg callback that also accepts 1 arg — in this
+                            #      case we would silently call it with incomplete
+                            #      data and swallow the real error (P2 masking path,
+                            #      fp=6b93c880806c).
+                            # Distinguish by checking original_exc's message: Python
+                            # "too many positional arguments" errors consistently
+                            # contain "but 2 were given".  Anything else is internal.
+                            _om = str(original_exc)
+                            if "but 2 were given" not in _om:
+                                # Internal TypeError — surface it so the caller
+                                # sees the real failure, not incomplete data.
+                                raise original_exc from None
+
         self.on_user_transcript = on_user_transcript
         self.on_function_call = on_function_call
         self.on_speech_started = on_speech_started
+        self._turn_starts: dict[tuple[str, str | None], str] = {}
+        self.latency_trace = latency_trace
+        # Invoked once (with a short reason) when the provider rejects the
+        # session configuration. Transports use it to hang up instead of
+        # leaving the caller with a silent or unconfigured session.
+        self.on_session_failed = on_session_failed
+        self.session_error: str | None = None
+        self._session_failure_notified = False
 
-        self._ws: websockets.WebSocketClientProtocol | None = None
+        self._ws: websockets.ClientConnection | None = None
         self._receive_task: asyncio.Task | None = None
+        self._tool_tasks: set[asyncio.Task] = set()
+        # In-flight ``subagent`` dispatches. A ``subagent_cancel`` from the same
+        # response waits for them, or it could run before the subagent it is
+        # meant to stop has registered and find nothing to cancel.
+        self._subagent_dispatch_tasks: set[asyncio.Task] = set()
+        self._tool_response_lock = asyncio.Lock()
+        # Set once disconnect() starts: nobody hears a reply after that, so a
+        # tool finishing during the teardown drain must not request one.
+        self._closing = False
         self._responding = False  # True while AI is generating a response
+        # Set between response.done and the next response.created.
+        self._response_idle = asyncio.Event()
+        self._response_idle.set()
+        self._response_requested = False
+        # Set on response.created; lets a typed message wait for its own reply
+        # to be acknowledged before the next one is allowed through.
+        self._response_started = asyncio.Event()
+        # Metadata tag of the typed reply being waited for, so an injected
+        # reply's response.created isn't taken for it. None: accept any.
+        self._typed_response_tag: str | None = None
 
-        # Audio arriving before `session.created` would be forwarded to a session
-        # that does not exist yet, causing silent calls (observed on cold starts
-        # and cold reconnects). Buffer early audio and flush on session ready.
-        # Cap buffer size so a never-arriving session.created cannot leak memory.
+        # Audio arriving before the session is ready would be forwarded to a
+        # session that is not configured yet, causing silent calls (observed on
+        # cold starts and cold reconnects). Buffer early audio and flush on
+        # session ready. Cap buffer size so a never-arriving ready event cannot
+        # leak memory.
         self._session_ready: asyncio.Event | None = None
+        # Set once the session is either ready or has failed, so waiters can
+        # stop early on a rejected session.update instead of timing out.
+        self._session_settled: asyncio.Event | None = None
+        # Track whether non-silent audio has been appended since the last
+        # provider-side commit, so teardown only commits real pending speech
+        # (avoids input_audio_buffer_commit_empty errors on hangup).
+        self._input_audio_buffer_dirty = False
         self._pending_audio: list[bytes] = []
         self._pending_audio_dropped = 0
         self._event_notice: asyncio.Event | None = None
         self._initial_response_sent = False
-        # When True, the initial response is held back even after session.created.
+        # When True, the initial response is held back even after session ready.
         # Set this on pre-warmed sessions; call activate_session() once the
         # call-side WebSocket is ready to receive audio.
         self._hold_initial_response = hold_initial_response
@@ -340,11 +589,255 @@ class OpenAIRealtimeClient:
 
         return fallback_model
 
+    def _build_tools(self) -> list[dict]:
+        """Function tools advertised to the realtime model (shared by providers)."""
+        handoff_targets = ", ".join(
+            _display_name(a) for a in self.session_config.available_agents
+        )
+        tools: list[dict] = [
+            {
+                "type": "function",
+                "name": "subagent",
+                "description": (
+                    "Dispatch a task to a gptme subagent running in the workspace. "
+                    "Use it only for one small, focused workspace lookup or action: "
+                    "check one task, inspect one file, run one quick command, or verify "
+                    "one recent fact. Do not use it for broad investigations, full "
+                    "reviews, or post-call analysis. Say at most one brief "
+                    "acknowledgement before calling it, then wait for the real "
+                    "subagent result instead of answering early. Never narrate "
+                    "or promise a lookup without actually emitting the tool "
+                    "call. Describe one concrete request in natural language."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": {
+                            "type": "string",
+                            "description": "Natural language description of the task for the subagent",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["fast", "smart"],
+                            "description": (
+                                "Response urgency. 'fast' (default) uses a smaller model for speed — "
+                                "prefer this for most live-call lookups. 'smart' uses a "
+                                "larger model when accuracy matters more than latency. "
+                                "Both are for small, focused lookups only — never for broad "
+                                "investigations."
+                            ),
+                        },
+                    },
+                    "required": ["task"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "subagent_status",
+                "description": (
+                    "Check which subagent tasks are still running and what bounded "
+                    "child stdout they have produced. Use this when the caller asks "
+                    "what the subagent is doing, or before deciding to cancel. "
+                    "Each pending task includes lifecycle (startup|working|silent), "
+                    "a short progress transcript of retained child output (not "
+                    "private reasoning), last_output, timings, and remaining budget. "
+                    "First process output is not a successful answer. "
+                    "recent_completions includes this call's finished tasks, each "
+                    "with its full answer in output, and, "
+                    "after a reconnect, this caller's prior-leg tasks "
+                    "(source=prior_leg)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                },
+            },
+            {
+                "type": "function",
+                "name": "subagent_cancel",
+                "description": (
+                    "Cancel a running subagent task. Use this when the caller "
+                    "explicitly asks to stop or cancel the subagent, or when the "
+                    "dispatched task no longer matches what the caller wants. "
+                    "Do not cancel a task that is still within its budget "
+                    "(subagent_status remaining_seconds > 0) just because it "
+                    "seems slow; its answer is discarded. "
+                    "Pass task_id to cancel a specific task, or omit task_id to "
+                    "cancel every pending subagent task."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {
+                            "type": "string",
+                            "description": (
+                                "Task id to cancel (as returned by subagent or "
+                                "subagent_status). Omit task_id to cancel every "
+                                "pending subagent task."
+                            ),
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "name": "hangup",
+                "description": (
+                    "End the current voice call. This is the ONLY way the call ends — "
+                    "saying goodbye verbally does not hang up. Call this tool whenever "
+                    "the caller has said goodbye or explicitly asked to end the call. "
+                    "Do not ask for confirmation; the caller's goodbye is the "
+                    "confirmation. Do not announce 'I'll end the call now' without "
+                    "calling the tool in the same turn. Say a brief farewell first if "
+                    "you like, in the same response — the server lets your goodbye "
+                    "finish before ending the call. Do not use this tool to "
+                    "interrupt ongoing work or avoid a question."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": (
+                                "Short free-form reason for hanging up "
+                                "(e.g. 'caller said goodbye'). Optional."
+                            ),
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "name": "handoff_to_agent",
+                "description": (
+                    "Transfer the caller to another AI agent ("
+                    + handoff_targets
+                    + "). "
+                    "Use this when the caller explicitly asks to speak with a different "
+                    "agent, or when the topic is clearly outside your expertise and "
+                    "another agent is better suited. Say a brief handoff notice first "
+                    "(e.g. 'I'll transfer you to Alice now'). The transfer includes the "
+                    "full conversation transcript so the receiving agent has context."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "to_agent": {
+                            "type": "string",
+                            "enum": self.session_config.available_agents,
+                            "description": "The agent to transfer the caller to.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": (
+                                "Short reason for the transfer "
+                                "(e.g. 'caller asked to speak with Alice'). Required."
+                            ),
+                        },
+                        "context_summary": {
+                            "type": "string",
+                            "description": (
+                                "Optional brief summary of the conversation for the "
+                                "receiving agent (max 500 chars). Use this to highlight "
+                                "key context not obvious from the transcript."
+                            ),
+                        },
+                    },
+                    "required": ["to_agent", "reason"],
+                },
+            },
+        ]
+        if not self.session_config.available_agents:
+            # No handoff targets (handoff disabled or unregistered identity):
+            # drop the tool instead of advertising an empty enum.
+            tools = _without_handoff_tool(tools)
+        if self.session_config.extra_tools:
+            tools = tools + list(self.session_config.extra_tools)
+        return tools
+
+    @staticmethod
+    def _audio_format_config(audio_format: str, *, sample_rate: int) -> dict[str, Any]:
+        """Translate local format names into GA Realtime audio format objects.
+
+        The GA API replaced the beta string formats (``pcm16``, ``g711_ulaw``,
+        ``g711_alaw``) with typed objects. PCM must declare its rate (the API
+        only accepts 24kHz); the G.711 variants are implicitly 8kHz.
+        """
+        if audio_format == "pcm16":
+            return {"type": "audio/pcm", "rate": sample_rate}
+        if audio_format == "g711_ulaw":
+            return {"type": "audio/pcmu"}
+        if audio_format == "g711_alaw":
+            return {"type": "audio/pcma"}
+        return {"type": audio_format}
+
+    def _build_session_params(self, instructions: str, tools: list[dict]) -> dict:
+        """Build the ``session`` object for ``session.update``.
+
+        OpenAI's GA Realtime API rejects the legacy beta shape outright
+        (``missing_required_parameter: session.type``), and a rejected
+        ``session.update`` leaves the call running with no persona, tools, or
+        transcription. Subclasses for providers that still speak the beta shape
+        (xAI) override this.
+        """
+        cfg = self.session_config
+        audio_input: dict[str, Any] = {
+            "format": self._audio_format_config(
+                cfg.input_format, sample_rate=cfg.input_sample_rate
+            ),
+            "turn_detection": {
+                "type": cfg.turn_detection,
+                "threshold": cfg.vad_threshold,
+                "silence_duration_ms": cfg.vad_silence_duration_ms,
+                "prefix_padding_ms": cfg.vad_prefix_padding_ms,
+            },
+        }
+        transcription = self._get_transcription_config()
+        if transcription is not None:
+            audio_input["transcription"] = transcription
+        audio_output: dict[str, Any] = {
+            "format": self._audio_format_config(
+                cfg.output_format, sample_rate=cfg.output_sample_rate
+            ),
+            "voice": cfg.voice,
+        }
+        if cfg.output_speed is not None:
+            audio_output["speed"] = cfg.output_speed
+
+        session_params: dict[str, Any] = {
+            "type": "realtime",
+            # GA accepts exactly one of ["audio"] / ["text"]; audio responses
+            # still stream their transcript via output_audio_transcript events.
+            "output_modalities": ["audio"],
+            "instructions": instructions,
+            "audio": {"input": audio_input, "output": audio_output},
+            "tools": tools,
+        }
+        reasoning = self._get_reasoning_config()
+        if reasoning is not None:
+            session_params["reasoning"] = reasoning
+        return session_params
+
     async def connect(self) -> None:
         """Connect to OpenAI Realtime API."""
         # Initialize session-ready gate inside the event loop that will drive
         # this connection. Allows the client to be re-connected after disconnect.
         self._session_ready = asyncio.Event()
+        self._session_settled = asyncio.Event()
+        self._turn_starts.clear()
+        # A previous connection may have closed before response.done arrived.
+        # Its reply state must not keep the new session busy or extend its drain.
+        self._responding = False
+        self._response_requested = False
+        self._closing = False
+        self._tool_response_lock = asyncio.Lock()
+        self._response_idle = asyncio.Event()
+        self._response_idle.set()
+        self._response_started = asyncio.Event()
+        self._typed_response_tag = None
+        self.session_error = None
+        self._session_failure_notified = False
+        self._input_audio_buffer_dirty = False
         self._pending_audio = []
         self._pending_audio_dropped = 0
         self._event_notice = asyncio.Event()
@@ -376,177 +869,163 @@ class OpenAIRealtimeClient:
             f"Session instructions ({len(instructions)} chars): {instructions[:100]}..."
         )
 
-        # Configure session
-        session_params: dict = {
-            "modalities": ["text", "audio"],
-            "instructions": instructions,
-            "voice": self.session_config.voice,
-            "input_audio_format": self.session_config.input_format,
-            "output_audio_format": self.session_config.output_format,
-            "turn_detection": {
-                "type": self.session_config.turn_detection,
-                "threshold": self.session_config.vad_threshold,
-                "silence_duration_ms": self.session_config.vad_silence_duration_ms,
-                "prefix_padding_ms": self.session_config.vad_prefix_padding_ms,
-            },
-            "tools": [
-                {
-                    "type": "function",
-                    "name": "subagent",
-                    "description": (
-                        "Dispatch a task to a gptme subagent running in the workspace. "
-                        "Use it only for one small, focused workspace lookup or action: "
-                        "check one task, inspect one file, run one quick command, or verify "
-                        "one recent fact. Do not use it for broad investigations, full "
-                        "reviews, or post-call analysis. Say at most one brief "
-                        "acknowledgement before calling it, then wait for the real "
-                        "subagent result instead of answering early. Never narrate "
-                        "or promise a lookup without actually emitting the tool "
-                        "call. Describe one concrete request in natural language."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "task": {
-                                "type": "string",
-                                "description": "Natural language description of the task for the subagent",
-                            },
-                            "mode": {
-                                "type": "string",
-                                "enum": ["fast", "smart"],
-                                "description": (
-                                    "Response urgency. 'fast' (default) uses a smaller model for speed — "
-                                    "prefer this for most live-call lookups. 'smart' uses a "
-                                    "larger model when accuracy matters more than latency. "
-                                    "Both are for small, focused lookups only — never for broad "
-                                    "investigations."
-                                ),
-                            },
-                        },
-                        "required": ["task"],
-                    },
-                },
-                {
-                    "type": "function",
-                    "name": "subagent_status",
-                    "description": (
-                        "Check which subagent tasks are still running. Use this when "
-                        "the caller asks what the subagent is doing, or before deciding "
-                        "to cancel. Returns each pending task's id, a short preview of "
-                        "the task, the mode, and elapsed seconds."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {},
-                    },
-                },
-                {
-                    "type": "function",
-                    "name": "subagent_cancel",
-                    "description": (
-                        "Cancel a running subagent task. Use this when the caller "
-                        "explicitly asks to stop or cancel the subagent, or when the "
-                        "dispatched task no longer matches what the caller wants. "
-                        "Pass task_id to cancel a specific task, or omit task_id to "
-                        "cancel every pending subagent task."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "task_id": {
-                                "type": "string",
-                                "description": (
-                                    "Task id to cancel (as returned by subagent or "
-                                    "subagent_status). Omit task_id to cancel every "
-                                    "pending subagent task."
-                                ),
-                            },
-                        },
-                    },
-                },
-                {
-                    "type": "function",
-                    "name": "hangup",
-                    "description": (
-                        "End the current voice call. This is the ONLY way the call ends — "
-                        "saying goodbye verbally does not hang up. Call this tool whenever "
-                        "the caller has said goodbye or explicitly asked to end the call. "
-                        "Do not ask for confirmation; the caller's goodbye is the "
-                        "confirmation. Do not announce 'I'll end the call now' without "
-                        "calling the tool in the same turn. Say a brief farewell first if "
-                        "you like — the call drops a few seconds after the tool fires so "
-                        "your goodbye still reaches the caller. Do not use this tool to "
-                        "interrupt ongoing work or avoid a question."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "reason": {
-                                "type": "string",
-                                "description": (
-                                    "Short free-form reason for hanging up "
-                                    "(e.g. 'caller said goodbye'). Optional."
-                                ),
-                            },
-                        },
-                    },
-                },
-                {
-                    "type": "function",
-                    "name": "handoff_to_agent",
-                    "description": (
-                        "Transfer the caller to another AI agent ("
-                        + ", ".join(
-                            a.capitalize() for a in self.session_config.available_agents
-                        )
-                        + "). "
-                        "Use this when the caller explicitly asks to speak with a different "
-                        "agent, or when the topic is clearly outside your expertise and "
-                        "another agent is better suited. Say a brief handoff notice first "
-                        "(e.g. 'I'll transfer you to Alice now'). The transfer includes the "
-                        "full conversation transcript so the receiving agent has context."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "to_agent": {
-                                "type": "string",
-                                "enum": self.session_config.available_agents,
-                                "description": "The agent to transfer the caller to.",
-                            },
-                            "reason": {
-                                "type": "string",
-                                "description": (
-                                    "Short reason for the transfer "
-                                    "(e.g. 'caller asked to speak with Alice'). Required."
-                                ),
-                            },
-                            "context_summary": {
-                                "type": "string",
-                                "description": (
-                                    "Optional brief summary of the conversation for the "
-                                    "receiving agent (max 500 chars). Use this to highlight "
-                                    "key context not obvious from the transcript."
-                                ),
-                            },
-                        },
-                        "required": ["to_agent", "reason"],
-                    },
-                },
-            ],
-        }
-        if self.session_config.output_speed is not None:
-            session_params["output"] = {"speed": self.session_config.output_speed}
-        reasoning = self._get_reasoning_config()
-        if reasoning is not None:
-            session_params["reasoning"] = reasoning
-        transcription = self._get_transcription_config()
-        if transcription is not None:
-            session_params["input_audio_transcription"] = transcription
+        session_params = self._build_session_params(instructions, self._build_tools())
         await self._send_event("session.update", {"session": session_params})
 
         # Start receiving messages
         self._receive_task = asyncio.create_task(self._receive_loop())
+
+    async def send_text_message(self, text: str) -> None:
+        """Send a caller utterance as text and trigger a response.
+
+        Text equivalent of a spoken turn: unlike :meth:`inject_message` (which
+        tags the content as an async subagent result), this delivers ``text``
+        verbatim as the user's own turn. Used by the ``/local`` test endpoint so
+        a headless client can drive a full turn — including tool calls — without
+        a microphone.
+        """
+        await self.wait_until_ready()
+
+        logger.info("Sending text message: %s...", text[:100])
+        await self._send_event(
+            "conversation.item.create",
+            {
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                }
+            },
+        )
+        await self._send_event("response.create", {})
+
+    @property
+    def responding(self) -> bool:
+        """True while the model is producing a response."""
+        return self._responding
+
+    async def send_typed_message(
+        self,
+        text: str,
+        before_reply: Callable[[], Awaitable[None]] | None = None,
+        on_delivered: Callable[[], None] | None = None,
+    ) -> bool:
+        """Deliver a message the user typed during the call.
+
+        Like :meth:`send_text_message`, but a message typed while the model is
+        talking interrupts that reply first (the typed equivalent of speaking
+        over it), since a second ``response.create`` would be rejected while
+        one is active. Returns True if a reply was interrupted.
+        """
+        await self.wait_until_ready()
+        # Bounds the cancel handshake only, not session setup.
+        deadline = asyncio.get_running_loop().time() + _TYPED_CANCEL_WAIT_SECONDS
+        interrupted = await self._cancel_until_idle(deadline)
+        logger.info("Sending typed message: %s...", text[:100])
+        await self._send_event(
+            "conversation.item.create",
+            {
+                "item": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                }
+            },
+        )
+        # The provider has the message now: record it before anything that
+        # waits (cancels, the reply acknowledgement), so it can't be ordered
+        # after its own answer or lost to a teardown cancel.
+        if on_delivered is not None:
+            on_delivered()
+        # A reply can start while the item is sent (e.g. for an injected
+        # lookup result); check again right before response.create, with no
+        # await in between other than the send itself.
+        # Clear playback first: it can yield (a websocket send), and a reply
+        # could start meanwhile (an injected lookup result), so the final
+        # idle check must sit right before response.create.
+        if before_reply is not None:
+            await before_reply()
+        try:
+            interrupted = await self._cancel_until_idle(deadline) or interrupted
+        except asyncio.TimeoutError:
+            # The provider already has the message (the item was created), so
+            # it counts as delivered; only its own reply can't be requested
+            # while another stays active. It is in context for the next reply.
+            logger.warning(
+                "Typed message delivered, but a reply that started meanwhile "
+                "was not confirmed cancelled; not requesting a reply for it"
+            )
+            return True
+        self._response_started.clear()
+        # OpenAI and xAI both return this metadata on response.created.
+        self._typed_response_tag = uuid.uuid4().hex
+        await self._send_event(
+            "response.create",
+            {"response": {"metadata": {_TYPED_RESPONSE_KEY: self._typed_response_tag}}},
+        )
+        # Hold until the provider acknowledges the reply (bounded): typed
+        # messages are serialized, and the next one must see this reply as
+        # active (and cancel it) instead of sending a rejected response.create.
+        try:
+            await asyncio.wait_for(
+                self._response_started.wait(), _TYPED_CANCEL_WAIT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            logger.warning("No response.created for the typed message's reply")
+        finally:
+            self._typed_response_tag = None
+        return interrupted
+
+    async def _cancel_until_idle(self, deadline: float) -> bool:
+        """Cancel active replies until the provider confirms none is running.
+
+        Returns True if a reply was cancelled.
+
+        response.create is rejected until the provider confirms a cancel with
+        response.done, so our own flag is not trusted for that. A reply that
+        starts meanwhile is superseded by the typed message too.
+        """
+        loop = asyncio.get_running_loop()
+        cancelled = False
+        while self._responding or self._response_requested:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # A response.create now would be rejected, leaving the typed
+                # turn unanswered. Report it undelivered instead.
+                raise asyncio.TimeoutError(
+                    "provider did not confirm cancelling the active reply"
+                )
+            if self._responding:
+                await self._send_event("response.cancel", {})
+                cancelled = True
+                wait = remaining
+            else:
+                wait = min(0.05, remaining)  # requested: wait for it to start
+            try:
+                await asyncio.wait_for(self._response_idle.wait(), wait)
+            except asyncio.TimeoutError:
+                continue
+        return cancelled
+
+    async def wait_until_ready(self, timeout: float | None = None) -> None:
+        """Wait until the provider has applied our session configuration.
+
+        Raises ``RuntimeError`` if the session is not ready within ``timeout``
+        seconds (default ``_SESSION_READY_TIMEOUT_SECONDS``), or as soon as the
+        provider rejects the ``session.update``.
+        """
+        if self._session_settled is None:
+            raise RuntimeError("Not connected to OpenAI Realtime API")
+        if timeout is None:
+            timeout = _SESSION_READY_TIMEOUT_SECONDS
+        try:
+            await asyncio.wait_for(self._session_settled.wait(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError("Realtime session was not ready in time") from exc
+        if self.session_error is not None:
+            raise RuntimeError(
+                f"Realtime session configuration was rejected: {self.session_error}"
+            )
 
     async def inject_message(self, text: str) -> None:
         """Inject a message into the conversation and trigger a response.
@@ -554,22 +1033,29 @@ class OpenAIRealtimeClient:
         Used to deliver async subagent results back into the voice conversation.
         """
         logger.info(f"Injecting message: {text[:100]}...")
-        await self._send_event(
-            "conversation.item.create",
-            {
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": f"[Subagent result]: {text}",
-                        }
-                    ],
-                }
-            },
-        )
-        await self._send_event("response.create", {})
+        # A subagent task spawned from a tool callback inherits that tool's
+        # socket binding. Its result is a new user message for the current
+        # connection, not output for the old call, so it is not stale.
+        token = _TOOL_TASK_SOCKET.set(None)
+        try:
+            await self._send_event(
+                "conversation.item.create",
+                {
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": f"[Subagent result]: {text}",
+                            }
+                        ],
+                    }
+                },
+            )
+            await self._send_event("response.create", {})
+        finally:
+            _TOOL_TASK_SOCKET.reset(token)
 
     @staticmethod
     def _should_auto_respond_after_function_output(name: str, result: Any) -> bool:
@@ -579,6 +1065,14 @@ class OpenAIRealtimeClient:
         receipt makes the model talk as if it already has the answer. The real
         spoken answer should wait for the injected subagent result instead.
         """
+        if (
+            name == "hangup"
+            and isinstance(result, dict)
+            and result.get("status") == "hanging_up"
+        ):
+            # The current response can finish its farewell. Do not generate a
+            # second response after agreeing to terminate the call.
+            return False
         if (
             name == "subagent"
             and isinstance(result, dict)
@@ -596,6 +1090,10 @@ class OpenAIRealtimeClient:
         stop_audio_output: bool = False,
     ) -> None:
         """Disconnect from OpenAI Realtime API."""
+        # Tools still running may finish during the drain below. Their output is
+        # recorded, but a reply requested now would be generated (and billed)
+        # with nobody left to hear it.
+        self._closing = True
         if stop_audio_output:
             # Once the call-side websocket is closing, late provider audio is
             # more trouble than it's worth. Keep transcript callbacks alive so
@@ -607,6 +1105,7 @@ class OpenAIRealtimeClient:
             commit_audio
             and self._session_ready is not None
             and self._session_ready.is_set()
+            and self._input_audio_buffer_dirty
         ):
             with contextlib.suppress(Exception):
                 await self.commit_audio()
@@ -627,9 +1126,35 @@ class OpenAIRealtimeClient:
             except asyncio.CancelledError:
                 pass
 
+        tool_tasks, self._tool_tasks = self._tool_tasks, set()
+        # A straggler dispatch must not leak into the next connection's
+        # subagent_cancel wait.
+        self._subagent_dispatch_tasks = set()
+        for task in tool_tasks:
+            task.cancel()
+        if tool_tasks:
+            _, stragglers = await asyncio.wait(
+                tool_tasks, timeout=_TOOL_CANCEL_GRACE_SECONDS
+            )
+            if stragglers:
+                logger.warning(
+                    "%d tool task(s) still running %.1fs after cancel; "
+                    "continuing disconnect",
+                    len(stragglers),
+                    _TOOL_CANCEL_GRACE_SECONDS,
+                )
+                for task in stragglers:
+                    # Retrieve the eventual outcome so it is not reported as a
+                    # never-retrieved exception.
+                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
         if self._ws:
-            await self._ws.close()
-            self._ws = None
+            # The socket may already be closed (e.g. _fail_session closed it after
+            # a rejected session.update). A second close must not raise out of
+            # call teardown and skip transcript persistence / post-call work.
+            ws, self._ws = self._ws, None
+            with contextlib.suppress(websockets.ConnectionClosed):
+                await ws.close()
 
     async def _drain_incoming_events(
         self, *, timeout_seconds: float, idle_timeout_seconds: float
@@ -647,14 +1172,16 @@ class OpenAIRealtimeClient:
 
         receive_task = self._receive_task
         event_notice = self._event_notice
-        if receive_task is None or receive_task.done() or event_notice is None:
+        if receive_task is None or event_notice is None:
             return
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
-        while not receive_task.done():
+        while not receive_task.done() or self._tool_tasks:
             remaining = deadline - loop.time()
             if remaining <= 0:
+                if not receive_task.done():
+                    await self._cancel_unfinished_reply_for_usage()
                 return
 
             event_notice.clear()
@@ -664,7 +1191,38 @@ class OpenAIRealtimeClient:
                     timeout=min(idle_timeout_seconds, remaining),
                 )
             except asyncio.TimeoutError:
+                # Wait for billable response.done and any running tools. A
+                # response can finish before its tool's side effects do; both
+                # share the same hard deadline.
+                if self._tool_tasks or (
+                    not receive_task.done() and not self._response_idle.is_set()
+                ):
+                    continue
                 return
+
+    async def _cancel_unfinished_reply_for_usage(self) -> None:
+        """Cancel a reply that is still running when the drain cap is reached.
+
+        Closing the socket would drop the reply together with its
+        response.done, so its usage would never be reported. A cancel makes
+        the provider stop generating and send response.done with the usage so
+        far. Replies that finish inside the cap are never cancelled.
+        """
+        if not self._responding or self._ws is None:
+            return
+
+        async def send_and_confirm() -> None:
+            await self._send_event("response.cancel", {})
+            await self._response_idle.wait()
+
+        try:
+            # Socket backpressure can stall the write too. Both the write and
+            # its acknowledgement must fit inside the same teardown grace.
+            await asyncio.wait_for(send_and_confirm(), _DRAIN_CANCEL_GRACE_SECONDS)
+        except (asyncio.TimeoutError, websockets.ConnectionClosed):
+            # No confirmation in time, or the provider already hung up.
+            # Teardown must still finish.
+            pass
 
     async def send_audio(self, pcm_data: bytes) -> None:
         """
@@ -679,6 +1237,14 @@ class OpenAIRealtimeClient:
         silent calls on cold starts / fast reconnects where Twilio's first
         media frames race ahead of the provider's session handshake.
         """
+        if self.latency_trace is not None:
+            self.latency_trace.observe_send_audio()
+
+        if self.session_error is not None:
+            # The provider rejected our configuration; never feed caller audio
+            # to an unconfigured session (and don't grow the pre-ready buffer).
+            return
+
         if self._session_ready is None or not self._session_ready.is_set():
             # Session not confirmed yet — buffer the chunk, bounded so a
             # never-arriving ready signal cannot leak memory.
@@ -696,14 +1262,41 @@ class OpenAIRealtimeClient:
 
         audio_b64 = base64.b64encode(pcm_data).decode("utf-8")
         await self._send_event("input_audio_buffer.append", {"audio": audio_b64})
+        self._mark_input_audio_dirty(pcm_data)
+
+    def _is_silent_audio(self, audio: bytes) -> bool:
+        """Best-effort digital-silence check for the configured input format."""
+        if not audio:
+            return True
+        fmt = self.session_config.input_format
+        if fmt == "pcm16":
+            return not any(audio)
+        if fmt == "g711_ulaw":
+            # 0xFF / 0x7F are μ-law +0 / -0.
+            return not audio.strip(b"\xff\x7f")
+        if fmt == "g711_alaw":
+            # 0xD5 / 0x55 are A-law +0 / -0.
+            return not audio.strip(b"\xd5\x55")
+        return False
+
+    def _mark_input_audio_dirty(self, audio: bytes) -> None:
+        """Only treat non-silent audio as pending speech for teardown commits."""
+        if not self._is_silent_audio(audio):
+            self._input_audio_buffer_dirty = True
 
     async def _mark_session_ready(self, event_type: str) -> None:
         """Mark the provider session ready and flush any buffered audio once."""
-        if self._session_ready is None or self._session_ready.is_set():
+        if (
+            self._session_ready is None
+            or self._session_ready.is_set()
+            or self.session_error is not None
+        ):
             return
 
         logger.info("%s received — marking session ready", event_type)
         self._session_ready.set()
+        if self._session_settled is not None:
+            self._session_settled.set()
         await self._flush_pending_audio()
         await self._send_initial_response_if_needed()
 
@@ -735,8 +1328,65 @@ class OpenAIRealtimeClient:
         client so the greeting fires once the call-side WebSocket is ready.
         """
         self._hold_initial_response = False
+        if self.session_error is not None:
+            # A pre-warmed session can fail before it is claimed; the claimer
+            # attaches on_session_failed afterwards, so notify it now.
+            await self._notify_session_failed()
+            return
         if self._session_ready is not None and self._session_ready.is_set():
             await self._send_initial_response_if_needed()
+
+    def _is_session_config_error(self, error: dict) -> bool:
+        """Whether an ``error`` event means our session config was rejected."""
+        if not self._FAIL_CLOSED_ON_SESSION_ERROR:
+            return False
+        param = error.get("param") or ""
+        if isinstance(param, str) and (
+            param == "session" or param.startswith("session.")
+        ):
+            return True
+        # Nothing but session.update is sent before the session is ready
+        # (audio is buffered, the greeting waits), so any error before then
+        # means the configuration did not apply.
+        return self._session_ready is None or not self._session_ready.is_set()
+
+    async def _fail_session(self, error: dict) -> None:
+        """Refuse to run a session whose configuration the provider rejected."""
+        if self.session_error is not None:
+            logger.error("API error after session failure: %s", error)
+            return
+        reason = error.get("message") or error.get("code") or str(error)
+        self.session_error = str(reason)
+        logger.error(
+            "session.update rejected — refusing to run unconfigured session "
+            "(model=%s): %s",
+            self.session_config.model,
+            error,
+        )
+        if self._session_ready is not None:
+            self._session_ready.clear()
+        self._pending_audio = []
+        self._pending_audio_dropped = 0
+        if self._session_settled is not None:
+            self._session_settled.set()
+        await self._notify_session_failed()
+        if self._ws is not None:
+            with contextlib.suppress(Exception):
+                await self._ws.close()
+
+    async def _notify_session_failed(self) -> None:
+        """Invoke ``on_session_failed`` once, if a failure has been recorded."""
+        if (
+            self.session_error is None
+            or self.on_session_failed is None
+            or self._session_failure_notified
+        ):
+            return
+        self._session_failure_notified = True
+        try:
+            await self._call_callback(self.on_session_failed, self.session_error)
+        except Exception:
+            logger.exception("on_session_failed callback raised")
 
     async def _flush_pending_audio(self) -> None:
         """Send any audio that was buffered before the session was ready."""
@@ -751,6 +1401,7 @@ class OpenAIRealtimeClient:
         for pcm_data in chunks:
             audio_b64 = base64.b64encode(pcm_data).decode("utf-8")
             await self._send_event("input_audio_buffer.append", {"audio": audio_b64})
+            self._mark_input_audio_dirty(pcm_data)
         if self._pending_audio_dropped:
             logger.warning(
                 "Dropped %d pre-session audio chunk(s) before flush",
@@ -766,8 +1417,16 @@ class OpenAIRealtimeClient:
         """Send an event to the WebSocket."""
         if not self._ws:
             raise RuntimeError("Not connected to OpenAI Realtime API")
+        bound = _TOOL_TASK_SOCKET.get(None)
+        if bound is not None and bound is not self._ws:
+            raise _StaleToolOutput(event_type)
 
         event = {"type": event_type, **data}
+        if event_type == "response.create":
+            # Requested but not yet acknowledged (inject_message, tool output,
+            # typed): a typed message must treat it as active, not idle.
+            self._response_requested = True
+            self._response_idle.clear()
         await self._ws.send(json.dumps(event))
 
     async def _receive_loop(self) -> None:
@@ -778,15 +1437,90 @@ class OpenAIRealtimeClient:
         try:
             async for message in self._ws:
                 event = json.loads(message)
+                if (
+                    self.on_function_call
+                    and event.get("type") in _FUNCTION_CALL_EVENT_TYPES
+                ):
+                    # Run the tool off the receive loop: awaiting it inline
+                    # would leave later provider events unread while it runs,
+                    # including the response.done carrying billable usage.
+                    name = event.get("name", "")
+                    wait_for: set[asyncio.Task] = set()
+                    if name == "subagent_cancel":
+                        wait_for = set(self._subagent_dispatch_tasks)
+                    task = asyncio.create_task(
+                        self._handle_tool_event(event, self._ws, wait_for=wait_for)
+                    )
+                    self._tool_tasks.add(task)
+                    task.add_done_callback(self._tool_tasks.discard)
+                    if name == "subagent":
+                        self._subagent_dispatch_tasks.add(task)
+                        task.add_done_callback(self._subagent_dispatch_tasks.discard)
+                    continue
                 await self._handle_event(event)
         except websockets.ConnectionClosed:
             pass
         except asyncio.CancelledError:
             raise
 
+    async def _handle_tool_event(
+        self, event: dict, ws: Any, *, wait_for: set[asyncio.Task] | None = None
+    ) -> None:
+        """Handle a function-call event in its own task; a failing tool is logged.
+
+        ``wait_for`` holds earlier tool tasks this call must not overtake (a
+        ``subagent_cancel`` after the ``subagent`` dispatch it targets). Their
+        failures are theirs to log; this call only waits for them to finish.
+        """
+        # Runs in the task's own context copy, so it binds only this task.
+        _TOOL_TASK_SOCKET.set(ws)
+        try:
+            if wait_for:
+                # Bounded: a stalled dispatch must not swallow the cancel.
+                await asyncio.wait(wait_for, timeout=_TYPED_CANCEL_WAIT_SECONDS)
+            await self._handle_event(event)
+        except asyncio.CancelledError:
+            raise
+        except websockets.ConnectionClosed:
+            pass
+        except _StaleToolOutput as exc:
+            logger.info("Dropped %s from a tool of a closed connection", exc)
+        except Exception:
+            logger.exception("Function call handling failed")
+
     async def _handle_event(self, event: dict) -> None:
+        """Carry provider turn timing through the unchanged transcript callbacks."""
+        kind = event.get("type", "")
+        key = None
+        if kind == "input_audio_buffer.speech_started":
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
+        elif kind == "response.created":
+            response_id = event.get("response", {}).get("id")
+            key = ("assistant", response_id) if response_id else None
+        if key is not None:
+            self._turn_starts[key] = call_record.utc_now_iso()
+            # Keep recent IDs for ASR continuations, without retaining a whole call.
+            if len(self._turn_starts) > 256:
+                self._turn_starts.pop(next(iter(self._turn_starts)))
+        if kind == "conversation.item.input_audio_transcription.completed":
+            item_id = event.get("item_id")
+            key = ("user", item_id) if item_id else None
+        elif kind in (
+            "response.audio_transcript.done",
+            "response.output_audio_transcript.done",
+        ):
+            response_id = event.get("response_id")
+            key = ("assistant", response_id) if response_id else None
+        at = self._turn_starts.get(key) if key is not None else None
+        with call_record.transcript_start(at):
+            await self._dispatch_event(event)
+
+    async def _dispatch_event(self, event: dict) -> None:
         """Handle an event from OpenAI Realtime API."""
         event_type = event.get("type", "")
+        if self.latency_trace is not None:
+            self.latency_trace.observe_event(event_type)
         # Only transcript-carrying events reset the drain idle timer; VAD and
         # lifecycle events must not extend the teardown window unnecessarily.
         if self._event_notice is not None and event_type in _TRANSCRIPT_EVENT_TYPES:
@@ -828,10 +1562,13 @@ class OpenAIRealtimeClient:
         # User speech transcript
         elif event_type == "conversation.item.input_audio_transcription.completed":
             transcript = event.get("transcript", "")
+            item_id = event.get("item_id")
             if transcript:
                 logger.info(f"User: {transcript}")
                 if self.on_user_transcript:
-                    await self._call_callback(self.on_user_transcript, transcript)
+                    await self._call_callback(
+                        self.on_user_transcript, transcript, item_id
+                    )
 
         # VAD events
         elif event_type == "input_audio_buffer.speech_started":
@@ -840,21 +1577,41 @@ class OpenAIRealtimeClient:
                 await self._call_callback(self.on_speech_started)
         elif event_type == "input_audio_buffer.speech_stopped":
             logger.debug("Speech ended")
+        elif event_type == "input_audio_buffer.committed":
+            self._input_audio_buffer_dirty = False
 
         # Session events
-        elif event_type == "session.created":
-            logger.info("Session created")
-            await self._mark_session_ready(event_type)
-        elif event_type == "session.updated":
-            logger.info("Session configured")
-            await self._mark_session_ready(event_type)
+        elif event_type in ("session.created", "session.updated"):
+            logger.info(
+                "Session %s",
+                "created" if event_type == "session.created" else "configured",
+            )
+            if event_type in self._SESSION_READY_EVENTS:
+                await self._mark_session_ready(event_type)
 
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
             self._responding = True
+            self._response_requested = False
+            self._response_idle.clear()
+            if self._typed_response_tag in (None, _typed_response_tag(event)):
+                self._response_started.set()
+            if self.on_response_start:
+                await self._call_callback(self.on_response_start)
             logger.debug("Response started (mic muted)")
         elif event_type == "response.done":
             self._responding = False
+            self._response_requested = False
+            self._response_idle.set()
+            if self.on_response_end:
+                await self._call_callback(self.on_response_end)
+            response = event.get("response")
+            if (
+                self.on_response_usage
+                and isinstance(response, dict)
+                and isinstance(response.get("usage"), dict)
+            ):
+                await self._call_callback(self.on_response_usage, response)
             status = event.get("response", {}).get("status", "")
             logger.debug(f"Response done: {status} (mic unmuted)")
 
@@ -866,11 +1623,21 @@ class OpenAIRealtimeClient:
             if self.on_function_call:
                 call_id = event.get("call_id", "")
                 name = event.get("name", "")
-                arguments = json.loads(event.get("arguments", "{}"))
-                logger.info(f"Function call: {name}({arguments})")
-                result = await self._call_callback(
-                    self.on_function_call, name, arguments
-                )
+                try:
+                    arguments = json.loads(event.get("arguments", "{}"))
+                    logger.info(f"Function call: {name}({arguments})")
+                    result = await self._call_callback(
+                        self.on_function_call, name, arguments
+                    )
+                    output = json.dumps(result) if result else ""
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Function call failed: %s", name)
+                    # Resolve the call so the model can explain the failure.
+                    # Keep internal exception details out of provider context.
+                    result = {"error": "Function call failed"}
+                    output = json.dumps(result)
                 # Send function result back
                 await self._send_event(
                     "conversation.item.create",
@@ -878,18 +1645,37 @@ class OpenAIRealtimeClient:
                         "item": {
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": json.dumps(result) if result else "",
+                            "output": output,
                         }
                     },
                 )
-                if self._should_auto_respond_after_function_output(name, result):
-                    # Trigger a new response after function output when the
-                    # tool returned an answer the caller should hear now.
-                    await self._send_event("response.create", {})
+                if (
+                    self._should_auto_respond_after_function_output(name, result)
+                    and not self._closing
+                ):
+                    # Tools can finish concurrently, including before the
+                    # originating response.done. Serialize reply requests and
+                    # wait for the preceding reply to finish before each send.
+                    async with self._tool_response_lock:
+                        while not self._response_idle.is_set():
+                            await self._response_idle.wait()
+                        # The call may have ended while this waited its turn.
+                        if not self._closing:
+                            await self._send_event("response.create", {})
 
         # Errors
         elif event_type == "error":
-            logger.error(f"API error: {event.get('error', {})}")
+            if self._response_requested and not self._responding:
+                # The requested reply was rejected: nothing is pending.
+                self._response_requested = False
+                self._response_idle.set()
+            error = event.get("error") or {}
+            if not isinstance(error, dict):
+                error = {"message": str(error)}
+            if self._is_session_config_error(error):
+                await self._fail_session(error)
+            else:
+                logger.error(f"API error: {error}")
 
     async def _call_callback(self, callback: Callable, *args) -> Any:
         """Call a callback, handling both sync and async functions."""

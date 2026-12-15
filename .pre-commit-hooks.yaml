@@ -1,0 +1,50 @@
+- id: validate-bash-continuation-comment
+  name: Reject comment lines inside backslash-continued shell commands
+  description: >
+    A comment after a backslash continuation ends the command and can make
+    the remaining lines run separately. Move the comment above the command.
+  entry: scripts/precommit/validators/validate_bash_continuation_comment.py
+  language: script
+  types: [shell]
+
+- id: check-root-structure
+  name: Check root directory structure
+  description: >
+    Enforce an explicit allowlist of top-level files and directories. Any
+    committed root-level entry not on the list fails the check, forcing an
+    intentional review. Pass ``--allow ENTRY`` (repeatable) for each permitted
+    entry in the consuming repo's ``.pre-commit-config.yaml``.
+  entry: scripts/precommit/check_root_structure.py
+  language: script
+  pass_filenames: false
+  always_run: true
+  additional_dependencies: []
+
+- id: validate-root-structure
+  name: Check root directory structure (config-driven)
+  description: >
+    Config-driven variant of ``check-root-structure``. Reads the allowlist from
+    a per-repo YAML file (default ``root-structure-allowlist.yaml``) instead of
+    repeated ``--allow`` args, so consuming repos own a data file rather than a
+    copy of the checker.
+  entry: validate-root-structure
+  language: python
+  pass_filenames: false
+  always_run: true
+  additional_dependencies: [PyYAML]
+
+- id: file-size-ratchet
+  name: Ratchet source-file sizes (no new files over the limit, no growth)
+  description: >
+    Fails when a code or test file over the line limit (default 2,000) is
+    new or has grown past its entry in the checked-in
+    ``file-size-baseline.json``. Shrinking lowers the entry automatically.
+    Add ``args: [--growth=warn]`` and ``verbose: true`` to report growth
+    without failing.
+    Create the baseline once with ``file-size-ratchet --init``.
+  entry: file-size-ratchet
+  language: python
+  types: [text]
+  require_serial: true
+  always_run: true
+  additional_dependencies: []

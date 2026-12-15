@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,6 +51,37 @@ def test_parse_datetime_invalid_returns_none() -> None:
     assert pr_queue_health.parse_datetime("not-a-timestamp") is None
 
 
+def test_direct_python_invocation_loads_agent_utils_from_source_checkout(
+    tmp_path: Path,
+) -> None:
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text(
+        textwrap.dedent(
+            """\
+            #!/bin/sh
+            case "$1 $2" in
+              "api user") printf '%s\\n' 'TimeToBuildBob' ;;
+              "pr list") printf '%s\\n' '[]' ;;
+              *) exit 1 ;;
+            esac
+            """
+        )
+    )
+    fake_gh.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(
+        [sys.executable, "-I", str(MODULE_PATH), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert isinstance(json.loads(result.stdout), dict)
+
+
 def test_run_gh_warns_on_failure(capsys: pytest.CaptureFixture[str]) -> None:
     completed = subprocess.CompletedProcess(
         args=["gh", "pr", "list"],
@@ -84,3 +117,28 @@ def test_main_returns_2_when_all_repo_fetches_fail(
     assert code == 2
     captured = capsys.readouterr()
     assert "failed to fetch prs for all tracked repositories" in captured.err.lower()
+
+
+def _pr_with_checks(*conclusions: str) -> dict[str, object]:
+    return {"statusCheckRollup": [{"conclusion": c} for c in conclusions]}
+
+
+@pytest.mark.parametrize(
+    "conclusions,expected",
+    [
+        ((), "none"),
+        (("SUCCESS", "SUCCESS"), "passing"),
+        (("SUCCESS", "SKIPPED"), "passing"),
+        (("SUCCESS", "NEUTRAL"), "passing"),
+        (("SKIPPED", "NEUTRAL"), "passing"),
+        (("FAILURE", "SUCCESS"), "failing"),
+        (("FAILURE", "SKIPPED"), "failing"),
+        (("SUCCESS", "PENDING"), "pending"),
+        (("SUCCESS", "IN_PROGRESS"), "pending"),
+        (("SUCCESS", "ACTION_REQUIRED"), "mixed"),
+    ],
+)
+def test_get_ci_status_treats_skipped_neutral_as_passing(
+    conclusions: tuple[str, ...], expected: str
+) -> None:
+    assert pr_queue_health.get_ci_status(_pr_with_checks(*conclusions)) == expected

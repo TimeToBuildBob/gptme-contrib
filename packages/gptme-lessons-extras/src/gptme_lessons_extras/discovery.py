@@ -10,11 +10,18 @@ Created: 2025-10-29 (Session 370)
 """
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
+
+import frontmatter
+
+from gptme_lessons_extras.similarity import NON_LESSON_FILES
+
+logger = logging.getLogger(__name__)
 
 # Try importing sklearn, but provide fallback
 try:
@@ -24,7 +31,7 @@ try:
     SKLEARN_AVAILABLE = True
 except ImportError:
     SKLEARN_AVAILABLE = False
-    print("Warning: scikit-learn not available. Using simpler similarity metrics.")
+    logger.debug("scikit-learn not available, using simpler similarity metrics")
 
 
 @dataclass
@@ -84,23 +91,37 @@ class LessonDiscovery:
     def extract_features(self, lesson_path: Path) -> LessonFeatures:
         """Extract features from a lesson file."""
         lesson_id = lesson_path.stem
+        # Cache by file, not stem: git/commit.md and workflow/commit.md share
+        # a stem but are different lessons. Preserve symlink aliases because
+        # category is derived from the caller's path, not the resolved target.
+        cache_key = str(lesson_path.absolute())
 
         # Check cache first
-        if lesson_id in self.features_cache:
-            return self.features_cache[lesson_id]
+        if cache_key in self.features_cache:
+            return self.features_cache[cache_key]
 
         content = lesson_path.read_text()
 
-        # Extract frontmatter keywords
-        keywords: Set[str] = set()
-        frontmatter_match = re.search(r"---\n(.*?)\n---", content, re.DOTALL)
-        if frontmatter_match:
-            frontmatter = frontmatter_match.group(1)
-            # Look for keywords: [keyword1, keyword2] format
-            keywords_match = re.search(r"keywords:\s*\[(.*?)\]", frontmatter)
-            if keywords_match:
-                keyword_list = keywords_match.group(1)
-                keywords.update(k.strip().lower() for k in keyword_list.split(","))
+        # Extract frontmatter keywords. Parse the YAML rather than regex-match
+        # it: block lists (the template's format) and quoted items must work.
+        try:
+            metadata = frontmatter.loads(content).metadata
+            match = metadata.get("match", {})
+            raw_keywords = match.get("keywords", []) if isinstance(match, dict) else []
+        except Exception as e:
+            # One bad field anywhere in the frontmatter loses every keyword,
+            # so name the file for the author.
+            logger.warning(
+                "Ignoring keywords, invalid frontmatter in %s: %s", lesson_path, e
+            )
+            raw_keywords = []
+        if isinstance(raw_keywords, str):
+            raw_keywords = [raw_keywords]
+        keywords: Set[str] = {
+            k.strip().lower()
+            for k in (raw_keywords if isinstance(raw_keywords, list) else [])
+            if isinstance(k, str) and k.strip()
+        }
 
         # Extract category from path
         category = lesson_path.parent.name
@@ -147,7 +168,7 @@ class LessonDiscovery:
         )
 
         # Cache features
-        self.features_cache[lesson_id] = features
+        self.features_cache[cache_key] = features
         return features
 
     def load_metrics(self) -> Dict[str, Dict]:
@@ -282,7 +303,7 @@ class LessonDiscovery:
         # Score all lessons
         scores = []
         for lesson_file in self.lessons_dir.rglob("*.md"):
-            if lesson_file.name == "README.md":
+            if lesson_file.name in NON_LESSON_FILES:
                 continue
 
             features = self.extract_features(lesson_file)
@@ -401,7 +422,7 @@ class LessonDiscovery:
         # Compare with all other lessons
         results = []
         for lesson_file in self.lessons_dir.rglob("*.md"):
-            if lesson_file.name == "README.md" or lesson_file == target_path:
+            if lesson_file.name in NON_LESSON_FILES or lesson_file == target_path:
                 continue
 
             compare_features = self.extract_features(lesson_file)
@@ -449,23 +470,30 @@ class LessonDiscovery:
             List of (lesson_a, lesson_b, similarity_score) tuples
         """
         duplicates = []
-        processed = set()
 
-        lesson_files = [
-            f for f in self.lessons_dir.rglob("*.md") if f.name != "README.md"
-        ]
+        # Feature extraction preserves alias categories, but duplicate discovery
+        # must not compare a symlink target with itself or repeat its matches.
+        lesson_files = []
+        seen_targets = set()
+        # Prefer the real file's name; sort aliases as a stable fallback when
+        # their target lies outside the scanned tree.
+        candidates = sorted(
+            self.lessons_dir.rglob("*.md"), key=lambda path: (path.is_symlink(), path)
+        )
+        for path in candidates:
+            if path.name in NON_LESSON_FILES:
+                continue
+            target = path.resolve()
+            if target in seen_targets:
+                continue
+            seen_targets.add(target)
+            lesson_files.append(path)
 
         for i, lesson_a in enumerate(lesson_files):
             features_a = self.extract_features(lesson_a)
 
             for lesson_b in lesson_files[i + 1 :]:
                 features_b = self.extract_features(lesson_b)
-
-                # Skip if already processed
-                pair = tuple(sorted([features_a.lesson_id, features_b.lesson_id]))
-                if pair in processed:
-                    continue
-                processed.add(pair)
 
                 # Compute similarity
                 text_similarity = self.compute_text_similarity(

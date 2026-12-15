@@ -26,8 +26,10 @@ Example script tool in Python, using `uv` script dependencies:
 import sys
 from rich import print
 
+
 def main():
     print("[bold green]Hello from a script tool![/bold green]")
+
 
 if __name__ == "__main__":
     main()
@@ -40,11 +42,11 @@ Requirements:
 4. Include basic documentation
 5. Handle errors gracefully
 
-### 2. Custom Tools
+### 2. Custom Tools (Plugins)
 
-For cases where you need deeper gptme integration (e.g., for attaching files/images), you can create a custom tool in [`tools/`](./tools).
+For cases where you need deeper gptme integration (e.g., for attaching files/images), create a plugin package in the [`plugins/`](./plugins) directory. Each plugin is a self-contained Python package that can register custom tools, hooks, or other extensions.
 
-See the [custom tools documentation](https://gptme.org/docs/custom_tool.html) for details.
+See the [custom tools documentation](https://gptme.org/docs/custom_tool.html) and existing examples in [`plugins/`](./plugins) for reference.
 
 ## Testing
 
@@ -52,6 +54,15 @@ Testing is encouraged but not required. If you want to add tests:
 
 1. Create a test file in the `tests/` directory
 2. Use pytest for testing Python tools
+
+The shared package CI matrix runs Python 3.11 and 3.12: the workspace lock
+requires >=3.11 even though many individual packages declare >=3.10. It
+passes setup-python's absolute executable to uv and checks
+`CI_EXPECTED_PYTHON` inside each pytest process. A version mismatch fails
+before collection, rather than giving a green job under the wrong label.
+Python 3.10 package support needs an isolated package environment (the
+`rag-lightweight` job is one example); the workspace matrix does not verify
+it. Package-specific Makefiles remain the test entry points.
 
 ## Pull Request Process
 
@@ -61,6 +72,11 @@ Testing is encouraged but not required. If you want to add tests:
 4. Submit a pull request
 
 We aim to review PRs within a few days.
+
+If the change requires an existing agent to *do* something after bumping the
+gptme-contrib submodule (new hook, env var, config key, migration), add an
+entry to [`CHANGELOG.md`](./CHANGELOG.md). Code-only fixes do not need an
+entry. See that file for action classes and the entry format.
 
 ## Code Style
 
@@ -80,8 +96,11 @@ easier testability.
 ```python
 import click
 
+
 @click.command()
-@click.option("--workspace", type=click.Path(path_type=Path), default=".", show_default=True)
+@click.option(
+    "--workspace", type=click.Path(path_type=Path), default=".", show_default=True
+)
 def main(workspace: Path) -> None:
     """Short description shown in --help."""
     ...

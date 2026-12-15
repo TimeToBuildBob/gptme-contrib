@@ -24,46 +24,164 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .cost import estimate_record_cost
 from .deliverables import (
     build_deliverable_detail,
+    classify_commit_ownership,
     looks_like_sha,
+    native_id_from_trajectory,
+    own_session_ids,
+    parse_commit_deliverable,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
-from .record import SessionRecord
-from .signals import extract_from_path
+from .failure_capture import capture_session_failure
+from .lesson_events import load_gptme_lesson_events, load_lesson_events
+from .record import (
+    KNOWN_REASONING_EFFORTS,
+    REASONING_PROFILES,
+    SessionRecord,
+    normalize_reasoning_effort,
+    trajectory_revision_for,
+)
+from .signals import extract_from_path, grade_signals, is_productive, reclassify_bookkeeping_commits
 from .smell import compute_smell_score
 from .store import SessionStore
+from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
 
 logger = logging.getLogger(__name__)
 
 
 def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
-    """Extract 7-12 char lowercase SHA strings from trajectory commit entries.
+    """Extract lowercase SHA strings from structured or legacy commit values.
 
     Trajectory commits are formatted as ``"commit message (abc1234)"`` by
     signals.py.  Returns a set of lowercase SHA strings for cross-validation
     against full 40-char SHAs from git-range attribution.
     """
-    shas: set[str] = set()
+    return {sha for entry in traj_deliverables if (sha := parse_commit_deliverable(entry)[0])}
+
+
+def _foreign_trailer_traj_deliverables(
+    traj_deliverables: list[str],
+    *,
+    session_id: str | None,
+    commit_trailers: Mapping[str, Sequence[str]] | None,
+    session_aliases: Sequence[str | None] = (),
+) -> set[str]:
+    """Trajectory commit entries whose Git-Session-Id names only other sessions.
+
+    A transcript can print another session's commit (a shared-checkout
+    rebase-replay, a serialized commit line from a sibling). An explicit
+    foreign trailer outranks having seen the SHA: the commit is that other
+    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
+    Untagged commits and commits without trailer data keep trajectory credit.
+    """
+    if not session_id or not commit_trailers:
+        return set()
+    own = own_session_ids(session_id, session_aliases)
+    foreign: set[str] = set()
     for entry in traj_deliverables:
-        if entry.endswith(")") and "(" in entry:
-            candidate = entry[entry.rfind("(") + 1 : -1]
-            if 7 <= len(candidate) <= 12 and all(
-                c in "0123456789abcdef" for c in candidate.lower()
-            ):
-                shas.add(candidate.lower())
-    return shas
+        for prefix in _extract_traj_sha_prefixes([entry]):
+            ids = {
+                str(v).strip().lower()
+                for full, values in commit_trailers.items()
+                if full.lower().startswith(prefix)
+                for v in values or []
+                if str(v).strip()
+            }
+            if ids and not (own & ids):
+                foreign.add(entry)
+    return foreign
+
+
+_SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
+
+
+def _commit_in_repo(repo: str, sha: str) -> bool:
+    """True if ``sha`` names a commit object in the git repo at ``repo``."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _placeholders_superseded_by_trailers(
+    traj_deliverables: Sequence[str],
+    traj_details: Sequence[Any],
+    recovered_shas: Sequence[str],
+) -> list[str]:
+    """SHA-less truncated-commit placeholders that recovered SHAs stand in for.
+
+    A commit piped through ``| tail`` leaves the extractor a
+    ``(commit output truncated) [id]`` placeholder; the caller's
+    Git-Session-Id trailer then recovers that same commit's real SHA. Keeping
+    both lists one commit twice and grades it twice. Each recovered SHA
+    retires at most one placeholder, oldest first, and only one whose
+    recorded repo actually contains that SHA as a commit. A placeholder from
+    another repo (e.g. a submodule commit next to a workspace commit whose
+    output was suppressed) or with no recorded repo is kept: an undercount is
+    worse than a duplicate.
+    """
+    placeholders = [
+        d
+        for d in traj_deliverables
+        if isinstance(d, str) and d.startswith(_SHALESS_PLACEHOLDER_PREFIX)
+    ]
+    if not placeholders or not recovered_shas:
+        return []
+    repo_by_value: dict[str, str] = {}
+    for raw in traj_details:
+        if not isinstance(raw, dict):
+            continue
+        value = raw.get("value")
+        evidence = raw.get("evidence")
+        repo = evidence.get("repo") if isinstance(evidence, dict) else None
+        if value in placeholders and isinstance(repo, str) and repo:
+            repo_by_value.setdefault(value, repo)
+    unused = list(recovered_shas)
+    retired: list[str] = []
+    for placeholder in placeholders:
+        repo = repo_by_value.get(placeholder)
+        if not repo:
+            continue
+        match = next((sha for sha in unused if _commit_in_repo(repo, sha)), None)
+        if match is not None:
+            unused.remove(match)
+            retired.append(placeholder)
+    return retired
 
 
 def _caller_sha_in_traj(sha: str, traj_sha_prefixes: set[str]) -> bool:
     """Return True if a full 40-char SHA from the caller appears in trajectory commits."""
     sha_lower = sha.lower().strip()
     return any(sha_lower.startswith(prefix) for prefix in traj_sha_prefixes)
+
+
+def _trailer_ids_for(
+    sha: str, commit_trailers: Mapping[str, Sequence[str]] | None
+) -> list[str] | None:
+    """Look up Git-Session-Id trailers for a caller SHA (full or lowercase)."""
+    if not commit_trailers:
+        return None
+    raw = commit_trailers.get(sha)
+    if raw is None:
+        raw = commit_trailers.get(sha.lower())
+    if raw is None:
+        return None
+    return [str(v) for v in raw]
 
 
 def _build_caller_deliverable_details(
@@ -139,6 +257,36 @@ def _trajectory_duration_reliable(
     return traj_span >= min_coverage * duration_seconds
 
 
+#: Minimum trajectory-derived duration (seconds) for a trajectory that parsed
+#: zero tool calls to be treated as "the extractor doesn't recognize this tool
+#: shape" rather than a genuinely trivial/instant session.
+_FORMAT_BLIND_MIN_DURATION_S = 30
+
+
+def _trajectory_format_blind(signals: dict[str, Any] | None) -> bool:
+    """Whether a trajectory ran for real but the extractor doesn't recognize
+    its tool-call shape, as opposed to a genuine no-op.
+
+    Codex has changed its tool-call encoding several times (function_call /
+    exec_command -> write_stdin piping -> custom_tool_call / exec, observed
+    2026-07). Duration-coverage alone (:func:`_trajectory_duration_reliable`)
+    does not catch this: an unrecognized shape still yields message
+    timestamps spanning the full session, just with an empty ``tool_calls``
+    dict. Left unguarded, a trajectory in this state is trusted as an
+    authoritative noop, silently dropping real caller-supplied git-range
+    deliverables and contaminating the model-selection bandit (2026-07-10..15
+    gpt-5.6-sol / gpt-5.6-terra false-noop cluster).
+
+    Only fires when the signals dict explicitly contains a ``tool_calls`` key
+    that is empty — a *missing* key (e.g. in hand-built test fixtures that
+    don't model this field) is not treated as evidence of format blindness.
+    """
+    if not signals or "tool_calls" not in signals or signals.get("tool_calls"):
+        return False
+    traj_span = signals.get("session_duration_s")
+    return isinstance(traj_span, (int, float)) and traj_span >= _FORMAT_BLIND_MIN_DURATION_S
+
+
 #: Default path for grading weights config (Phase 3 multivariate grading).
 _GRADING_WEIGHTS_PATH = (
     Path(__file__).resolve().parent.parent.parent.parent.parent.parent
@@ -185,6 +333,29 @@ VALID_CONTEXT_TIERS: frozenset[str] = frozenset({"standard", "extended", "large"
 #: can use a single source of truth for ``click.Choice``.
 VALID_AB_GROUPS: frozenset[str] = frozenset({"treatment", "control"})
 
+#: Valid values for the ``reasoning_profile`` parameter (semantic intent:
+#: routine / default / deep).  Re-exported from ``record`` for ``click.Choice``.
+VALID_REASONING_PROFILES: frozenset[str] = REASONING_PROFILES
+
+
+def check_reasoning_effort(harness: str, effort: str | None) -> str | None:
+    """Return a warning when ``effort`` is not a documented value for ``harness``.
+
+    Never raises: ``reasoning_effort`` is free-form by design so that a new
+    backend level (or a typo) can never cost us the whole session record —
+    that silent-drop failure is exactly what left ``weekly-review`` with zero
+    records when ``--reasoning-profile`` was rejected by click.
+    """
+    if effort is None:
+        return None
+    known = KNOWN_REASONING_EFFORTS.get(harness)
+    if known is None or effort in known:
+        return None
+    return (
+        f"reasoning_effort {effort!r} is not a documented level for harness {harness!r} "
+        f"(known: {', '.join(sorted(known))}); storing as-is"
+    )
+
 
 @dataclass
 class PostSessionResult:
@@ -196,8 +367,8 @@ class PostSessionResult:
                                ``None`` if no trajectory was available.
         signals:               Raw signal dict from :func:`~gptme_sessions.signals.extract_from_path`,
                                or ``None`` if no trajectory was available.
-        token_count:           Total token count from the trajectory (CC format only),
-                               or ``None`` if not available.
+        token_count:           Total token count from the trajectory, or ``None`` if
+                               not available.
         input_tokens:          Input tokens from usage breakdown, or ``None`` if not present.
         output_tokens:         Output tokens from usage breakdown, or ``None`` if not present.
         cache_creation_tokens: Cache-write tokens, or ``None`` if not present.
@@ -209,6 +380,18 @@ class PostSessionResult:
         first_turn_bytes:      All messages before first assistant message (UTF-8 bytes).
         context_peak_bytes:    Max per-turn context bytes before assistant.
         session_total_bytes:   Total bytes of all message content.
+        provider:              Raw inference provider reported by the trajectory.
+        stop_reason:           Harness-native final assistant stop reason.
+        cost_usd:              Harness-reported USD-equivalent cost, else a
+                               token-based estimate from gptme-usage when tokens
+                               exist. For subscription providers this may be
+                               nominal rather than billed spend.
+        reasoning_effort:      Backend-native reasoning effort (lowercase), from the
+                               caller or the trajectory.
+        reasoning_profile:     Semantic reasoning profile requested by the caller.
+        reasoning_tokens:      Summed thinking/reasoning output tokens, when exposed.
+        served_model:          Model the provider reported serving, when the
+                               trajectory recorded it (``model`` is the requested one).
     """
 
     record: SessionRecord
@@ -226,6 +409,14 @@ class PostSessionResult:
     first_turn_bytes: int | None = None
     context_peak_bytes: int | None = None
     session_total_bytes: int | None = None
+    # Keep additive result metadata at the tail for positional compatibility.
+    provider: str | None = None
+    stop_reason: str | None = None
+    cost_usd: float | None = None
+    reasoning_effort: str | None = None
+    reasoning_profile: str | None = None
+    reasoning_tokens: int | None = None
+    served_model: str | None = None
 
 
 def post_session(
@@ -238,6 +429,11 @@ def post_session(
     tier_version: str | None = None,
     run_type: str | None = None,
     trigger: str | None = None,
+    parent_session_id: str | None = None,
+    dispatch_kind: str | None = None,
+    dispatch_id: str | None = None,
+    dispatch_cause: dict[str, Any] | None = None,
+    selector_decision_id: str | None = None,
     category: str | None = None,
     recommended_category: str | None = None,
     selector_mode: str | None = None,
@@ -248,8 +444,20 @@ def post_session(
     start_commit: str | None = None,
     end_commit: str | None = None,
     deliverables: list[str] | None = None,
+    repo_commits: Mapping[str, Sequence[str]] | None = None,
     journal_path: str | None = None,
     session_id: str | None = None,
+    session_label: str | None = None,
+    harness_session_id: str | None = None,
+    harness_stderr_path: Path | None = None,
+    failure_reason: str | None = None,
+    error: str | None = None,
+    commit_trailers: Mapping[str, Sequence[str]] | None = None,
+    reasoning_profile: str | None = None,
+    reasoning_effort: str | None = None,
+    commit_files: Mapping[str, Sequence[str]] | None = None,
+    bookkeeping_path_prefixes: Sequence[str] = (),
+    git_summary: Mapping[str, Any] | None = None,
 ) -> PostSessionResult:
     """Record a completed agent session and extract trajectory signals.
 
@@ -268,6 +476,45 @@ def post_session(
         A/B group assignment for this session (e.g. ``"treatment"`` or ``"control"``).
     tier_version:
         Version of the context tier configuration used for this session.
+    reasoning_profile:
+        Semantic reasoning profile the caller requested for this session —
+        one of ``"routine"``, ``"default"``, ``"deep"`` (see
+        ``VALID_REASONING_PROFILES``).  Invalid values raise ``ValueError``.
+    reasoning_effort:
+        Backend-native reasoning effort the harness actually ran with
+        (``"low"``/``"high"``/``"xhigh"``/``"ultra"``/...).  Stored lowercase.
+        Unknown values are accepted with a warning — never rejected.  When
+        omitted, filled from the trajectory (Claude Code ``effort``, Codex
+        ``reasoning_effort``, gptme ``metadata.reasoning_effort``).
+    parent_session_id:
+        ``session_id`` of the session that spawned this one.  Defaults to the
+        ``AGENT_PARENT_SESSION_ID`` environment variable (legacy alias:
+        ``BOB_PARENT_SESSION_ID``) so spawners only have to export it once.
+        Ignored when it equals this session's own id.
+    dispatch_kind:
+        How this session was spawned — one of
+        :data:`~gptme_sessions.record.DISPATCH_KINDS`.  Defaults to the
+        ``AGENT_DISPATCH_KIND`` environment variable (legacy alias:
+        ``BOB_DISPATCH_KIND``).
+    dispatch_id:
+        Run-id of the dispatcher when the dispatcher is not itself a recorded
+        session (e.g. an autonomous-fanout run, a spawn-workers run, or a
+        project-monitoring slot unit name).  Complements ``parent_session_id``;
+        use for dispatcher-run→child joins.  Defaults to the harness-neutral
+        ``AGENT_DISPATCH_ID`` environment variable (legacy alias:
+        ``BOB_DISPATCH_ID``), falling back to ``PM_DISPATCH_ID`` for the
+        project-monitoring path.
+    selector_decision_id:
+        Id of the harness-selector decision row that chose this session's
+        route.  Defaults to the ``AGENT_SELECTOR_DECISION_ID`` environment
+        variable (legacy alias: ``BOB_SELECTOR_DECISION_ID``).
+    dispatch_cause:
+        Launcher-captured cause object, with caller-defined ``kind``/``id``
+        and optional ``parent_session_id``, ``task``, ``pr``, or other metadata.
+        When omitted, read JSON from ``AGENT_DISPATCH_CAUSE`` (legacy alias:
+        ``BOB_DISPATCH_CAUSE``). Malformed JSON and
+        non-object values are ignored. An explicit object, including an empty
+        one, takes precedence. This does not change the lineage fields above.
     run_type:
         Pipeline / trigger name (e.g. ``"autonomous"``, ``"monitoring"``).
         Kept for backward compatibility; prefer ``trigger`` going forward.
@@ -314,12 +561,59 @@ def post_session(
         When a trajectory is available, it is authoritative: caller-supplied
         SHAs are validated against trajectory SHAs; file-path-only trajectory
         items cannot validate caller SHAs, so both sets are kept.
+    repo_commits:
+        Caller-verified trailer-first discoveries, keyed by repository slug.
+        Every SHA must have a Git-Session-Id matching this session. These are
+        independent of workspace range SHAs and retain ``repo`` in commit
+        details. Missing/unavailable discovery should be omitted, not guessed.
     journal_path:
         Path to the journal entry written during the session, if any.
         When ``None`` and a trajectory is available, auto-detected from
         the first ``/journal/`` write in the trajectory signals.
     session_id:
-        Override the auto-generated session ID.
+        Override the auto-generated session ID. Launchers should supply their
+        immutable full run ID, not a reusable display label.
+    session_label:
+        Optional compact label for human display. It is not used for record
+        lookup, mutation, or commit-trailer ownership; those use session_id.
+    commit_trailers:
+        Optional map of caller commit SHA → ``Git-Session-Id`` trailer values.
+        Used to distinguish session-trailer-owned SHAs from untagged/ambiguous
+        shared-range commits when a bound trajectory has file edits but no
+        commit SHA. Missing entries are treated as untagged (ambiguous).
+    commit_files:
+        Optional map of caller commit SHA -> repo-relative paths it touched.
+        Only used together with ``bookkeeping_path_prefixes``.
+    bookkeeping_path_prefixes:
+        Repo-relative path prefixes (e.g. ``("journal/", "tasks/")``) whose
+        changes are bookkeeping, not deliverables. For grading, a commit whose
+        known files (from ``commit_files``) all fall under these prefixes
+        counts as file writes instead of a git commit. This applies to
+        trajectory-detected commits (matched by SHA prefix) and to
+        trailer-owned commits the extractor missed. Commits without file info
+        are unchanged. The default (empty) keeps grading unchanged. The count
+        of reclassified commits is recorded in
+        ``record.grade_reasons["productivity"]``.
+        Grading only: ``result.signals`` stays the original trajectory
+        signals. Reclassification does not rewrite extractor output.
+    harness_session_id:
+        Harness-native session id used by the ``match-lessons`` hook to name its
+        per-session events file (for Claude Code, the transcript UUID). Used to
+        ingest ``lesson_events``. Defaults to ``$CC_SESSION_ID``, which the
+        autonomous runner exports before launching the harness.
+    harness_stderr_path:
+        Optional path to a harness stderr log (e.g. gptme ``2>>`` capture from
+        ``run.sh``). Used with the trajectory to populate ``failure_reason`` and
+        ``error`` when ``exit_code`` is non-zero.
+    failure_reason:
+        Optional override for the coarse failure class. When ``None`` and the
+        session failed, computed automatically.
+    error:
+        Optional override for error detail text. When ``None`` and the session
+        failed, extracted from ``harness_stderr_path`` / trajectory.
+    git_summary:
+        Bounded Git output summary computed by a caller that owns commit
+        attribution. Global shared-worktree dirt is discarded by the record.
 
     Returns
     -------
@@ -348,6 +642,10 @@ def post_session(
          (recording ``"noop"`` would unfairly penalize the backend's bandit
          weight for a session whose real work can't be observed).
     """
+    if not isinstance(harness, str):
+        raise TypeError("harness must be a str")
+    if model is not None and not isinstance(model, str):
+        raise TypeError("model must be a str or None")
     if context_tier is not None and context_tier not in VALID_CONTEXT_TIERS:
         raise ValueError(
             f"Invalid context_tier {context_tier!r}. Expected one of {sorted(VALID_CONTEXT_TIERS)}"
@@ -356,9 +654,24 @@ def post_session(
         raise ValueError(
             f"Invalid ab_group {ab_group!r}. Expected one of {sorted(VALID_AB_GROUPS)}"
         )
+    if reasoning_profile is not None and reasoning_profile not in VALID_REASONING_PROFILES:
+        raise ValueError(
+            f"Invalid reasoning_profile {reasoning_profile!r}. "
+            f"Expected one of {sorted(VALID_REASONING_PROFILES)}"
+        )
+    reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    _effort_warning = check_reasoning_effort(harness, reasoning_effort)
+    if _effort_warning:
+        logger.warning(_effort_warning)
+    reasoning_tokens: int | None = None
 
     grade: float | None = None
     signals: dict[str, Any] | None = None
+    provider: str | None = None
+    stop_reason: str | None = None
+    cost_usd: float | None = None
+    served_model: str | None = None
+    served_models: list[str] | None = None
     token_count: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -372,16 +685,81 @@ def post_session(
     context_peak_bytes: int | None = None
     session_total_bytes: int | None = None
     traj_productive: bool | None = None
+    summarizer_fired: bool | None = None
+    ttft_ms_avg: float | None = None
+    ttft_ms_p50: float | None = None
+    gen_ms_total: float | None = None
+    tool_ms_total: float | None = None
+    subagent_summary: dict[str, Any] | None = None
+    wake_summary: dict[str, Any] | None = None
+    trajectory_revision: str | None = None
+
+    # Bind evidence to the harness-native UUID, never the outer run UUID.
+    cc_session_uuid = (
+        (harness_session_id or os.environ.get("CC_SESSION_ID"))
+        if harness == "claude-code"
+        else None
+    )
+    trajectory_rejection = None
+    if harness == "claude-code" and trajectory_path is not None and trajectory_path.is_file():
+        try:
+            validate_claude_trajectory(trajectory_path, cc_session_uuid)
+        except TrajectoryIdentityError as exc:
+            trajectory_rejection = exc.evidence
+            logger.warning("Rejecting foreign trajectory %s: %s", trajectory_path, exc)
+            trajectory_path = None
 
     # --- Extract signals from trajectory ---
     if trajectory_path is not None and trajectory_path.is_file():
         try:
             result = extract_from_path(trajectory_path)
             signals = result
+            # Stamp after a successful extract so later syncs can skip
+            # unchanged files. Same contract as gptme-sessions sync.
+            trajectory_revision = trajectory_revision_for(trajectory_path)
             grade = result.get("grade")
             traj_productive = result.get("productive")
             usage = result.get("usage")
+            # Per-step phase timings (gptme sessions only, gptme/gptme#3436).
+            _traj_timings = result.get("timings")
+            if _traj_timings:
+                ttft_ms_avg = _traj_timings.get("ttft_ms_avg")
+                ttft_ms_p50 = _traj_timings.get("ttft_ms_p50")
+                gen_ms_total = _traj_timings.get("gen_ms_total")
+                tool_ms_total = _traj_timings.get("tool_ms_total")
+            # Subagent practice summary (count/depth/concurrency/classifier +
+            # spared-context signals). Always present on a successful extract
+            # (empty_summary() on the no-children/error path), so a plain dict
+            # check is enough — no "truthy" guard that would drop an
+            # all-zeros-but-real summary.
+            _subagent_summary = result.get("subagent_summary")
+            if isinstance(_subagent_summary, dict):
+                subagent_summary = _subagent_summary
+            if isinstance(result.get("wake_summary"), dict):
+                wake_summary = result["wake_summary"]
             if usage:
+                _provider = usage.get("provider")
+                _stop_reason = usage.get("stop_reason")
+                _cost = usage.get("cost")
+                if isinstance(_provider, str) and _provider:
+                    provider = _provider
+                _served = usage.get("served_model")
+                if isinstance(_served, str) and _served:
+                    served_model = _served
+                _served_all = usage.get("served_models")
+                if isinstance(_served_all, list) and len(_served_all) > 1:
+                    served_models = [str(m) for m in _served_all]
+                if isinstance(_stop_reason, str) and _stop_reason:
+                    stop_reason = _stop_reason
+                if not isinstance(_cost, bool) and isinstance(_cost, (int, float)):
+                    cost_usd = float(_cost)
+                # Reasoning telemetry: caller-supplied effort wins; otherwise
+                # take what the harness recorded in the trajectory.
+                if reasoning_effort is None:
+                    reasoning_effort = normalize_reasoning_effort(usage.get("reasoning_effort"))
+                _reasoning_tokens = usage.get("reasoning_tokens")
+                if not isinstance(_reasoning_tokens, bool) and isinstance(_reasoning_tokens, int):
+                    reasoning_tokens = _reasoning_tokens
                 _in = usage.get("input_tokens")
                 _out = usage.get("output_tokens")
                 _cc = usage.get("cache_creation_tokens")
@@ -425,6 +803,14 @@ def post_session(
             if traj_model:
                 model = traj_model
 
+        # Detect whether the tool-output summarizer fired.  Only gptme-format
+        # trajectories populate this field (the trimmer plugin runs on gptme
+        # sessions only); CC/Codex/Copilot leave it absent.
+        if signals is not None:
+            sf = signals.get("summarizer_fired")
+            if sf is not None:
+                summarizer_fired = bool(sf)
+
     # Whether the assigned trajectory plausibly covers the whole session. A
     # trajectory spanning far less wall-clock than the caller's duration is
     # likely truncated or misattributed (two concurrent same-backend sessions
@@ -432,81 +818,318 @@ def post_session(
     # real git-range deliverables and record a false noop.
     trajectory_reliable = _trajectory_duration_reliable(signals, duration_seconds)
 
+    # Trailer keys reach us from git output and caller payloads in either case;
+    # normalize once so a mixed-case key cannot hide a foreign trailer (which
+    # would let a sibling's commit keep credit) or a discovered one.
+    if commit_trailers:
+        commit_trailers = {
+            str(key).strip().lower(): values for key, values in commit_trailers.items()
+        }
+
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
     # (caller-supplied via start_commit..HEAD) pick up commits from concurrent
     # sessions on the same branch — using them as-is causes cross-session
     # attribution inflation.
     #
+    # The commit hook writes the harness-native id when no agent id was mapped
+    # (interactive sessions, a launcher mapping not yet written): own it too.
+    # Only ids bound to this session: the explicit harness_session_id and the
+    # id its own transcript is named by. Never the CC_SESSION_ID env default,
+    # which a nested session inherits from its launcher, and never a
+    # transcript that identity validation rejected.
+    own_aliases = (
+        harness_session_id,
+        None if trajectory_rejection else native_id_from_trajectory(trajectory_path),
+    )
     # Capture caller-supplied deliverables *before* any merge so the outcome
     # override below (no-trajectory fallback) sees only pre-trajectory items.
     caller_deliverables: list[str] = list(deliverables) if deliverables else []
+    # Reject known foreign caller SHAs before *every* resolution path, including
+    # empty/unreliable/missing-trajectory fallbacks. Filtering scraped commits
+    # alone can empty the trajectory and restore the same SHA via the fallback.
+    caller_deliverables = [
+        d
+        for d in caller_deliverables
+        if not (
+            session_id
+            and looks_like_sha(d)
+            and classify_commit_ownership(
+                d,
+                session_id=session_id,
+                session_aliases=own_aliases,
+                trailer_ids=_trailer_ids_for(d, commit_trailers),
+            )
+            == "explicitly_foreign"
+        )
+    ]
+    deliverables = caller_deliverables
+
+    # Second-layer guard: a trajectory can look duration-reliable (it spans
+    # the right wall-clock) yet still be unusable if the extractor doesn't
+    # recognize the tool-call shape it used (see _trajectory_format_blind).
+    # Only downgrade when the caller has evidence to fall back on — otherwise
+    # this is indistinguishable from a genuine noop and the existing
+    # unreliable-trajectory-with-no-deliverables path already records
+    # "unknown" rather than penalizing the backend. Known foreign commits
+    # were removed above and cannot serve as fallback evidence.
+    _format_blind = False
+    if trajectory_reliable and caller_deliverables and _trajectory_format_blind(signals):
+        trajectory_reliable = False
+        _format_blind = True
+        logger.warning(
+            "Trajectory reports zero tool calls over %ss — extractor may not "
+            "support this trajectory format; trusting caller deliverables",
+            signals.get("session_duration_s") if signals else None,
+        )
+
+    # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
+    # Repository identity is retained explicitly, never inferred from SHA alone.
+    discovered_repos: dict[str, str] = {}
+    for repo, shas in (repo_commits or {}).items():
+        if not session_id or not isinstance(repo, str) or not repo:
+            continue
+        for sha in shas:
+            if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
+                discovered_repos.setdefault(sha.lower(), repo)
+    if discovered_repos and session_id:
+        # An explicit contradictory trailer is stronger than caller discovery.
+        discovered_repos = {
+            sha: repo
+            for sha, repo in discovered_repos.items()
+            if classify_commit_ownership(
+                sha,
+                session_id=session_id,
+                trailer_ids=_trailer_ids_for(sha, commit_trailers),
+                session_aliases=own_aliases,
+            )
+            != "explicitly_foreign"
+        }
+        commit_trailers = dict(commit_trailers or {})
+        commit_trailers.update({sha: [session_id] for sha in discovered_repos})
+        deliverables = list(dict.fromkeys([*(deliverables or []), *discovered_repos]))
+        caller_deliverables = list(dict.fromkeys([*caller_deliverables, *discovered_repos]))
+
     traj_deliverables = signals.get("deliverables", []) if signals else []
     traj_deliverable_details = signals.get("deliverable_details", []) if signals else []
+    # Set when a foreign-trailer exclusion changed what the reward may credit;
+    # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
+    signals_after_exclusion: dict[str, Any] | None = None
+    foreign_traj = _foreign_trailer_traj_deliverables(
+        traj_deliverables,
+        session_id=session_id,
+        commit_trailers=commit_trailers,
+        session_aliases=own_aliases,
+    )
+    if foreign_traj:
+        logger.warning(
+            "Dropping %d trajectory commit(s) whose Git-Session-Id names another session: %s",
+            len(foreign_traj),
+            sorted(foreign_traj)[:5],
+        )
+        traj_deliverables = [d for d in traj_deliverables if d not in foreign_traj]
+        traj_deliverable_details = [
+            d
+            for d in traj_deliverable_details
+            if not (isinstance(d, dict) and d.get("value") in foreign_traj)
+        ]
+        # Ownership exclusion must reach the reward, not just its display list.
+        # Grade against a copy: PostSessionResult.signals is documented as the
+        # raw extractor dict, so the exclusion cannot be written back into it.
+        if signals is not None:
+            excluded_signals = dict(signals)
+            excluded_signals["git_commits"] = [
+                value for value in signals.get("git_commits", []) if value not in foreign_traj
+            ]
+            excluded_signals["deliverables"] = traj_deliverables
+            excluded_signals["deliverable_details"] = traj_deliverable_details
+            traj_productive = is_productive(excluded_signals)
+            excluded_signals["productive"] = traj_productive
+            grade = round(
+                grade_signals(excluded_signals, category=signals.get("inferred_category")), 4
+            )
+            signals_after_exclusion = excluded_signals
     extra_deliverable_details: list[dict[str, Any]] = []
+    # Caller SHAs whose Git-Session-Id trailer proves this session made them
+    # but which the trajectory extractor did not see (e.g. commit output piped
+    # through ``| tail``). Git ownership is ground truth, so these count toward
+    # the grade and the outcome, not just the deliverables list.
+    trailer_owned_missed: list[str] = []
 
     if not deliverables:
         # No caller deliverables: use trajectory exclusively.
         deliverables = traj_deliverables
     elif signals is not None:
-        # Trajectory was available — it is authoritative, but only for
-        # deliverables it can actually validate.  File paths in trajectory
-        # deliverables have no SHA to cross-check, so caller SHAs pass through.
-        if traj_deliverables:
+        # Trajectory was available — it is authoritative. File-only
+        # trajectories cannot validate caller SHAs, so untagged shared-range
+        # commits are ambiguous and dropped unless a Git-Session-Id trailer
+        # proves ownership.
+        # Removing foreign evidence must not turn an authoritative trajectory
+        # into an empty-trajectory fallback that trusts unobserved caller SHAs.
+        if traj_deliverables or foreign_traj:
             traj_sha_prefixes = _extract_traj_sha_prefixes(traj_deliverables)
             if traj_sha_prefixes:
                 # Trajectory has commit SHAs — validate caller SHAs against them
                 # and preserve non-SHA caller deliverables like PR URLs or files.
+                # Trailer-owned SHAs the extractor missed are still session-owned.
                 validated_shas = [
                     d
                     for d in caller_deliverables
                     if looks_like_sha(d) and _caller_sha_in_traj(d, traj_sha_prefixes)
                 ]
-                unvalidated_shas = [
-                    d for d in caller_deliverables if looks_like_sha(d) and d not in validated_shas
-                ]
+                trailer_owned_shas: list[str] = []
+                dropped_shas: list[str] = []
+                for d in caller_deliverables:
+                    if not looks_like_sha(d) or d in validated_shas:
+                        continue
+                    verdict = classify_commit_ownership(
+                        d,
+                        session_id=session_id,
+                        session_aliases=own_aliases,
+                        trailer_ids=_trailer_ids_for(d, commit_trailers),
+                        traj_sha_prefixes=traj_sha_prefixes,
+                    )
+                    if verdict == "session_trailer_owned":
+                        trailer_owned_shas.append(d)
+                    else:
+                        dropped_shas.append(d)
+                trailer_owned_missed.extend(trailer_owned_shas)
                 passthrough_non_sha = [d for d in caller_deliverables if not looks_like_sha(d)]
-                if unvalidated_shas:
+                if dropped_shas:
                     logger.warning(
                         "Dropping %d git-range commit(s) absent from trajectory "
                         "(likely from a concurrent session): %s",
-                        len(unvalidated_shas),
-                        unvalidated_shas[:5],
+                        len(dropped_shas),
+                        dropped_shas[:5],
                     )
                 deliverables = list(
-                    dict.fromkeys(traj_deliverables + validated_shas + passthrough_non_sha)
+                    dict.fromkeys(
+                        traj_deliverables
+                        + validated_shas
+                        + trailer_owned_shas
+                        + passthrough_non_sha
+                    )
                 )
-                extra_deliverable_details = _build_caller_deliverable_details(
-                    validated_shas,
-                    provenance_class="session_committed",
-                    evidence={"source": "caller", "validation": "trajectory_sha_prefix"},
-                ) + _build_caller_deliverable_details(
-                    passthrough_non_sha,
-                    provenance_class="fallback_observed",
-                    evidence={"source": "caller", "reason": "non_sha_passthrough"},
+                extra_deliverable_details = (
+                    _build_caller_deliverable_details(
+                        validated_shas,
+                        provenance_class="session_committed",
+                        evidence={"source": "caller", "validation": "trajectory_sha_prefix"},
+                    )
+                    + _build_caller_deliverable_details(
+                        trailer_owned_shas,
+                        provenance_class="session_trailer_owned",
+                        evidence={"source": "caller", "validation": "git_session_id_trailer"},
+                    )
+                    + _build_caller_deliverable_details(
+                        passthrough_non_sha,
+                        provenance_class="fallback_observed",
+                        evidence={"source": "caller", "reason": "non_sha_passthrough"},
+                    )
                 )
             else:
-                # Trajectory has no SHAs (file paths only) — can't validate
-                # caller SHAs.  Keep both sets, caller items first to preserve
-                # the pre-existing deliverable ordering convention.
-                deliverables = list(dict.fromkeys(caller_deliverables + traj_deliverables))
-                extra_deliverable_details = _build_caller_deliverable_details(
-                    caller_deliverables,
-                    provenance_class="fallback_observed",
-                    evidence={"source": "caller", "reason": "trajectory_has_no_sha"},
-                )
+                # Trajectory has no surviving commit SHA. Untagged caller
+                # SHAs from a shared git range are ambiguous, not owned
+                # (ErikBjare/bob session 73be). Keep trajectory files and only
+                # those caller SHAs whose Git-Session-Id trailer matches.
+                kept_caller: list[str] = []
+                extra_deliverable_details = []
+                dropped_ambiguous: list[str] = []
+                dropped_foreign: list[str] = []
+                for item in caller_deliverables:
+                    if looks_like_sha(item):
+                        verdict = classify_commit_ownership(
+                            item,
+                            session_id=session_id,
+                            session_aliases=own_aliases,
+                            trailer_ids=_trailer_ids_for(item, commit_trailers),
+                        )
+                        if verdict == "session_trailer_owned":
+                            kept_caller.append(item)
+                            trailer_owned_missed.append(item)
+                            extra_deliverable_details.extend(
+                                _build_caller_deliverable_details(
+                                    [item],
+                                    provenance_class="session_trailer_owned",
+                                    evidence={
+                                        "source": "caller",
+                                        "validation": "git_session_id_trailer",
+                                    },
+                                )
+                            )
+                        elif verdict == "explicitly_foreign":
+                            dropped_foreign.append(item)
+                        else:
+                            dropped_ambiguous.append(item)
+                    else:
+                        kept_caller.append(item)
+                        extra_deliverable_details.extend(
+                            _build_caller_deliverable_details(
+                                [item],
+                                provenance_class="fallback_observed",
+                                evidence={"source": "caller", "reason": "non_sha_passthrough"},
+                            )
+                        )
+                if dropped_ambiguous or dropped_foreign:
+                    logger.warning(
+                        "Dropping %d ambiguous and %d foreign git-range commit(s); "
+                        "trajectory has no surviving commit SHA: %s",
+                        len(dropped_ambiguous),
+                        len(dropped_foreign),
+                        (dropped_ambiguous + dropped_foreign)[:5],
+                    )
+                deliverables = list(dict.fromkeys(kept_caller + traj_deliverables))
         else:
             # Trajectory ran but found no deliverables.
             if traj_productive is False and trajectory_reliable:
-                # Trajectory explicitly says this was noop — caller SHAs are
-                # from concurrent sessions.
-                if caller_deliverables:
-                    logger.warning(
-                        "Dropping %d git-range commit(s): trajectory determined "
-                        "noop with no deliverables (SHAs from concurrent session)",
-                        len(caller_deliverables),
-                    )
-                deliverables = []
+                # Trajectory explicitly says this was noop. Untagged caller SHAs
+                # are treated as concurrent-session commits, but a SHA whose
+                # Git-Session-Id trailer matches this session is owned no
+                # matter what the extractor saw.
+                for item in caller_deliverables:
+                    if looks_like_sha(item) and (
+                        classify_commit_ownership(
+                            item,
+                            session_id=session_id,
+                            session_aliases=own_aliases,
+                            trailer_ids=_trailer_ids_for(item, commit_trailers),
+                        )
+                        == "session_trailer_owned"
+                    ):
+                        trailer_owned_missed.append(item)
+                caller_deliverables_unowned = [
+                    d for d in caller_deliverables if d not in trailer_owned_missed
+                ]
+                if caller_deliverables_unowned:
+                    _traj_tool_calls = (signals or {}).get("tool_calls") or {}
+                    if _traj_tool_calls:
+                        # Extractor recognized the format (non-empty tool_calls) but
+                        # found no commits/writes. This is the "no-deliverables-with-commits"
+                        # pattern: trajectory tool-call shape is known yet deliverables are
+                        # empty while caller has git-range evidence. Sustained occurrences
+                        # (especially with positive judge scores) indicate an extraction gap
+                        # for a new or changed tool-call shape — check for new Codex shapes.
+                        logger.warning(
+                            "no-deliverables-with-commits: trajectory recognized %d tool "
+                            "call type(s) (%s) but found no deliverables; dropping %d "
+                            "caller commit(s) as concurrent-session SHAs. Sustained "
+                            "recurrence suggests a signal-extraction gap.",
+                            len(_traj_tool_calls),
+                            ", ".join(sorted(_traj_tool_calls)[:5]),
+                            len(caller_deliverables_unowned),
+                        )
+                    else:
+                        logger.warning(
+                            "Dropping %d git-range commit(s): trajectory determined "
+                            "noop with no deliverables (SHAs from concurrent session)",
+                            len(caller_deliverables_unowned),
+                        )
+                deliverables = list(trailer_owned_missed)
+                extra_deliverable_details = _build_caller_deliverable_details(
+                    trailer_owned_missed,
+                    provenance_class="session_trailer_owned",
+                    evidence={"source": "caller", "validation": "git_session_id_trailer"},
+                )
             else:
                 # Either the trajectory didn't rule out work, or it is
                 # unreliable (covers far less wall-clock than the session ran,
@@ -522,10 +1145,20 @@ def post_session(
                         len(caller_deliverables),
                     )
                 deliverables = list(dict.fromkeys(caller_deliverables))
+                # A discovered commit is trailer-verified by construction (the
+                # caller matched this session's Git-Session-Id), so it earns
+                # trailer-owned credit on this fallback path too, not only
+                # fallback_observed credit.
+                discovered_here = [item for item in deliverables if item in discovered_repos]
+                trailer_owned_missed.extend(discovered_here)
                 extra_deliverable_details = _build_caller_deliverable_details(
-                    caller_deliverables,
+                    [item for item in deliverables if item not in discovered_repos],
                     provenance_class="fallback_observed",
                     evidence={"source": "caller", "reason": reason},
+                ) + _build_caller_deliverable_details(
+                    discovered_here,
+                    provenance_class="session_trailer_owned",
+                    evidence={"source": "caller", "validation": "git_session_id_trailer"},
                 )
     # else: no trajectory (signals is None) — keep caller git-range as fallback.
     elif caller_deliverables:
@@ -535,13 +1168,85 @@ def post_session(
             evidence={"source": "caller", "reason": "no_trajectory"},
         )
 
+    trailer_owned_missed = list(dict.fromkeys(trailer_owned_missed))
+    retired_placeholders = _placeholders_superseded_by_trailers(
+        traj_deliverables if isinstance(traj_deliverables, list) else [],
+        traj_deliverable_details if isinstance(traj_deliverable_details, list) else [],
+        trailer_owned_missed,
+    )
+    if retired_placeholders:
+        deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
+
+    # A discovered full SHA and a scraped subject(short-SHA) are one product.
+    observed_prefixes = _extract_traj_sha_prefixes(
+        [value for value in (deliverables or []) if value not in discovered_repos]
+    )
+    deliverables = [
+        value
+        for value in (deliverables or [])
+        if value not in discovered_repos
+        or not any(value.startswith(prefix) for prefix in observed_prefixes)
+    ]
     deliverable_details = _merge_deliverable_details(
-        deliverables=deliverables,
+        deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
         if isinstance(traj_deliverable_details, list)
         else [],
         extra_details=extra_deliverable_details,
     )
+
+    for detail in deliverable_details:
+        detail_sha = detail.get("sha")
+        if isinstance(detail_sha, str):
+            matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
+            if len(matches) == 1:
+                detail["sha"] = matches[0]
+                detail["repo"] = discovered_repos[matches[0]]
+                detail["provenance_class"] = "session_trailer_owned"
+
+    # Bookkeeping-only commits (journal entries, task-file edits) grade as file
+    # writes, not commits. No-op unless the caller passes prefixes + file info.
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
+    bookkeeping_reclassified = 0
+    if grading_signals is not None and grade is not None:
+        grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
+            grading_signals, commit_files, bookkeeping_path_prefixes
+        )
+        if bookkeeping_reclassified:
+            regraded = round(
+                grade_signals(grading_signals, category=grading_signals.get("inferred_category")), 4
+            )
+            logger.info(
+                "Re-graded %.4f -> %.4f: %d bookkeeping-only commit(s) counted as file writes",
+                grade,
+                regraded,
+                bookkeeping_reclassified,
+            )
+            grade = regraded
+
+    # Re-grade with git-proven commits the extractor missed. Commits only add
+    # effective work units, so this can raise the grade but never lower it.
+    if trailer_owned_missed and grading_signals is not None and grade is not None:
+        with_trailer = dict(grading_signals)
+        with_trailer["git_commits"] = [
+            c for c in grading_signals.get("git_commits") or [] if c not in retired_placeholders
+        ] + [f"(trailer-owned) ({sha[:12]})" for sha in trailer_owned_missed]
+        adjusted, trailer_bookkeeping = reclassify_bookkeeping_commits(
+            with_trailer, commit_files, bookkeeping_path_prefixes
+        )
+        bookkeeping_reclassified += trailer_bookkeeping
+        regraded = round(
+            grade_signals(adjusted, category=grading_signals.get("inferred_category")), 4
+        )
+        if regraded > grade:
+            logger.info(
+                "Re-graded %.4f -> %.4f with %d trailer-owned commit(s) the "
+                "trajectory extractor missed",
+                grade,
+                regraded,
+                len(trailer_owned_missed),
+            )
+            grade = regraded
 
     # --- Determine outcome ---
     # Priority order (highest → lowest):
@@ -553,16 +1258,34 @@ def post_session(
     # Rationale: defaulting to "productive" inflates bandit reward signals
     # when callers omit trajectory/commit data.  "unknown" means "we don't
     # know" — callers should skip bandit updates rather than guess.
+    # Records why an outcome was promoted away from what the primary signal
+    # said. None means "no flip" — the signal was taken at face value.
+    outcome_flip_reason: str | None = None
+    # Records which missing/unreliable signal made an unknown outcome
+    # unclassifiable. None for every non-unknown outcome.
+    unknown_reason: str | None = None
     if exit_code not in (0, 124):
         outcome = "failed"
     elif traj_productive is not None:
         if traj_productive:
             outcome = "productive"
-        elif not trajectory_reliable and caller_deliverables:
-            # Trajectory says noop but is unreliable (covers far less wall-clock
-            # than the session ran — likely truncated or misattributed) and the
-            # caller observed real git-range commits. Trust the commits.
+        elif trailer_owned_missed:
+            # The extractor saw no work, but git proves this session committed.
             outcome = "productive"
+            outcome_flip_reason = f"trailer_owned_commits:n={len(trailer_owned_missed)}"
+        elif not trajectory_reliable and caller_deliverables:
+            # Trajectory says noop but is unreliable and the caller observed
+            # real git-range commits. Trust the commits.
+            # Distinguish two sub-cases so audit consumers see the real cause:
+            # - format_blind: trajectory had good wall-clock coverage but the
+            #   extractor couldn't parse the tool-call shape (no duration mismatch)
+            # - unreliable: trajectory covered far less wall-clock than the session
+            outcome = "productive"
+            outcome_flip_reason = (
+                "format_blind_trajectory_caller_deliverables"
+                if _format_blind
+                else "unreliable_trajectory_caller_deliverables"
+            )
         elif not trajectory_reliable and not caller_deliverables:
             # Trajectory is unreliable (truncated/misattributed) and no caller
             # deliverables exist — outcome is genuinely unknown.  Recording noop
@@ -575,6 +1298,7 @@ def post_session(
                 int(100 * (signals.get("session_duration_s", 0) / max(duration_seconds, 1))),
             )
             outcome = "unknown"
+            unknown_reason = "trajectory_unreliable_no_deliverables"
         else:
             outcome = "noop"
     elif start_commit is not None and end_commit is not None:
@@ -588,8 +1312,10 @@ def post_session(
             end_commit,
         )
         outcome = "unknown"
+        unknown_reason = "partial_commit_refs"
     else:
         outcome = "unknown"
+        unknown_reason = "no_trajectory_signal"
 
     # Override noop → productive when caller-supplied deliverables exist AND
     # no trajectory was available.  When a trajectory IS available it is
@@ -602,7 +1328,11 @@ def post_session(
             outcome,
             len(caller_deliverables),
         )
+        outcome_flip_reason = (
+            f"no_trajectory_caller_deliverables:{outcome}->productive:n={len(caller_deliverables)}"
+        )
         outcome = "productive"
+        unknown_reason = None
 
     # --- Compute start_time / end_time from duration ---
     # The timestamp field is set by SessionRecord.__post_init__() at creation time.
@@ -636,6 +1366,28 @@ def post_session(
         "deliverables": deliverables,
         "deliverable_details": deliverable_details,
     }
+    if provider is not None:
+        record_kwargs["provider"] = provider
+    if served_model is not None:
+        record_kwargs["served_model"] = served_model
+    if served_models is not None:
+        record_kwargs["served_models"] = served_models
+    if stop_reason is not None:
+        record_kwargs["stop_reason"] = stop_reason
+    if cost_usd is not None:
+        record_kwargs["cost_usd"] = cost_usd
+    if reasoning_effort is None and signals:
+        reasoning_effort = normalize_reasoning_effort(signals.get("reasoning_effort"))
+    if reasoning_effort is not None:
+        record_kwargs["reasoning_effort"] = reasoning_effort
+    if reasoning_profile is not None:
+        record_kwargs["reasoning_profile"] = reasoning_profile
+    if reasoning_tokens is not None:
+        record_kwargs["reasoning_tokens"] = reasoning_tokens
+    if outcome_flip_reason is not None:
+        record_kwargs["outcome_flip_reason"] = outcome_flip_reason
+    if unknown_reason is not None:
+        record_kwargs["unknown_reason"] = unknown_reason
     if context_tier is not None:
         record_kwargs["context_tier"] = context_tier
     if ab_group is not None:
@@ -644,6 +1396,65 @@ def post_session(
         record_kwargs["tier_version"] = tier_version
     if trigger is not None:
         record_kwargs["trigger"] = trigger
+    # Dispatch lineage: explicit argument wins, else the spawner's environment.
+    # The neutral AGENT_* name is preferred over the legacy BOB_* alias; both
+    # are accepted so a forked agent can export a non-Bob-named variable.
+    # SessionRecord validates both (unknown kind -> None, self-parent -> None).
+    resolved_parent = (
+        parent_session_id
+        or os.environ.get("AGENT_PARENT_SESSION_ID")
+        or os.environ.get("BOB_PARENT_SESSION_ID")
+        or None
+    )
+    if resolved_parent is not None:
+        record_kwargs["parent_session_id"] = resolved_parent
+    resolved_dispatch_kind = (
+        dispatch_kind
+        or os.environ.get("AGENT_DISPATCH_KIND")
+        or os.environ.get("BOB_DISPATCH_KIND")
+        or None
+    )
+    if resolved_dispatch_kind is not None:
+        record_kwargs["dispatch_kind"] = resolved_dispatch_kind
+    # dispatch_id: the run-id of a dispatcher that is not itself a session.
+    # Distinct from parent_session_id, which links session→session.
+    #
+    # AGENT_DISPATCH_ID is the harness-neutral name every dispatcher can export
+    # (autonomous-fanout.sh, spawn-workers.sh, ...).  BOB_DISPATCH_ID is the
+    # legacy alias and PM_DISPATCH_ID stays as a
+    # fallback because project-monitoring slot units already set it and its
+    # value is joined against the PM ledger; keeping both lets the PM path work
+    # unchanged while non-PM dispatchers stop being forced to borrow a
+    # PM-flavoured variable name to get their run-id recorded.
+    resolved_dispatch_id = (
+        dispatch_id
+        or os.environ.get("AGENT_DISPATCH_ID")
+        or os.environ.get("BOB_DISPATCH_ID")
+        or os.environ.get("PM_DISPATCH_ID")
+        or None
+    )
+    if resolved_dispatch_id is not None:
+        record_kwargs["dispatch_id"] = resolved_dispatch_id
+    resolved_dispatch_cause = dispatch_cause
+    if resolved_dispatch_cause is None:
+        raw_dispatch_cause = os.environ.get("AGENT_DISPATCH_CAUSE") or os.environ.get(
+            "BOB_DISPATCH_CAUSE"
+        )
+        if raw_dispatch_cause:
+            try:
+                resolved_dispatch_cause = json.loads(raw_dispatch_cause)
+            except json.JSONDecodeError:
+                pass
+    if isinstance(resolved_dispatch_cause, dict):
+        record_kwargs["dispatch_cause"] = resolved_dispatch_cause
+    resolved_selector_decision_id = (
+        selector_decision_id
+        or os.environ.get("AGENT_SELECTOR_DECISION_ID")
+        or os.environ.get("BOB_SELECTOR_DECISION_ID")
+        or None
+    )
+    if resolved_selector_decision_id is not None:
+        record_kwargs["selector_decision_id"] = resolved_selector_decision_id
     if actual_category is not None:
         record_kwargs["category"] = actual_category
     if recommended_category is not None:
@@ -660,6 +1471,8 @@ def post_session(
         project = extract_project(harness, trajectory_path)
         if project:
             record_kwargs["project"] = project
+    if trajectory_revision is not None:
+        record_kwargs["trajectory_revision"] = trajectory_revision
     # Fallback: if caller didn't provide journal_path, use the first
     # journal path extracted from the trajectory signals.
     if journal_path is None and signals:
@@ -680,6 +1493,8 @@ def post_session(
             logger.warning("smell-score computation failed", exc_info=True)
     if session_id is not None:
         record_kwargs["session_id"] = session_id
+    if session_label is not None:
+        record_kwargs["session_label"] = session_label
     if token_count is not None:
         record_kwargs["token_count"] = token_count
     if input_tokens is not None:
@@ -704,9 +1519,84 @@ def post_session(
         record_kwargs["context_peak_bytes"] = context_peak_bytes
     if session_total_bytes is not None:
         record_kwargs["session_total_bytes"] = session_total_bytes
+    if summarizer_fired is not None:
+        record_kwargs["summarizer_fired"] = summarizer_fired
+    if ttft_ms_avg is not None:
+        record_kwargs["ttft_ms_avg"] = ttft_ms_avg
+    if ttft_ms_p50 is not None:
+        record_kwargs["ttft_ms_p50"] = ttft_ms_p50
+    if gen_ms_total is not None:
+        record_kwargs["gen_ms_total"] = gen_ms_total
+    if tool_ms_total is not None:
+        record_kwargs["tool_ms_total"] = tool_ms_total
+    if subagent_summary is not None:
+        record_kwargs["subagent_summary"] = subagent_summary
+    if wake_summary is not None:
+        record_kwargs["wake_summary"] = wake_summary
+    if git_summary is not None:
+        record_kwargs["git_summary"] = dict(git_summary)
+
+    if exit_code != 0:
+        if failure_reason is None or error is None:
+            auto_reason, auto_error = capture_session_failure(
+                exit_code=exit_code,
+                duration_seconds=duration_seconds,
+                input_tokens=input_tokens,
+                trajectory_path=trajectory_path,
+                harness_stderr_path=harness_stderr_path,
+            )
+            if failure_reason is None:
+                failure_reason = auto_reason
+            if error is None:
+                error = auto_error
+        if failure_reason is not None:
+            record_kwargs["failure_reason"] = failure_reason
+        if error is not None:
+            record_kwargs["error"] = error
+
+    # Harness supply: lessons injected during this session. gptme injects its
+    # own lessons and receipts them under the session's log dir, so the CC
+    # loader is never consulted for it: that loader falls back to
+    # $CC_SESSION_ID, which a gptme worker spawned inside a Claude Code process
+    # tree inherits, and an empty receipt store would then attach the parent's
+    # lessons to this record.
+    if harness == "gptme":
+        lesson_events = (
+            load_gptme_lesson_events(trajectory_path.parent) if trajectory_path is not None else []
+        )
+    else:
+        # Defaults to $CC_SESSION_ID so callers inside the session's process
+        # tree get this for free.
+        lesson_events = load_lesson_events(harness_session_id)
+    if lesson_events:
+        record_kwargs["lesson_events"] = lesson_events
+
+    record_kwargs["cc_session_uuid"] = cc_session_uuid
+    record_kwargs["trajectory_rejection"] = trajectory_rejection
     record = SessionRecord(**record_kwargs)
+    # Harness-reported cost (including a real 0.0) is already on the record.
+    # Claude Code / grok-build trajectories commonly have tokens and no cost;
+    # fill a gptme-usage estimate so cost_usd is not permanently null. Skip
+    # when every token field is missing or zero — inventing a number from
+    # model identity alone is worse than leaving the field empty.
+    if cost_usd is None and any(
+        value not in (None, 0)
+        for value in (record.token_count, record.input_tokens, record.output_tokens)
+    ):
+        try:
+            estimated = estimate_record_cost(record)
+        except Exception:
+            logger.warning("cost estimate failed (non-fatal)", exc_info=True)
+            estimated = None
+        if estimated is not None:
+            record.cost_usd = estimated
+            cost_usd = estimated
     if grade is not None:
         record.set_productivity_grade(grade)
+        if bookkeeping_reclassified:
+            record.grade_reasons["productivity"] = (
+                f"bookkeeping_commits_as_writes:n={bookkeeping_reclassified}"
+            )
         # NOTE: Weighted multi-dim combine (productivity × alignment × harm)
         # is handled by compute-harm-signal.py after harm grades are computed.
         # At post_session time only productivity is available, so there is
@@ -739,6 +1629,13 @@ def post_session(
         record=record,
         grade=grade,
         signals=signals,
+        provider=provider,
+        stop_reason=stop_reason,
+        cost_usd=cost_usd,
+        served_model=served_model,
+        reasoning_effort=reasoning_effort,
+        reasoning_profile=reasoning_profile,
+        reasoning_tokens=reasoning_tokens,
         token_count=token_count,
         input_tokens=input_tokens,
         output_tokens=output_tokens,

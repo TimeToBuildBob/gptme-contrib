@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # git-safe-commit: Serialize git commits to prevent concurrent staging conflicts
 #
 # Problem: When multiple sessions (autonomous, operator, meta-operator) run
@@ -13,9 +13,39 @@
 #
 # Usage: git-safe-commit file1.py file2.py -m "feat: description"
 #        git-safe-commit --all-staged -m "chore: commit intentional staged set"
-#        (same arguments as `git commit`, plus optional --all-staged guard)
+#        git-safe-commit --scope-only file1.py file2.py -m "fix: scoped recovery"
+#        git-safe-commit --force-add home/.bin/tool -m "feat: add tool"
+#        GIT_SAFE_COMMIT_AUTO_FORMAT=1 git-safe-commit file.py -m "feat: change"
+#        (same arguments as `git commit`, plus --all-staged, --scope-only
+#        and --force-add/-f)
+#
+# --scope-only commits exactly the named paths from a worktree that other
+# sessions have left dirty. pre-commit checks see only those paths and never
+# stash; commit-msg and the other commit hooks still run.
+#
+# --force-add (-f) stages the named paths with `git add -f`, for a single file
+# under an ignored directory (e.g. a script in an ignored bin/). It takes
+# existing files only: no directories, globs or pathspec magic. A directory
+# whose whole contents belong in git should be unignored in .gitignore instead.
 #
 # See: https://github.com/ErikBjare/bob/issues/465
+
+# Needs bash >= 4.4: associative arrays (4.0), namerefs (`local -n`, 4.3) and
+# `mapfile -d` (4.4). macOS ships bash 3.2 as /bin/bash, so re-exec under a newer
+# bash (Homebrew, MacPorts, PATH) if one is found. Each candidate is
+# version-checked before the exec, so this cannot loop and needs no marker
+# variable in the environment.
+_gsc_bash_ok='[ "${BASH_VERSINFO[0]}" -gt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -ge 4 ]; }'
+if [ -z "${BASH_VERSINFO:-}" ] || ! eval "$_gsc_bash_ok"; then
+    for _gsc_bash in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash "$(command -v bash 2>/dev/null)"; do
+        if [ -x "$_gsc_bash" ] && "$_gsc_bash" -c "$_gsc_bash_ok" 2>/dev/null; then
+            exec "$_gsc_bash" "$0" "$@"
+        fi
+    done
+    echo "error: git-safe-commit needs bash >= 4.4 (found ${BASH_VERSION:-unknown}); install a newer bash (macOS: brew install bash) and put it on PATH" >&2
+    exit 1
+fi
+unset _gsc_bash _gsc_bash_ok
 
 set -uo pipefail
 
@@ -30,21 +60,443 @@ LOCKFILE="$GIT_DIR/commit.lock"
 NO_VERIFY=0
 ALLOW_ALL_STAGED=0
 ALLOW_EMPTY=0
+SCOPE_ONLY=0
+FORCE_ADD=0
+SCOPE_AMEND=0
+SCOPE_EXCLUSION=0
 PATHSPEC_COUNT=0
 PATHSPECS=()
 PARSE_AFTER_DASHDASH=0
 SKIP_NEXT_ARG=0
+PATHSPEC_FROM_FILE_NEXT=0
+PATHSPEC_FROM_FILE=""
+PATHSPEC_FILE_NUL=0
 FORWARD_ARGS=()
+COMMIT_OPTIONS=()   # FORWARD_ARGS without pathspecs (and without --)
+SCOPE_TMP_DIR=""
+PATHSPEC_STDIN_TMP=""
+MATERIALIZED_PATHSPEC_FILE=""
+
+# Long options that consume a value from the next argument (or an attached
+# value after '='). git accepts unambiguous abbreviations of these, so
+# --mess and --auth must be recognised as value-taking too.
+VALUE_LONG_OPTIONS=(
+    message file reedit-message reuse-message fixup squash author date
+    trailer template cleanup
+)
+
+# Prints "next" when $1 (a long option without '=') is a unique abbreviation of
+# a value-taking long option, i.e. the following argument is its value.
+# Prints nothing otherwise (unknown or ambiguous forms fall through).
+long_option_takes_next_arg() {
+    local name="${1#--}" cand matches=()
+    for cand in "${VALUE_LONG_OPTIONS[@]}"; do
+        [[ "$cand" == "$name"* ]] && matches+=("$cand")
+    done
+    if [ "${#matches[@]}" -eq 1 ]; then
+        echo next
+    fi
+}
+
+# True when a grouped short-option argument (-sm, -qm, -am) ends its option
+# run with a value-taking letter and has no attached value, so the next
+# argument is that option's value. Attached values (-smhello) consume nothing.
+short_group_takes_next_arg() {
+    local group="${1#-}" i ch
+    [[ "$1" == --* ]] && return 1
+    for ((i = 0; i < ${#group}; i++)); do
+        ch="${group:i:1}"
+        case "$ch" in
+            m|F|c|C|t)
+                [ $((i + 1)) -lt ${#group} ] && return 1
+                return 0
+                ;;
+            S|u)
+                # Optional value, attached only: the rest of the group is the
+                # value (-SDEADBEEF, -uno) and the next argument never is.
+                return 1
+                ;;
+        esac
+    done
+    return 1
+}
+
+# Invoked via trap; shellcheck cannot see the indirect call.
+# shellcheck disable=SC2317
+cleanup_pathspec_stdin_tmp() {
+    if [ -n "${PATHSPEC_STDIN_TMP}" ]; then
+        rm -f "${PATHSPEC_STDIN_TMP}"
+    fi
+}
+
+# Unstage-on-abort: index entries this run staged (stage_explicit_pathspecs)
+# must not stay staged when the run exits without committing. A
+# staged-but-uncommitted file in a shared worktree is live ammunition for the
+# sweep class: a sibling's branch switch / reset / commit flow can consume or
+# delete it (incident 2026-09-01: an aborted run left a new journal file
+# staged; it was swept from index AND disk before any commit existed).
+#
+# On abort, restore the exact pre-run index state for each path whose entry
+# OUR `git add` changed — and only while the entry still holds the dump our
+# add produced. Concretely, per path:
+#   - entry unchanged by our add                  → never touched
+#   - entry no longer matches our add's dump      → a sibling re-staged it
+#                                                   since; leave theirs alone
+#   - our add created the entry                   → remove it (file returns to
+#                                                   untracked on disk)
+#   - our add replaced a pre-existing entry       → put the prior ls-files
+#                                                   --stage dump back (stage 0
+#                                                   or unmerged 1/2/3)
+# Worktree files are never modified — only index entries.
+#
+# Concurrency contract:
+# - The EXIT trap runs while fd 9 still holds the commit flock (fds close
+#   after traps), so every git-safe-commit sibling is serialized against
+#   this cleanup.
+# - Staging (snapshot + git add + install) AND abort restore both take
+#   git's index.lock, copy the index, mutate the copy, and install via
+#   rename. A concurrent raw `git add` cannot create index.lock in either
+#   window — they error instead of being attributed to this run (pre-add
+#   snapshot race) or clobbered (abort restore race).
+# - Identical-blob restage: `git add` of content already in the index is a
+#   no-op (git does not rewrite the entry). That is still OUR staging and is
+#   restored. A sibling that staged a *different* dump is detected by the
+#   compare and left alone. Worktree files are never modified, so a
+#   sibling can re-add after this abort.
+GSC_ABORT_PATHS=()
+declare -A GSC_ABORT_BEFORE=() # path -> ls-files --stage dump ("" = no entry)
+declare -A GSC_ABORT_AFTER=()  # path -> ls-files --stage dump our add produced
+GSC_COMMIT_DONE=0
+GSC_HELD_INDEX_LOCK=""
+
+# Full `git ls-files --stage` dump for one path (all stages, newline-joined).
+# Empty string if the path is absent. Honors GIT_INDEX_FILE.
+# :(literal) so a path with glob characters cannot match extra entries.
+# shellcheck disable=SC2317  # reached only via the EXIT trap
+gsc_index_entry() {
+    local line out=""
+    while IFS= read -r -d '' line; do
+        [ -z "$line" ] && continue
+        if [ -n "$out" ]; then
+            out="$out"$'\n'"$line"
+        else
+            out="$line"
+        fi
+    done < <(git ls-files --stage -z -- ":(literal)$1" 2>/dev/null)
+    printf '%s' "$out"
+}
+
+# Fill nameref $1 (path -> dump) from `git ls-files --stage -z` of PATHSPECS.
+# Honors GIT_INDEX_FILE. Multiple stages for one path are newline-joined.
+gsc_load_ls_files_map() {
+    local -n _gsc_map=$1
+    local line path
+    _gsc_map=()
+    while IFS= read -r -d '' line; do
+        [ -z "$line" ] && continue
+        path="${line#*$'\t'}"
+        if [ -n "${_gsc_map[$path]:-}" ]; then
+            _gsc_map["$path"]="${_gsc_map[$path]}"$'\n'"$line"
+        else
+            _gsc_map["$path"]="$line"
+        fi
+    done < <(git ls-files --stage -z -- "${PATHSPECS[@]}" 2>/dev/null)
+}
+
+# Absolute path to a git-path (index, index.lock, …).
+gsc_absolute_git_path() {
+    local p
+    p="$(git rev-parse --path-format=absolute --git-path "$1" 2>/dev/null)" || p=""
+    if [ -n "$p" ] && [[ "$p" == /* ]]; then
+        echo "$p"
+        return 0
+    fi
+    p="$(git rev-parse --git-path "$1")"
+    if [[ "$p" != /* ]]; then
+        p="$(pwd)/$p"
+    fi
+    echo "$p"
+}
+
+# Restore one path's index dump (all stages) to its pre-run state.
+# Callers set GIT_INDEX_FILE to a private snapshot so this does not take
+# index.lock. $2 is the ls-files --stage dump, or "" (no entry).
+# shellcheck disable=SC2317  # reached only via the EXIT trap
+gsc_restore_index_entry() {
+    local path="$1" before="$2"
+    # Drop every stage currently recorded for this path (stage 0 or 1/2/3).
+    git update-index --force-remove -- "$path" 2>/dev/null || true
+    if [ -z "$before" ]; then
+        return 0
+    fi
+    # ls-files --stage lines are the --index-info format, including
+    # unmerged stage 1/2/3. This is how a collapsed stage-0 resolution
+    # is turned back into a conflict, and how a staged deletion is
+    # turned back into a stage-0 cache entry.
+    printf '%s\n' "$before" | git update-index --index-info 2>/dev/null
+    return $?
+}
+
+gsc_release_index_lock() {
+    if [ -n "${GSC_HELD_INDEX_LOCK}" ]; then
+        rm -f "${GSC_HELD_INDEX_LOCK}"
+        GSC_HELD_INDEX_LOCK=""
+    fi
+}
+
+# Acquire git's index.lock with O_EXCL (noclobber redirect). Retry through
+# transient contention from a concurrent git process.
+gsc_acquire_index_lock() {
+    local lock_path="$1" attempt
+    # shellcheck disable=SC2034  # loop counter, value unused
+    for attempt in 1 2 3 4 5; do
+        if (set -C; echo "git-safe-commit $$" > "$lock_path") 2>/dev/null; then
+            GSC_HELD_INDEX_LOCK="$lock_path"
+            return 0
+        fi
+        sleep 0.4
+    done
+    return 1
+}
+
+# shellcheck disable=SC2317  # reached only via the EXIT trap
+unstage_abandoned_pathspecs() {
+    if [ "$GSC_COMMIT_DONE" -eq 1 ] || [ "${#GSC_ABORT_PATHS[@]}" -eq 0 ]; then
+        return 0
+    fi
+    local path current restored=0 skipped=0 failed=0
+    local index_path lock_path tmp_index changed=0
+    local old_gif="${GIT_INDEX_FILE-}"
+
+    index_path="$(gsc_absolute_git_path index)"
+    lock_path="${index_path}.lock"
+    # Reuse a lock this process already holds (e.g. killed mid-stage) so
+    # we do not wait on ourselves and then skip the restore.
+    if [ -z "${GSC_HELD_INDEX_LOCK}" ]; then
+        if ! gsc_acquire_index_lock "$lock_path"; then
+            echo "warning: could not lock index to restore abort staging; paths may remain staged" >&2
+            return 0
+        fi
+    fi
+
+    tmp_index="$(mktemp "${index_path}.gsc.XXXXXX")" || {
+        echo "warning: could not snapshot index to restore abort staging; paths may remain staged" >&2
+        gsc_release_index_lock
+        return 0
+    }
+    # cp -p keeps the live index mode (mktemp is 0600). Installing a 0600
+    # copy would chmod .git/index as a side effect of abort cleanup.
+    if ! cp -p "$index_path" "$tmp_index"; then
+        echo "warning: could not snapshot index to restore abort staging; paths may remain staged" >&2
+        rm -f "$tmp_index"
+        gsc_release_index_lock
+        return 0
+    fi
+
+    GIT_INDEX_FILE="$tmp_index"
+    export GIT_INDEX_FILE
+    for path in "${GSC_ABORT_PATHS[@]}"; do
+        current="$(gsc_index_entry "$path")"
+        if [ "$current" != "${GSC_ABORT_AFTER[$path]}" ]; then
+            # The entry no longer matches the dump our add staged — a sibling
+            # (or the operator) re-staged this path after us. Theirs wins.
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if gsc_restore_index_entry "$path" "${GSC_ABORT_BEFORE[$path]}"; then
+            restored=$((restored + 1))
+            changed=1
+        else
+            failed=$((failed + 1))
+            echo "warning: could not restore pre-run index state for '$path'; fix manually: git restore --staged -- '$path'" >&2
+        fi
+    done
+    if [ -n "$old_gif" ]; then
+        GIT_INDEX_FILE="$old_gif"
+        export GIT_INDEX_FILE
+    else
+        unset GIT_INDEX_FILE
+    fi
+
+    if [ "$changed" -eq 1 ]; then
+        # Git's install protocol: write the new index into index.lock, then
+        # rename over index. Concurrent writers fail at create(index.lock).
+        if mv "$tmp_index" "$lock_path" && mv "$lock_path" "$index_path"; then
+            GSC_HELD_INDEX_LOCK=""
+            tmp_index=""
+        else
+            echo "warning: failed to install restored index; paths may remain staged" >&2
+            gsc_release_index_lock
+        fi
+    else
+        gsc_release_index_lock
+    fi
+    [ -n "$tmp_index" ] && rm -f "$tmp_index"
+
+    if [ "$restored" -gt 0 ]; then
+        echo "note: unstaged ${restored} path(s) staged by this aborted run (files remain on disk)" >&2
+    fi
+    if [ "$skipped" -gt 0 ]; then
+        echo "note: left ${skipped} path(s) alone — re-staged by another process after this run" >&2
+    fi
+}
+
+# shellcheck disable=SC2317
+on_exit_cleanup() {
+    unstage_abandoned_pathspecs
+    cleanup_pathspec_stdin_tmp
+    if [ -n "$SCOPE_TMP_DIR" ]; then
+        rm -rf "$SCOPE_TMP_DIR"
+    fi
+    gsc_release_index_lock
+}
+trap on_exit_cleanup EXIT
+
+# Copy stdin to a seekable temp file so we can both validate contents and
+# rewrite --pathspec-from-file=- for git commit (stdin cannot be rewound).
+# TTY stdin is treated as empty (/dev/null) so we never hang waiting for input.
+#
+# Writes the result to MATERIALIZED_PATHSPEC_FILE — must NOT use command
+# substitution, or PATHSPEC_STDIN_TMP (and the EXIT trap) would be lost
+# in the subshell.
+materialize_pathspec_file() {
+    local psfile="$1"
+    MATERIALIZED_PATHSPEC_FILE="$psfile"
+    if [ "$psfile" != "-" ]; then
+        return 0
+    fi
+    if [ -t 0 ]; then
+        MATERIALIZED_PATHSPEC_FILE="/dev/null"
+        return 0
+    fi
+    PATHSPEC_STDIN_TMP="$(mktemp "${TMPDIR:-/tmp}/git-safe-commit-pathspec.XXXXXX")" || {
+        echo "error: could not create temp file for --pathspec-from-file=-" >&2
+        exit 1
+    }
+    cat > "$PATHSPEC_STDIN_TMP"
+    MATERIALIZED_PATHSPEC_FILE="$PATHSPEC_STDIN_TMP"
+}
+
+# Returns 0 (true) if the pathspec is exclusion-only (e.g., :(exclude)foo, :!foo, :^foo).
+# Exclusion-only pathspecs don't positively select any files, so they must not be
+# counted toward PATHSPEC_COUNT — otherwise a commit with only exclusion args would
+# bypass the whole-index guard.
+is_exclusion_only_pathspec() {
+    local ps="$1"
+    # Strip C-quoted outer double-quotes, decoding common octal escapes
+    if [[ "$ps" == '"'* && "$ps" == *'"' ]]; then
+        local inner="${ps:1:${#ps}-2}"
+        inner="${inner//\\072/:}"   # \072 (octal) = ':'
+        inner="${inner//\\041/!}"   # \041 (octal) = '!'
+        ps="$inner"
+    fi
+    # Shorthand exclusion prefixes
+    case "$ps" in
+        ':!'*|':^'*) return 0 ;;
+    esac
+    # Long-form :(magic)path — look for 'exclude' in the comma-separated magic list
+    if [[ "$ps" == ':'* ]]; then
+        local rest="${ps:1}"
+        if [[ "$rest" == '('* ]]; then
+            local magic="${rest:1}"
+            magic="${magic%%)*}"
+            local IFS=','
+            for m in $magic; do
+                [[ "$m" == "exclude" ]] && return 0
+            done
+        fi
+    fi
+    return 1
+}
+
+# Returns 0 (true) if the file contains at least one positive (non-exclusion) pathspec.
+# Used for --pathspec-from-file validation: a file of only exclusion lines or blank
+# lines is treated as "no explicit positive pathspecs" for the whole-index guard.
+pathspec_file_has_positive() {
+    local psfile="$1"
+    # /dev/null, empty string, and unresolved stdin ('-') mean "no pathspecs".
+    # Callers should materialize '-' first; this is a safety net if they don't.
+    case "$psfile" in
+        /dev/null|''|-) return 1 ;;
+    esac
+    [ -f "$psfile" ] || return 1
+    local line
+    if [ "${PATHSPEC_FILE_NUL:-0}" -eq 1 ]; then
+        while IFS= read -r -d '' line || [ -n "$line" ]; do
+            [ -z "${line//[[:space:]]/}" ] && continue
+            if ! is_exclusion_only_pathspec "$line"; then
+                return 0
+            fi
+        done < "$psfile"
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -z "${line//[[:space:]]/}" ] && continue
+        if ! is_exclusion_only_pathspec "$line"; then
+            return 0
+        fi
+    done < "$psfile"
+    return 1
+}
+
+# Rewrite FORWARD_ARGS so a materialized stdin pathspec file replaces '-'
+# (equals form or the following argument of --pathspec-from-file).
+rewrite_forward_pathspec_file() {
+    local original="$1"
+    local materialized="$2"
+    local fa skip_replace
+    local new_args=()
+    skip_replace=0
+    for fa in "${FORWARD_ARGS[@]}"; do
+        if [ "$skip_replace" -eq 1 ]; then
+            new_args+=("$materialized")
+            skip_replace=0
+            continue
+        fi
+        if [ "$fa" = "--pathspec-from-file" ]; then
+            new_args+=("$fa")
+            skip_replace=1
+            continue
+        fi
+        if [ "$fa" = "--pathspec-from-file=${original}" ]; then
+            new_args+=("--pathspec-from-file=${materialized}")
+            continue
+        fi
+        new_args+=("$fa")
+    done
+    FORWARD_ARGS=("${new_args[@]}")
+}
 
 for arg in "$@"; do
     if [ "$SKIP_NEXT_ARG" -eq 1 ]; then
         SKIP_NEXT_ARG=0
+        FORWARD_ARGS+=("$arg")
+        COMMIT_OPTIONS+=("$arg")
+        continue
+    fi
+
+    # --pathspec-from-file <file>: record the path; validate after all flags
+    # so --pathspec-file-nul can appear before or after the file argument.
+    if [ "$PATHSPEC_FROM_FILE_NEXT" -eq 1 ]; then
+        PATHSPEC_FROM_FILE_NEXT=0
+        PATHSPEC_FROM_FILE="$arg"
         FORWARD_ARGS+=("$arg")
         continue
     fi
 
     if [ "$arg" = "--all-staged" ]; then
         ALLOW_ALL_STAGED=1
+        continue
+    fi
+
+    if [ "$arg" = "--scope-only" ] && [ "$PARSE_AFTER_DASHDASH" -ne 1 ]; then
+        SCOPE_ONLY=1
+        continue
+    fi
+
+    # git commit has no -f, so the short form is unambiguous.
+    if { [ "$arg" = "--force-add" ] || [ "$arg" = "-f" ]; } && [ "$PARSE_AFTER_DASHDASH" -ne 1 ]; then
+        FORCE_ADD=1
         continue
     fi
 
@@ -59,35 +511,129 @@ for arg in "$@"; do
     FORWARD_ARGS+=("$arg")
 
     if [ "$PARSE_AFTER_DASHDASH" -eq 1 ]; then
-        PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
-        PATHSPECS+=("$arg")
+        if ! is_exclusion_only_pathspec "$arg"; then
+            PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
+            PATHSPECS+=("$arg")
+        else
+            SCOPE_EXCLUSION=1
+        fi
         continue
+    fi
+
+    # git accepts unambiguous abbreviations of long options.
+    case "$arg" in
+        --am|--ame|--amen|--amend) SCOPE_AMEND=1 ;;
+    esac
+    if [[ "$arg" == -* ]] && [ "$arg" != "--" ]; then
+        COMMIT_OPTIONS+=("$arg")
     fi
 
     case "$arg" in
         --)
             PARSE_AFTER_DASHDASH=1
             ;;
-        -m|--message|-F|--file|-c|--reedit-message|-C|--reuse-message|--fixup|--squash|--author|--date|--trailer)
+        -m|--message|-F|--file|-c|--reedit-message|-C|--reuse-message|--fixup|--squash|--author|--date|--trailer|-t|--template|--cleanup)
             SKIP_NEXT_ARG=1
+            ;;
+        -[!-]*)
+            # Grouped short options: git parses -sm msg as -s -m msg. When the
+            # run ends in a value-taking letter with no attached value, the next
+            # argument is that value, not a pathspec.
+            if short_group_takes_next_arg "$arg"; then
+                SKIP_NEXT_ARG=1
+            fi
             ;;
         --pathspec-from-file)
-            SKIP_NEXT_ARG=1
-            PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
+            # Value is the next arg; defer counting until all flags are known.
+            PATHSPEC_FROM_FILE_NEXT=1
             ;;
-        --message=*|--file=*|--author=*|--date=*|--fixup=*|--squash=*|--trailer=*)
+        --pathspec-file-nul)
+            PATHSPEC_FILE_NUL=1
+            ;;
+        --message=*|--file=*|--author=*|--date=*|--fixup=*|--squash=*|--trailer=*|--gpg-sign=*)
             ;;
         --pathspec-from-file=*)
-            PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
+            PATHSPEC_FROM_FILE="${arg#--pathspec-from-file=}"
+            ;;
+        --*=*)
+            # Attached value (--message=x, --cleanup=verbatim, or an
+            # abbreviation thereof); nothing to skip.
+            ;;
+        --*)
+            # Long options may be abbreviated; consume the next argument only
+            # when it is unambiguously a value-taking option.
+            if [ "$(long_option_takes_next_arg "$arg")" = next ]; then
+                SKIP_NEXT_ARG=1
+            fi
             ;;
         -*)
             ;;
         *)
-            PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
-            PATHSPECS+=("$arg")
+            # Only count positively-selecting pathspecs; exclusion-only pathspecs
+            # (e.g., :(exclude)foo, :!foo) don't name files to include.
+            if ! is_exclusion_only_pathspec "$arg"; then
+                PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
+                PATHSPECS+=("$arg")
+            else
+                SCOPE_EXCLUSION=1
+            fi
             ;;
     esac
 done
+
+if [ "$SCOPE_ONLY" -eq 1 ]; then
+    scope_refuse() {
+        echo "error: --scope-only $1" >&2
+        exit 1
+    }
+    [ "$ALLOW_ALL_STAGED" -eq 0 ] || scope_refuse "cannot be combined with --all-staged"
+    [ "$ALLOW_EMPTY" -eq 0 ] || scope_refuse "cannot be combined with --allow-empty"
+    [ "$NO_VERIFY" -eq 0 ] || scope_refuse "cannot be combined with --no-verify; it runs the checks on the named paths only"
+    [ "$SCOPE_AMEND" -eq 0 ] || scope_refuse "cannot be combined with --amend; HEAD may be another session's commit"
+    [ -z "$PATHSPEC_FROM_FILE" ] || scope_refuse "does not support --pathspec-from-file; pass explicit paths"
+    [ "$SCOPE_EXCLUSION" -eq 0 ] || scope_refuse "does not support exclusion pathspecs; pass explicit paths"
+    [ "$PATHSPEC_COUNT" -gt 0 ] || scope_refuse "requires explicit path arguments"
+fi
+
+# --force-add bypasses .gitignore, so it is limited to explicitly named files.
+# Force-adding a directory would sweep in everything ignored beneath it (build
+# output, secrets, caches); a directory that belongs in git gets unignored.
+if [ "$FORCE_ADD" -eq 1 ]; then
+    force_refuse() {
+        echo "error: --force-add $1" >&2
+        exit 1
+    }
+    [ "$ALLOW_ALL_STAGED" -eq 0 ] || force_refuse "cannot be combined with --all-staged"
+    [ -z "$PATHSPEC_FROM_FILE" ] || force_refuse "does not support --pathspec-from-file; pass explicit file paths"
+    [ "$SCOPE_EXCLUSION" -eq 0 ] || force_refuse "does not support exclusion pathspecs; pass explicit file paths"
+    [ "$PATHSPEC_COUNT" -gt 0 ] || force_refuse "requires explicit file paths"
+    for force_path in "${PATHSPECS[@]}"; do
+        case "$force_path" in
+            :*) force_refuse "takes literal file paths, not pathspec magic: $force_path" ;;
+            *'*'*|*'?'*|*'['*) force_refuse "takes literal file paths, not globs: $force_path" ;;
+        esac
+        if [ -d "$force_path" ] && [ ! -L "$force_path" ]; then
+            force_refuse "refuses directory '$force_path': force-adding it would stage everything ignored beneath it. If the whole directory belongs in git, unignore it in .gitignore instead; otherwise name the files."
+        fi
+        if [ ! -f "$force_path" ] && [ ! -L "$force_path" ]; then
+            force_refuse "needs an existing file: $force_path"
+        fi
+    done
+    unset force_path
+fi
+
+# Validate --pathspec-from-file after the full parse so --pathspec-file-nul
+# is honored regardless of flag order.
+if [ -n "$PATHSPEC_FROM_FILE" ]; then
+    _original_psfile="$PATHSPEC_FROM_FILE"
+    materialize_pathspec_file "$PATHSPEC_FROM_FILE"
+    if [ "$MATERIALIZED_PATHSPEC_FILE" != "$_original_psfile" ]; then
+        rewrite_forward_pathspec_file "$_original_psfile" "$MATERIALIZED_PATHSPEC_FILE"
+    fi
+    if pathspec_file_has_positive "$MATERIALIZED_PATHSPEC_FILE"; then
+        PATHSPEC_COUNT=$((PATHSPEC_COUNT + 1))
+    fi
+fi
 
 if [ "$PATHSPEC_COUNT" -eq 0 ] && [ "$ALLOW_ALL_STAGED" -ne 1 ] && [ "$ALLOW_EMPTY" -ne 1 ]; then
     echo "🚫 Refusing implicit whole-index commit in shared repo" >&2
@@ -198,11 +744,29 @@ hook_allows_untracked_dirty_guard_relaxation() {
 
     # The bundled auto-stage hook captures the staged set and always runs
     # prek/pre-commit with `--files <staged>`, which avoids pre-commit's
-    # repo-wide stash/restore path. Symlinked and copied installs both work
-    # because grep reads the target file contents.
+    # repo-wide stash/restore path. Older copies fell back to a bare stashing
+    # run for deletion-only/empty commits, so match the current invocation.
+    # Symlinked and copied installs both work because grep reads the target
+    # file contents.
     if grep -Fq "Pre-commit hook with auto-staging and commit serialization." "$hook_path" 2>/dev/null && \
-       grep -Fq 'run --files "${ORIGINALLY_STAGED_FILES[@]}"' "$hook_path" 2>/dev/null; then
+       grep -Fq 'run --files "${HOOK_FILES[@]}"' "$hook_path" 2>/dev/null; then
         return 0
+    fi
+
+    # The wrapper setup-shared-checkout.sh installs execs that hook through a
+    # HOOK= path (often $HOME-relative); judge the script it points at.
+    if grep -Fq "Installed by gptme-contrib scripts/git/setup-shared-checkout.sh" "$hook_path" 2>/dev/null; then
+        local target
+        target="$(sed -n 's/^HOOK="\(.*\)"$/\1/p' "$hook_path" | head -n 1)"
+        # shellcheck disable=SC2016  # literal $HOME as written in the wrapper
+        target="${target/#\$HOME/$HOME}"
+        # Undo the setup script's double-quote escaping (\\ \" \$ \`).
+        target="$(printf '%s' "$target" | sed 's/\\\([\\"$`]\)/\1/g')"
+        if [ -n "$target" ] && [ "$target" != "$hook_path" ] && [ -f "$target" ] && \
+           ! grep -Fq "Installed by gptme-contrib scripts/git/setup-shared-checkout.sh" "$target" 2>/dev/null; then
+            hook_allows_untracked_dirty_guard_relaxation "$target"
+            return $?
+        fi
     fi
 
     return 1
@@ -298,7 +862,10 @@ check_clean_worktree_for_hooks() {
         echo "   In this shared repo, prek/pre-commit may stash+restore unrelated files" >&2
         echo "   and corrupt the index (issue #642)." >&2
         echo "" >&2
-        echo "   Clean the worktree first, or after manual verification rerun with:" >&2
+        echo "   To check and commit only your own paths:" >&2
+        echo "     git-safe-commit --scope-only <your-files> -m 'your message'" >&2
+        echo "" >&2
+        echo "   Or clean the worktree first, or after manual verification rerun with:" >&2
         echo "     git-safe-commit ... --no-verify" >&2
         echo "" >&2
         echo "   Sample dirty paths:" >&2
@@ -324,6 +891,247 @@ check_clean_worktree_for_hooks() {
     fi
 }
 
+auto_format_python_pathspecs() {
+    [ "${GIT_SAFE_COMMIT_AUTO_FORMAT:-0}" = "1" ] || return 0
+    [ "$NO_VERIFY" -ne 1 ] || return 0
+    local -a python_files=() ls_files_flags=(--cached --others)
+    local f repo_root path
+    repo_root="$(git rev-parse --show-toplevel)" || return 1
+    # --force-add names ignored files on purpose; --exclude-standard would drop them.
+    [ "$FORCE_ADD" -eq 1 ] || ls_files_flags+=(--exclude-standard)
+    for f in "${PATHSPECS[@]}"; do
+        case "$f" in
+            *.py)
+                [ -f "$f" ] || continue
+                # Git normalizes absolute and cwd-relative paths for prek,
+                # whose file selection runs at the repository root.
+                while IFS= read -r -d '' path; do
+                    python_files+=("$path")
+                done < <(git ls-files "${ls_files_flags[@]}" --full-name -z -- "$f")
+                ;;
+        esac
+    done
+    [ "${#python_files[@]}" -gt 0 ] || return 0
+    if ! command -v prek >/dev/null 2>&1; then
+        echo "error: GIT_SAFE_COMMIT_AUTO_FORMAT=1 requires prek" >&2
+        return 1
+    fi
+    # Use the repository's pinned formatter. A rewrite exits nonzero; require
+    # a clean second pass so an actual formatter failure cannot be swallowed.
+    # --files avoids prek's staged-files stash/restore cycle.
+    echo "Auto-formatting ${#python_files[@]} Python file(s) with the pinned ruff-format hook..." >&2
+    (cd "$repo_root" && prek run ruff-format --files "${python_files[@]}") ||
+        (cd "$repo_root" && prek run ruff-format --files "${python_files[@]}")
+}
+
+_gsc_submodule_git() {
+    # Parent GIT_INDEX_FILE / GIT_DIR would make `git -C sub` operate on the
+    # parent repo. Always strip them for submodule queries.
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+        -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+        git -C "$1" "${@:2}"
+}
+
+_gsc_is_gitlink() {
+    # True only when $path is *itself* a gitlink. A directory pathspec
+    # (`.` or `vendor`) lists its descendants under `git ls-files -s`, so we
+    # must match the exact path rather than the first line — otherwise any
+    # directory containing a submodule (or the repo root, whose `.git` always
+    # exists) is misclassified and the whole pathspec is routed through the
+    # single-gitlink staging path instead of the nested scan.
+    local path="$1" entry mode toplevel
+    entry="$(git ls-files -s -- "$path" 2>/dev/null | awk -F'\t' -v p="$path" '$2 == p { print $1; exit }')"
+    mode="${entry%% *}"
+    if [ "$mode" = "160000" ]; then
+        return 0
+    fi
+    entry="$(git ls-tree HEAD -- "$path" 2>/dev/null | awk -F'\t' -v p="$path" '$2 == p { print $1; exit }')"
+    mode="${entry%% *}"
+    if [ "$mode" = "160000" ]; then
+        return 0
+    fi
+    # Untracked nested repo / newly-added submodule: not in the index or
+    # HEAD yet, but `git add` would still record its worktree HEAD as a
+    # gitlink (160000) — route it through the guarded staging path too.
+    # Never the superproject root: `.git` always exists there, and the root
+    # is a directory pathspec, not a nested repo.
+    [ -d "$path" ] || return 1
+    [ -e "$path/.git" ] || return 1
+    toplevel="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    [ "$(cd "$path" 2>/dev/null && pwd -P)" != "$toplevel" ]
+}
+
+# Emit the path of every gitlink nested *inside* a pathspec (not the
+# pathspec itself).  Called for non-gitlink directory pathspecs so we can
+# route each submodule through _gsc_stage_gitlink_path before the
+# directory-level `git add` descends and records the wrong worktree HEAD.
+#
+# Two classes detected:
+#   tracked   — mode-160000 entries already in the index
+#   untracked — nested repos (.git present) not yet indexed; `git add`
+#               would record their worktree HEAD as a gitlink
+#
+# Deduplicates via a local associative array so each path is emitted once.
+_gsc_find_gitlinks_under() {
+    local ps="$1"
+    local line path mode nested
+    local -A seen=()
+
+    # Tracked gitlinks in the index (GIT_INDEX_FILE set to snapshot by caller).
+    while IFS= read -r -d '' line; do
+        [ -z "$line" ] && continue
+        mode="${line%% *}"
+        if [ "$mode" = "160000" ]; then
+            path="${line##*$'\t'}"
+            if [ -z "${seen[$path]:-}" ]; then
+                seen["$path"]=1
+                printf '%s\n' "$path"
+            fi
+        fi
+    done < <(git ls-files -sz -- "$ps" 2>/dev/null)
+
+    # Untracked nested repos: ls-files --others --directory lists untracked
+    # directories with a trailing '/'; probe each for a .git entry.
+    #
+    # Scan twice: once with --exclude-standard (the common case) and once
+    # without it.  Without --exclude-standard, gitignore'd content counts as
+    # untracked, so an ignored nested repo (e.g. a submodule path listed in
+    # .gitignore, or a nested repo under an ignored directory) is still
+    # detected — otherwise `git add <dir>` would descend into it and record
+    # its worktree HEAD as a gitlink, invisible to the guard.
+    while IFS= read -r -d '' path; do
+        path="${path%/}"
+        [ -z "$path" ] && continue
+        # A pathspec that is itself an untracked nested repo is handled by
+        # _gsc_is_gitlink directly; never emit the pathspec as one of its own
+        # nested gitlinks. Do NOT `continue` on the pathspec here: when it is
+        # a plain untracked *directory*, `--directory` collapsed its whole
+        # subtree to this single entry, and the re-list below is the only
+        # thing that finds a repo nested inside it (otherwise `git add <ps>`
+        # descends into that repo and records its worktree HEAD unguarded).
+        if [ -e "$path/.git" ] && [ "$path" != "$ps" ]; then
+            if [ -z "${seen[$path]:-}" ]; then
+                seen["$path"]=1
+                printf '%s\n' "$path"
+            fi
+        elif [ -d "$path" ]; then
+            # --directory collapses an untracked directory to a single
+            # trailing-slash entry, so a repo nested *deeper* inside it
+            # (e.g. `vendor/newdir/sub`) is never listed by the scan above —
+            # `git add vendor` would then descend into it and record that
+            # repo's worktree HEAD as a gitlink.  Re-list the subtree without
+            # --directory: git emits nested repos at any depth with a trailing
+            # '/'.  Scoped to the untracked directory, so cost is bounded to
+            # directories actually under the pathspec.
+            while IFS= read -r -d '' nested; do
+                nested="${nested%/}"
+                [ -z "$nested" ] && continue
+                [ "$nested" = "$ps" ] && continue
+                if [ -e "$nested/.git" ] && [ -z "${seen[$nested]:-}" ]; then
+                    seen["$nested"]=1
+                    printf '%s\n' "$nested"
+                fi
+            done < <(
+                git ls-files -z --others --exclude-standard -- "$path" 2>/dev/null
+                git ls-files -z --others -- "$path" 2>/dev/null
+            )
+        fi
+    done < <(
+        git ls-files -z --others --directory --exclude-standard -- "$ps" 2>/dev/null
+        git ls-files -z --others --directory -- "$ps" 2>/dev/null
+    )
+}
+
+_gsc_stage_gitlink_path() {
+    # Never `git add` a gitlink: that records the submodule *worktree* HEAD,
+    # which in a shared checkout is often a sibling's feature branch (e.g. a
+    # concurrent session mid-way through unrelated submodule work).
+    local path="$1"
+    local head_sha wt_head default_ref idx_sha
+
+    head_sha="$(git ls-tree HEAD -- "$path" 2>/dev/null | awk '{ print $3; exit }')"
+
+    wt_head="$(_gsc_submodule_git "$path" rev-parse HEAD 2>/dev/null || true)"
+    if [ -z "$wt_head" ]; then
+        echo "error: '$path' is a gitlink but submodule HEAD is unreadable" >&2
+        return 1
+    fi
+    if [ "$wt_head" = "$head_sha" ]; then
+        # Already committed at this SHA — but if the path is missing from the
+        # index (e.g. after `git rm --cached`), stage it or the commit fails.
+        if git ls-files -s -- "$path" 2>/dev/null | grep -q .; then
+            return 0
+        fi
+        if ! git update-index --add --cacheinfo 160000 "$wt_head" "$path"; then
+            echo "error: failed to re-stage gitlink '$path' at HEAD SHA ${wt_head:0:12} (git update-index failed)" >&2
+            return 1
+        fi
+        echo "gitlink '$path' re-staged at HEAD SHA ${wt_head:0:12} (was missing from index)" >&2
+        return 0
+    fi
+
+    # A staged gitlink entry already present in the index must be respected.
+    # If it differs from HEAD it was set deliberately (e.g. via
+    # `git update-index --cacheinfo`, which this script's own error message
+    # recommends for pointing at an intended public SHA). Overwriting it with
+    # the worktree HEAD would silently clobber the intended pointer — and
+    # because `git commit <pathspec>` re-stages from the worktree, that wrong
+    # SHA is also what would actually be committed. So: no-op when the index
+    # already matches the worktree; otherwise refuse rather than guess whether
+    # the worktree should advance the staged value. Only advance from the
+    # worktree when the index is clean at HEAD (or the path is absent).
+    idx_sha="$(git ls-files -s -- "$path" 2>/dev/null | awk '{ print $2; exit }')"
+    if [ -n "$idx_sha" ] && [ "$idx_sha" != "$head_sha" ]; then
+        if [ "$idx_sha" = "$wt_head" ]; then
+            return 0
+        fi
+        echo "error: gitlink '$path' has a staged SHA ${idx_sha:0:12} that differs from HEAD ${head_sha:0:12} and the submodule worktree ${wt_head:0:12}" >&2
+        echo "   Refusing to clobber the staged pointer. Either commit it directly (git commit $path)," >&2
+        echo "   or unstage it (git rm --cached $path) and stage the intended public SHA." >&2
+        return 1
+    fi
+
+    default_ref="$(_gsc_submodule_git "$path" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+    if [ -z "$default_ref" ]; then
+        if _gsc_submodule_git "$path" rev-parse --verify origin/master >/dev/null 2>&1; then
+            default_ref="origin/master"
+        elif _gsc_submodule_git "$path" rev-parse --verify origin/main >/dev/null 2>&1; then
+            default_ref="origin/main"
+        fi
+    fi
+    if [ -n "$default_ref" ] && \
+        _gsc_submodule_git "$path" merge-base --is-ancestor "$wt_head" "$default_ref" 2>/dev/null; then
+        if ! git update-index --add --cacheinfo 160000 "$wt_head" "$path"; then
+            echo "error: failed to stage gitlink '$path' from worktree HEAD ${wt_head:0:12} (git update-index failed)" >&2
+            return 1
+        fi
+        echo "gitlink '$path' staged from worktree HEAD ${wt_head:0:12} (on $default_ref)" >&2
+        return 0
+    fi
+
+    if [ -z "$default_ref" ] && _gsc_submodule_git "$path" remote get-url origin >/dev/null 2>&1; then
+        # origin exists but its default branch is unknown: no origin/HEAD and
+        # neither origin/master nor origin/main. Still refuse (fail closed),
+        # but say what is actually missing.
+        echo "error: refusing to git-add gitlink '$path' from worktree HEAD ${wt_head:0:12} (cannot resolve origin's default branch: no origin/HEAD, origin/master or origin/main)" >&2
+        echo "   Set it with: git -C $path remote set-head origin --auto" >&2
+    elif [ -z "$default_ref" ]; then
+        # No origin remote at all: reachability is unverifiable. Refusing is
+        # deliberate — a remote-less nested repo's worktree HEAD could be a
+        # sibling's in-progress branch just as easily as a remote-backed one,
+        # and there is no public SHA to fall back to. Callers who really mean
+        # to record this SHA can stage it explicitly with
+        # `git update-index --cacheinfo 160000 <sha> $path`.
+        echo "error: refusing to git-add gitlink '$path' from worktree HEAD ${wt_head:0:12} (submodule has no origin remote; reachability cannot be verified)" >&2
+    else
+        echo "error: refusing to git-add gitlink '$path' from worktree HEAD ${wt_head:0:12} (not reachable from $default_ref)" >&2
+    fi
+    echo "   A sibling likely has this submodule on a feature branch. Stage the intended public SHA:" >&2
+    echo "     git update-index --cacheinfo 160000 <origin/master-sha> $path" >&2
+    echo "   Do not checkout the submodule — that clobbers concurrent work." >&2
+    return 1
+}
+
 stage_explicit_pathspecs() {
     if [ "${#PATHSPECS[@]}" -eq 0 ]; then
         return 0
@@ -340,7 +1148,143 @@ stage_explicit_pathspecs() {
     # `git commit <path>` rejects untracked pathspecs with "did not match
     # any file(s) known to git", which forces an awkward `git add` step
     # exactly when the wrapper is supposed to remove it.
-    git add -- "${PATHSPECS[@]}"
+    #
+    # Snapshot + add + install under git's index.lock so a concurrent raw
+    # `git add` cannot sneak a blob into the index between the pre-add
+    # snapshot and our add (that window used to record the sibling's blob
+    # as GSC_ABORT_AFTER and revert it on abort). The dump is the full
+    # `ls-files --stage` record per path, including unmerged 1/2/3, so
+    # abort restore can put a conflict back instead of collapsing it to
+    # a fabricated stage-0 resolution.
+    local -A entries_before=() entries_after=()
+    local path git_add_exit=0
+    local index_path lock_path tmp_index
+    local old_gif="${GIT_INDEX_FILE-}"
+
+    index_path="$(gsc_absolute_git_path index)"
+    lock_path="${index_path}.lock"
+    if ! gsc_acquire_index_lock "$lock_path"; then
+        echo "error: could not lock index to stage pathspecs" >&2
+        return 1
+    fi
+
+    tmp_index="$(mktemp "${index_path}.gsc.XXXXXX")" || {
+        echo "error: could not snapshot index to stage pathspecs" >&2
+        gsc_release_index_lock
+        return 1
+    }
+    # Fresh `git init` has no .git/index yet (git creates it lazily on the
+    # first add). `cp -p` would fail and block the initial commit; an empty
+    # mktemp file is also invalid ("index file smaller than expected").
+    # Write a real empty index so git add can proceed.
+    if [ -e "$index_path" ]; then
+        if ! cp -p "$index_path" "$tmp_index"; then
+            echo "error: could not snapshot index to stage pathspecs" >&2
+            rm -f "$tmp_index"
+            gsc_release_index_lock
+            return 1
+        fi
+    else
+        rm -f "$tmp_index"
+        if ! GIT_INDEX_FILE="$tmp_index" git read-tree --empty; then
+            echo "error: could not create empty index to stage pathspecs" >&2
+            gsc_release_index_lock
+            return 1
+        fi
+    fi
+
+    GIT_INDEX_FILE="$tmp_index"
+    export GIT_INDEX_FILE
+    gsc_load_ls_files_map entries_before
+    # Snapshot AFTER even when git add returns non-zero: a mixed pathspec
+    # list stages the valid paths and then fails (typo, ignored file).
+    # Returning here would leave those paths in GSC_ABORT_PATHS's blind
+    # spot — staged-but-uncommitted, the sweep-class bug this trap exists
+    # to close.
+    # Format inside the same index transaction, before the first add. Abort
+    # tracking then retains the original index entries, including deliberate
+    # staged content; no later re-stage overwrites GSC_ABORT_BEFORE.
+    #
+    # Gitlinks are staged separately: `git add` on a gitlink path records the
+    # submodule's current *worktree* HEAD, not the intended committed SHA, so
+    # they're routed through _gsc_stage_gitlink_path instead of a plain add.
+    #
+    # For directory pathspecs (e.g. `vendor` or `.`), `git add` would also
+    # descend into any nested submodule and record the worktree HEAD — even
+    # when the direct path is not itself a gitlink.  Pre-scan each non-gitlink
+    # pathspec for gitlinks nested beneath it; route those through the guarded
+    # staging path and exclude them from the `git add` via :(exclude).
+    local -a add_paths=() gitlink_paths=() exclude_gitlink_args=()
+    local sub
+    for path in "${PATHSPECS[@]}"; do
+        if _gsc_is_gitlink "$path"; then
+            gitlink_paths+=("$path")
+        else
+            while IFS= read -r sub; do
+                [ -z "$sub" ] && continue
+                gitlink_paths+=("$sub")
+                exclude_gitlink_args+=(":(exclude)$sub")
+            done < <(_gsc_find_gitlinks_under "$path")
+            add_paths+=("$path")
+        fi
+    done
+    if auto_format_python_pathspecs; then
+        if [ "${#add_paths[@]}" -gt 0 ]; then
+            local -a add_flags=()
+            [ "$FORCE_ADD" -eq 1 ] && add_flags=(-f)
+            git add "${add_flags[@]}" -- "${add_paths[@]}" "${exclude_gitlink_args[@]}" || git_add_exit=$?
+        fi
+    else
+        git_add_exit=$?
+    fi
+    for path in "${gitlink_paths[@]}"; do
+        _gsc_stage_gitlink_path "$path" || git_add_exit=$?
+    done
+    gsc_load_ls_files_map entries_after
+    if [ -n "$old_gif" ]; then
+        GIT_INDEX_FILE="$old_gif"
+        export GIT_INDEX_FILE
+    else
+        unset GIT_INDEX_FILE
+    fi
+
+    # Paths with embedded newlines are excluded from abort tracking: the
+    # per-path dump and the `update-index --index-info` restore feed are both
+    # newline-delimited, so such a record would split and corrupt the restore.
+    # Newline paths are documented out of scope script-wide; excluding them
+    # here means they keep whatever state exists at abort (pre-trap behavior)
+    # instead of being restored wrongly.
+    for path in "${!entries_after[@]}"; do
+        case "$path" in *$'\n'*) continue ;; esac
+        if [ "${entries_before[$path]:-}" != "${entries_after[$path]}" ]; then
+            GSC_ABORT_PATHS+=("$path")
+            GSC_ABORT_BEFORE["$path"]="${entries_before[$path]:-}"
+            GSC_ABORT_AFTER["$path"]="${entries_after[$path]}"
+        fi
+    done
+    # A path whose entry our add REMOVED (file deleted on disk → staged
+    # deletion) also gets its pre-run entry restored on abort.
+    for path in "${!entries_before[@]}"; do
+        case "$path" in *$'\n'*) continue ;; esac
+        if [ -z "${entries_after[$path]:-}" ]; then
+            GSC_ABORT_PATHS+=("$path")
+            GSC_ABORT_BEFORE["$path"]="${entries_before[$path]}"
+            GSC_ABORT_AFTER["$path"]=""
+        fi
+    done
+
+    # Git's install protocol: write the new index into index.lock, then
+    # rename over index. Concurrent writers fail at create(index.lock).
+    if mv "$tmp_index" "$lock_path" && mv "$lock_path" "$index_path"; then
+        GSC_HELD_INDEX_LOCK=""
+        tmp_index=""
+    else
+        echo "error: failed to install staged index" >&2
+        gsc_release_index_lock
+        [ -n "$tmp_index" ] && rm -f "$tmp_index"
+        return 1
+    fi
+    return "$git_add_exit"
 }
 
 resolve_pre_commit_hook() {
@@ -361,19 +1305,397 @@ resolve_pre_commit_hook() {
     return 1
 }
 
-LOCK_TIMEOUT=60
+# ---------------------------------------------------------------------------
+# --scope-only
+# ---------------------------------------------------------------------------
+
+# How can the installed pre-commit hook be limited to the scoped paths?
+#   none       no hook installed
+#   scoped     hook already runs `--files <staged>`; run it as is
+#   generated  prek/pre-commit shim that stashes; run the runner with --files
+#   unknown    anything else
+scope_hook_kind() {
+    local hook_path="$1"
+
+    if [ -z "$hook_path" ]; then
+        echo none
+    elif hook_allows_untracked_dirty_guard_relaxation "$hook_path" || \
+         grep -Fq "gptme-contrib: owns-generated-precommit-checks" "$hook_path" 2>/dev/null; then
+        echo scoped
+    elif grep -Eq '^# File generated by (prek|pre-commit)' "$hook_path" 2>/dev/null; then
+        echo generated
+    else
+        echo unknown
+    fi
+}
+
+# Run the pre-commit checks against $1 (a private index that differs from HEAD
+# only by the scoped paths). Must be called with cwd at the repository root.
+scope_run_precommit() {
+    local index="$1" hook_path="$2" kind runner="" config
+    local -a runner_args=() files=()
+
+    kind="$(scope_hook_kind "$hook_path")"
+    if [ "$kind" = unknown ] && [ "${GIT_SAFE_COMMIT_DIRTY_GUARD:-default}" = "off" ]; then
+        kind=scoped
+    fi
+
+    case "$kind" in
+        none)
+            return 0
+            ;;
+        scoped)
+            env GIT_INDEX_FILE="$index" \
+                GIT_SAFE_COMMIT_LOCK_HELD=1 \
+                GIT_SAFE_COMMIT_MANUAL_PRECOMMIT=1 \
+                "$hook_path"
+            return $?
+            ;;
+        unknown)
+            echo "error: --scope-only cannot limit the checks in '$hook_path' to the named paths" >&2
+            echo "   It is neither a prek/pre-commit hook nor one that runs on staged files only." >&2
+            echo "   Install one with scripts/git/setup-shared-checkout.sh, or, if that hook never" >&2
+            echo "   stashes or rewrites other files, rerun with GIT_SAFE_COMMIT_DIRTY_GUARD=off." >&2
+            return 1
+            ;;
+    esac
+
+    # generated: honor the shim's config, default to .pre-commit-config.yaml.
+    config="$(sed -n "s/.*--config=[\"']\{0,1\}\([^\"' )]*\).*/\1/p" "$hook_path" | head -n 1)"
+    if [ -n "$config" ] && [ "$config" != ".pre-commit-config.yaml" ]; then
+        runner_args+=(--config "$config")
+    fi
+    config="${config:-.pre-commit-config.yaml}"
+    if [ ! -f "$config" ] && grep -Fq -- "--skip-on-missing-config" "$hook_path"; then
+        return 0
+    fi
+    # The runner reads its policy from the worktree; another session's
+    # in-flight config edit must not decide whether this commit passes.
+    if ! GIT_INDEX_FILE="$index" git diff --quiet -- ":(literal)$config"; then
+        echo "error: --scope-only refuses to check against uncommitted changes to $config" >&2
+        echo "   Add it to the scope, or commit it first." >&2
+        return 1
+    fi
+    for runner in prek pre-commit ""; do
+        [ -n "$runner" ] && command -v "$runner" >/dev/null 2>&1 && break
+    done
+    if [ -z "$runner" ]; then
+        echo "error: --scope-only needs prek or pre-commit on PATH to run the installed checks" >&2
+        return 1
+    fi
+    mapfile -d '' -t files < <(scope_changed_paths "$index")
+    # --files never stashes. Both runners drop deleted paths themselves and
+    # still run always_run hooks.
+    env GIT_INDEX_FILE="$index" GIT_SAFE_COMMIT_LOCK_HELD=1 \
+        "$runner" run "${runner_args[@]}" --files "${files[@]}"
+}
+
+# NUL-delimited, root-relative paths where index $1 differs from HEAD.
+# --no-renames so both halves of a rename are listed.
+scope_changed_paths() {
+    GIT_INDEX_FILE="$1" git diff --cached --name-only --no-renames -z \
+        --ignore-submodules=none "$SCOPE_BASE_TREE" --
+}
+
+# Build a hooks directory with every installed hook except pre-commit, which
+# already ran. Hooks are exec'd by their real path, so $0-relative lookups keep
+# working, and they see the caller's git config instead of our hooksPath.
+# `git commit --no-verify` is not equivalent: it also skips commit-msg.
+scope_prepare_hooks_dir() {
+    local src="$1" dest="$2" hook name restore
+
+    mkdir "$dest" || return 1
+    if [ -n "${GIT_CONFIG_PARAMETERS:-}" ]; then
+        printf -v restore 'export GIT_CONFIG_PARAMETERS=%q' "$GIT_CONFIG_PARAMETERS"
+    else
+        restore="unset GIT_CONFIG_PARAMETERS"
+    fi
+    for hook in "$src"/*; do
+        name="${hook##*/}"
+        if [ ! -f "$hook" ] || [ ! -x "$hook" ] || [ "$name" = pre-commit ]; then
+            continue
+        fi
+        printf '#!/usr/bin/env bash\n%s\nexec %q "$@"\n' "$restore" "$hook" > "$dest/$name" || return 1
+        chmod +x "$dest/$name" || return 1
+    done
+}
+
+# Commit exactly PATHSPECS. The caller holds the commit lock and has staged
+# them. Returns git commit's status.
+run_scope_only_commit() {
+    local toplevel git_dir_abs hooks_dir hook_path="" index path entry
+
+    toplevel="$(git rev-parse --show-toplevel)" || return 1
+    git_dir_abs="$(cd "$GIT_DIR" && pwd -P)" || return 1
+    # Inside the git dir rather than $TMPDIR: on a noexec /tmp git would
+    # silently skip every hook.
+    SCOPE_TMP_DIR="$(mktemp -d "$git_dir_abs/gsc-scope.XXXXXX")" || return 1
+    index="$SCOPE_TMP_DIR/index"
+
+    SCOPE_BASE_TREE="$(git rev-parse --verify --quiet 'HEAD^{tree}')" || \
+        SCOPE_BASE_TREE="$(git hash-object -t tree /dev/null)" || return 1
+
+    # Private index = HEAD + the scoped entries from the shared index, so that
+    # checks reading `git diff --cached` see this commit and nothing another
+    # session has staged.
+    if git rev-parse --verify --quiet HEAD >/dev/null; then
+        GIT_INDEX_FILE="$index" git read-tree HEAD || return 1
+    else
+        GIT_INDEX_FILE="$index" git read-tree --empty || return 1
+    fi
+    GIT_INDEX_FILE="$index" git ls-files --full-name -z -- "${PATHSPECS[@]}" > "$SCOPE_TMP_DIR/drop" || return 1
+    git ls-files --full-name --stage -z -- "${PATHSPECS[@]}" > "$SCOPE_TMP_DIR/entries" || return 1
+    while IFS= read -r -d '' entry; do
+        # "<mode> <sha> <stage>\t<path>"; a conflict has no stage-0 entry.
+        path="${entry%%$'\t'*}"
+        if [ "${path##* }" != 0 ]; then
+            echo "error: --scope-only path is unmerged: ${entry#*$'\t'}" >&2
+            return 1
+        fi
+    done < "$SCOPE_TMP_DIR/entries"
+    (cd "$toplevel" && GIT_INDEX_FILE="$index" git update-index -z --force-remove --stdin < "$SCOPE_TMP_DIR/drop") || return 1
+    (cd "$toplevel" && GIT_INDEX_FILE="$index" git update-index -z --index-info < "$SCOPE_TMP_DIR/entries") || return 1
+    GIT_INDEX_FILE="$index" git update-index -q --refresh >/dev/null 2>&1 || true
+
+    scope_changed_paths "$index" > "$SCOPE_TMP_DIR/paths" || return 1
+    if [ ! -s "$SCOPE_TMP_DIR/paths" ]; then
+        echo "error: --scope-only: the named paths have no changes to commit" >&2
+        return 1
+    fi
+
+    hooks_dir="$(cd "$toplevel" && git rev-parse --path-format=absolute --git-path hooks)" || return 1
+    if [ -f "$hooks_dir/pre-commit" ] && [ -x "$hooks_dir/pre-commit" ]; then
+        hook_path="$hooks_dir/pre-commit"
+    fi
+    # git runs hooks from the top of the worktree.
+    if ! (cd "$toplevel" && scope_run_precommit "$index" "$hook_path"); then
+        echo "error: --scope-only checks failed; nothing was committed" >&2
+        echo "   Review the output above and any files the checks rewrote, then rerun." >&2
+        return 1
+    fi
+
+    # A hook may have staged formatter fixes into the private index, so list
+    # again, and commit only what was checked.
+    scope_changed_paths "$index" > "$SCOPE_TMP_DIR/paths" || return 1
+    if [ ! -s "$SCOPE_TMP_DIR/paths" ]; then
+        echo "error: --scope-only: the checks left no changes to commit" >&2
+        return 1
+    fi
+    : > "$SCOPE_TMP_DIR/pathspecs"
+    while IFS= read -r -d '' path; do
+        # `git commit --only` re-reads the worktree; refuse if a path changed
+        # after it was checked. git diff ignores untracked files, so a deleted
+        # path that is back on disk needs its own test.
+        if ! GIT_INDEX_FILE="$index" git diff --quiet --ignore-submodules=dirty -- ":(top,literal)$path" || \
+           { [ -z "$(GIT_INDEX_FILE="$index" git ls-files -- ":(top,literal)$path")" ] && \
+             { [ -e "$toplevel/$path" ] || [ -L "$toplevel/$path" ]; }; }; then
+            echo "error: --scope-only path changed while its checks ran: $path" >&2
+            return 1
+        fi
+        printf ':(top,literal)%s\0' "$path" >> "$SCOPE_TMP_DIR/pathspecs"
+    done < "$SCOPE_TMP_DIR/paths"
+
+    scope_prepare_hooks_dir "$hooks_dir" "$SCOPE_TMP_DIR/hooks" || return 1
+    # Explicit --only also makes git reject -a, -i/--include and -p.
+    env GIT_SAFE_COMMIT_LOCK_HELD=1 git -c core.hooksPath="$SCOPE_TMP_DIR/hooks" \
+        commit "${COMMIT_OPTIONS[@]}" --only \
+        --pathspec-from-file="$SCOPE_TMP_DIR/pathspecs" --pathspec-file-nul
+}
+
+# A lock timeout with no diagnostics forces a manual `ps -ef | grep git-safe-commit`
+# hunt while every other session in the shared worktree is also stuck on the same
+# flock. get_commit_lock_holder_pids/lslocks/lsof degrade gracefully when the
+# corresponding tool isn't installed, so this works on a minimal container too.
+# True when PID is this shell or one of its descendants. Subshells and children
+# inherit the lock fd, so fuser lists them beside the real holder (#1771).
+_pid_descends_from_self() {
+    local pid="$1" stat rest depth=0
+    while [ -n "$pid" ] && [ "$depth" -lt 64 ]; do
+        # Match before the init cutoff: the waiter itself may be PID 1.
+        [ "$pid" = "$$" ] && return 0
+        [ "$pid" -gt 1 ] || return 1
+        stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+        rest="${stat##*) }"   # comm may contain spaces; ppid is field 2 after it
+        pid="$(printf '%s' "$rest" | cut -d' ' -f2)"
+        depth=$((depth + 1))
+    done
+    return 1
+}
+
+get_commit_lock_holder_pids() {
+    local lockfile="$1"
+    local raw pid
+    local -a holder_pids=()
+
+    if ! command -v fuser >/dev/null 2>&1; then
+        return 0
+    fi
+
+    raw="$(fuser "$lockfile" 2>/dev/null || true)"
+    for pid in $raw; do
+        # Some fuser builds/variants append an access letter to the PID
+        # (e.g. "1234c"); strip a trailing non-digit run so we still match.
+        pid="${pid%%[!0-9]*}"
+        case "$pid" in
+            ''|*[!0-9]*)
+                continue
+                ;;
+        esac
+        # fuser also sees its own short-lived capture subshell; a PID that is
+        # already gone cannot be holding the lock.
+        if [ -d /proc/self ] && [ ! -d "/proc/$pid" ]; then
+            continue
+        fi
+        if ! _pid_descends_from_self "$pid"; then
+            holder_pids+=("$pid")
+        fi
+    done
+
+    if [ "${#holder_pids[@]}" -gt 0 ]; then
+        printf '%s\n' "${holder_pids[*]}"
+    fi
+}
+
+resolve_lockfile_display() {
+    local lockfile="$1"
+    local resolved=""
+
+    # Shell-only resolution: the diagnostic path must not depend on python3
+    # (this script is meant to work on minimal containers too).
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$lockfile" 2>/dev/null || true)"
+    fi
+    if [ -z "$resolved" ] && command -v realpath >/dev/null 2>&1; then
+        resolved="$(realpath "$lockfile" 2>/dev/null || true)"
+    fi
+
+    printf '%s\n' "${resolved:-$lockfile}"
+}
+
+get_commit_lock_lslocks_rows() {
+    local lockfile_display="$1"
+
+    if ! command -v lslocks >/dev/null 2>&1; then
+        return 0
+    fi
+
+    lslocks --noheadings --output PID,COMMAND,PATH 2>/dev/null | \
+        awk -v path="$lockfile_display" '$NF == path { print }' || true
+}
+
+get_commit_lock_lsof_rows() {
+    local lockfile="$1"
+
+    if ! command -v lsof >/dev/null 2>&1; then
+        return 0
+    fi
+
+    lsof "$lockfile" 2>/dev/null | tail -n +2 || true
+}
+
+describe_commit_lockfile() {
+    local lockfile="$1"
+    local stat_out size inode mtime mtime_iso
+
+    if [ ! -e "$lockfile" ]; then
+        echo "missing"
+        return 0
+    fi
+
+    # GNU coreutils stat first, then BSD/macOS stat; no python3 dependency.
+    if ! stat_out="$(stat -c '%s %i %Y' "$lockfile" 2>/dev/null)"; then
+        stat_out="$(stat -f '%z %i %m' "$lockfile" 2>/dev/null || true)"
+    fi
+    if [ -z "$stat_out" ]; then
+        echo "exists (stat unavailable)"
+        return 0
+    fi
+
+    read -r size inode mtime <<< "$stat_out"
+    # GNU date uses -d "@epoch"; BSD/macOS date uses -r epoch.
+    if ! mtime_iso="$(date -u -d "@$mtime" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
+        mtime_iso="$(date -u -r "$mtime" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' "$mtime")"
+    fi
+    printf 'exists size=%sB inode=%s mtime=%s\n' "$size" "$inode" "$mtime_iso"
+}
+
+emit_commit_lock_diagnostics() {
+    local lockfile="$1"
+    local lockfile_display="$2"
+    local holder_pids
+    local lslocks_rows
+    local lsof_rows
+    local stat_line
+    local -a holder_pid_array=()
+
+    holder_pids="$(get_commit_lock_holder_pids "$lockfile")"
+    if [ -n "$holder_pids" ]; then
+        echo "holder pid(s): $holder_pids" >&2
+        read -r -a holder_pid_array <<< "$holder_pids"
+        ps -fp "${holder_pid_array[@]}" >&2 || true
+        return 0
+    fi
+
+    lslocks_rows="$(get_commit_lock_lslocks_rows "$lockfile_display")"
+    if [ -n "$lslocks_rows" ]; then
+        echo "holder pid(s): none via fuser; lslocks saw:" >&2
+        printf '%s\n' "$lslocks_rows" | sed 's/^/  /' >&2
+        return 0
+    fi
+
+    lsof_rows="$(get_commit_lock_lsof_rows "$lockfile")"
+    if [ -n "$lsof_rows" ]; then
+        echo "holder pid(s): none via fuser; lsof saw:" >&2
+        printf '%s\n' "$lsof_rows" | sed 's/^/  /' >&2
+        return 0
+    fi
+
+    echo "holder pid(s): none detected via fuser, lslocks, or lsof" >&2
+    stat_line="$(describe_commit_lockfile "$lockfile")"
+    echo "lockfile stat: $stat_line" >&2
+    echo "note: a leftover commit.lock file alone should not block flock; this usually means holder lookup missed a live process or another process raced the timeout" >&2
+    echo "hint: inspect with: lslocks | grep 'commit\\.lock' ; lsof \"$lockfile_display\"" >&2
+}
+
+report_commit_lock_timeout() {
+    local lockfile="$1"
+    local lock_timeout="$2"
+    local lockfile_display
+
+    lockfile_display="$(resolve_lockfile_display "$lockfile")"
+
+    echo "error: timed out waiting for commit lock after ${lock_timeout}s: $lockfile_display" >&2
+    emit_commit_lock_diagnostics "$lockfile" "$lockfile_display"
+    echo "hint: retry after the holder exits, or inspect with: ps -ef | grep -E 'git-safe-commit|pre-commit|git commit'" >&2
+}
+
+LOCK_TIMEOUT=${GIT_SAFE_COMMIT_LOCK_TIMEOUT:-60}
+case "$LOCK_TIMEOUT" in
+    *[!0-9]*)
+        echo "error: GIT_SAFE_COMMIT_LOCK_TIMEOUT must be a positive integer number of seconds" >&2
+        exit 1
+        ;;
+    *[1-9]*)
+        ;;
+    *)
+        echo "error: GIT_SAFE_COMMIT_LOCK_TIMEOUT must be a positive integer number of seconds" >&2
+        exit 1
+        ;;
+esac
+
+command -v flock >/dev/null 2>&1 || { echo "git-safe-commit: flock not found (macOS: brew install flock; Linux: util-linux)" >&2; exit 1; }
 exec 9>"$LOCKFILE"
 if ! flock --timeout "$LOCK_TIMEOUT" 9; then
-    echo "error: timed out waiting for commit lock" >&2
+    report_commit_lock_timeout "$LOCKFILE" "$LOCK_TIMEOUT"
     exit 1
 fi
 
 check_index_corruption
 
-stage_explicit_pathspecs
+stage_explicit_pathspecs || exit $?
 
 MANUAL_PRECOMMIT_RAN=0
-if [ "$NO_VERIFY" -ne 1 ]; then
+if [ "$NO_VERIFY" -ne 1 ] && [ "$SCOPE_ONLY" -ne 1 ]; then
     PRE_COMMIT_HOOK=""
     ALLOW_UNTRACKED_FOR_HOOK=0
     if PRE_COMMIT_HOOK="$(resolve_pre_commit_hook)"; then
@@ -406,7 +1728,9 @@ if [ "$NO_VERIFY" -ne 1 ]; then
     fi
 fi
 
-if [ "$NO_VERIFY" -ne 1 ] && [ "$MANUAL_PRECOMMIT_RAN" -eq 1 ]; then
+if [ "$SCOPE_ONLY" -eq 1 ]; then
+    run_scope_only_commit
+elif [ "$NO_VERIFY" -ne 1 ] && [ "$MANUAL_PRECOMMIT_RAN" -eq 1 ]; then
     # pre-commit already ran directly under the lock; use --no-verify so git
     # does not redispatch the pre-commit hook. prepare-commit-msg still runs
     # (--no-verify only skips pre-commit and commit-msg, not prepare-commit-msg).
@@ -419,6 +1743,11 @@ COMMIT_EXIT=$?
 if [ "$COMMIT_EXIT" -ne 0 ]; then
     exit "$COMMIT_EXIT"
 fi
+
+# The staged paths are now part of a commit — the abort trap must not touch
+# them. (The catastrophic-deletion auto-revert below deliberately re-stages
+# via `git reset --soft` and tells the operator so; that state is kept too.)
+GSC_COMMIT_DONE=1
 
 # Post-commit safety net: detect catastrophic index corruption (issue #642).
 # Even if pre-commit hooks pass (phantom filter suppresses warnings), verify

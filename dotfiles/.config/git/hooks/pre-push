@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pre-push hook: mass-deletion guard, force-reset guard, branch protection, worktree validation
+# Pre-push hook: history and mass-deletion guards, force-reset guard, branch protection, worktree validation
 #
 # Install globally:
 #   git config --global core.hooksPath ~/.config/git/hooks
@@ -7,6 +7,121 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(dirname "$0")"
+# Config files sit next to the *installed* hooks dir. install.sh symlinks
+# $HOME/.config/git/hooks into the shared dotfiles checkout, and ".." through a
+# symlink is resolved by the kernel against the link target — so derive the
+# config dir textually, and the agent's own allowed-repos.conf is read instead
+# of the shared checkout's template copy (see pre-commit for the full note).
+HOOK_CONF_DIR="$(dirname "$SCRIPT_DIR")"
+_read_hook_conf() {
+    # Sourced in a subshell and serialized back with `declare -p`, so a stray
+    # `exit` in a hand-edited conf cannot terminate this hook and skip the
+    # guards below it (see pre-commit for the full note).
+    local name="$1" var="$2"
+    local _serialized
+    _serialized="$(
+        set +e
+        # shellcheck source=/dev/null
+        source "$HOOK_CONF_DIR/$name"
+        declare -p "$var" 2>/dev/null || exit 1
+    )" || return 1
+    [ -n "$_serialized" ] || return 1
+    eval "${_serialized/#declare -a/declare -ga}" || return 1
+    return 0
+}
+
+# Git invokes: pre-push <remote-name> <remote-url>
+# Used to skip origin-specific work when pushing to a mirror or other remote.
+PUSH_REMOTE_NAME="${1:-}"
+
+# Ask Git to identify existing local repositories, including worktree/.git
+# aliases and gitfiles. Linked worktrees share refs in their common Git directory.
+# Git's local transport also tries an implicit .git suffix (bare or non-bare).
+# Unresolvable paths retain their lexical identity.
+_canonical_local_repository() {
+    local path="$1" git_dir common_dir
+    if git_dir="$(git rev-parse --resolve-git-dir "$path" 2>/dev/null)" ||
+       git_dir="$(git rev-parse --resolve-git-dir "$path/.git" 2>/dev/null)" ||
+       git_dir="$(git rev-parse --resolve-git-dir "$path.git/.git" 2>/dev/null)" ||
+       git_dir="$(git rev-parse --resolve-git-dir "$path.git" 2>/dev/null)"; then
+        path="$git_dir"
+        if common_dir="$(git --git-dir="$git_dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+            path="$common_dir"
+        fi
+    fi
+    realpath -m -- "$path" 2>/dev/null || printf '%s\n' "$path"
+}
+
+# Normalise a remote URL to a canonical identity string so aliases (HTTPS/SSH
+# variants, hostname case, .git suffix) compare equal. Repository path case is
+# preserved except on GitHub, where repository names are case-insensitive. Unknown shapes
+# return a non-empty but distinct string, so callers fail closed.
+_canonical_remote_url() {
+    local url="$1" file_path="" decoded="" byte
+    # Local file URLs share filesystem identity with plain paths. Decode URL
+    # escapes once (not shell escapes), preserving case and the .git suffix.
+    case "$url" in
+        file:///*) file_path="${url#file://}" ;;
+        file://localhost/*) file_path="${url#file://localhost}" ;;
+    esac
+    if [ -n "$file_path" ]; then
+        while [[ "$file_path" =~ ^([^%]*)%([[:xdigit:]]{2})(.*)$ ]]; do
+            # NUL is not a filesystem byte and cannot be represented in Bash.
+            [ "${BASH_REMATCH[2]}" = "00" ] && { printf '%s\n' "$url"; return; }
+            printf -v byte '%b' "\\x${BASH_REMATCH[2]}"
+            decoded+="${BASH_REMATCH[1]}${byte}"
+            file_path="${BASH_REMATCH[3]}"
+        done
+        url="${decoded}${file_path}"
+        _canonical_local_repository "$url"
+        return
+    fi
+    # Git also accepts bare relative paths (repo.git). Keep filesystem identity
+    # separate from network URL normalization: local paths are case-sensitive.
+    case "$url" in
+        "") return ;;
+        /*|./*|../*) _canonical_local_repository "$url"; return ;;
+        *://*|*:*) ;;
+        *) _canonical_local_repository "$url"; return ;;
+    esac
+    # SCP paths without a leading slash are relative to the SSH user's home,
+    # unlike ssh://host/path and host:/path. Hosted GitHub and GitLab repository
+    # names are exceptions shared by HTTPS and their standard SSH spellings.
+    if [[ "$url" != *://* && "$url" =~ ^([^/:]+):([^/].*)$ ]]; then
+        local scp_authority="${BASH_REMATCH[1]}" scp_path="${BASH_REMATCH[2]}"
+        local scp_host="${scp_authority##*@}" scp_user=""
+        if [[ "$scp_authority" == *@* ]]; then
+            scp_user="${scp_authority%@*}@"
+        fi
+        # tr, not ${var,,}: macOS ships bash 3.2, which rejects the bash-4 form.
+        scp_host=$(printf '%s' "$scp_host" | tr '[:upper:]' '[:lower:]')
+        case "${scp_user}${scp_host}" in
+            github.com|*@github.com|ssh.github.com|*@ssh.github.com|git@gitlab.com) ;;
+            *)
+                scp_path="${scp_path%/}"
+                printf 'scp-home:%s%s/%s\n' "$scp_user" "$scp_host" "${scp_path%.git}"
+                return
+                ;;
+        esac
+    fi
+    printf '%s\n' "$url" | sed -E \
+        -e 's#^[a-zA-Z][a-zA-Z0-9+.-]*://([^@/]+@)?##' \
+        -e 's#^[^/@:]+@##' \
+        -e 's#^([^/:]+):(22|443)(/|$)#\1\3#' \
+        -e 's#^([^/:]+):/?#\1/#' \
+        -e 's#^[^/]+@##' \
+        -e 's#/$##' \
+        -e 's#\.git$##' | awk '
+            {
+                slash = index($0, "/")
+                host = slash ? substr($0, 1, slash - 1) : $0
+                path = slash ? substr($0, slash) : ""
+                host = tolower(host)
+                if (host == "ssh.github.com") host = "github.com"
+                if (host == "github.com") path = tolower(path)
+                print host path
+            }'
+}
 
 # Read stdin before any subprocess consumes it.
 # Git provides per line: local_ref local_sha remote_ref remote_sha
@@ -16,6 +131,91 @@ STDIN_LINES=()
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
     STDIN_LINES+=("$local_ref $local_sha $remote_ref $remote_sha")
 done
+
+# Check the actual push URL, including for an explicit URL or a remote with a
+# separate pushurl. Require an exact allowlist match across transports.
+_guard_protected_history() (
+    local destination="$1" destination_label="$1" roots root object_type shallow
+    local line local_ref local_sha remote_ref remote_sha rc
+    local present_roots=()
+
+    [ -n "${STDIN_LINES[0]:-}" ] || return 0
+    if roots=$(git config --get-all push.protectedHistoryRoot); then
+        :
+    elif [ "$?" -eq 1 ]; then
+        return 0
+    else
+        echo "Blocked: could not read push.protectedHistoryRoot." >&2
+        return 1
+    fi
+
+    if [ -n "$destination" ] &&
+        git config --fixed-value --get-all push.protectedHistoryAllowedUrl "$destination" >/dev/null; then
+        return 0
+    fi
+    if [[ "$destination" =~ ^([^:/]+://)[^/@]+@(.*)$ ]]; then
+        destination_label="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+
+    # Inspect the stored history and avoid requesting configured object IDs from
+    # a promisor remote when the hook is used from a partial clone.
+    export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+    shallow=$(git rev-parse --is-shallow-repository) || return 1
+    while IFS= read -r root; do
+        if [[ ! "$root" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "Blocked: push.protectedHistoryRoot requires a full lowercase commit ID." >&2
+            return 1
+        fi
+
+        object_type=$(git cat-file --batch-check='%(objecttype)' <<< "$root") || return 1
+        case "$object_type" in
+            commit) present_roots+=("$root") ;;
+            "$root missing") ;;
+            *)
+                echo "Blocked: push.protectedHistoryRoot did not resolve to a commit." >&2
+                return 1
+                ;;
+        esac
+    done <<< "$roots"
+
+    if [ "$shallow" = false ] && [ -z "${present_roots[0]:-}" ]; then
+        return 0
+    fi
+
+    for line in "${STDIN_LINES[@]}"; do
+        IFS=' ' read -r local_ref local_sha remote_ref remote_sha <<< "$line"
+        [ "$local_ref" = "(delete)" ] && continue
+        if ! object_type=$(git cat-file -t "${local_sha}^{}" 2>/dev/null); then
+            printf 'Blocked: could not check protected history for %s when pushing to %s.\n' \
+                "$local_ref" "$destination_label" >&2
+            return 1
+        fi
+        # A tag that peels to a tree or blob has no commit ancestry.
+        [ "$object_type" = commit ] || continue
+        if [ "$shallow" = true ]; then
+            printf 'Blocked: cannot verify protected history for %s in a shallow clone when pushing to %s.\n' \
+                "$local_ref" "$destination_label" >&2
+            return 1
+        fi
+        for root in "${present_roots[@]}"; do
+            if git merge-base --is-ancestor "$root" "$local_sha"; then
+                printf 'Blocked: %s carries protected history. Destination %s is outside push.protectedHistoryAllowedUrl.\n' \
+                    "$local_ref" "$destination_label" >&2
+                return 1
+            else
+                rc=$?
+                if [ "$rc" -ne 1 ]; then
+                    printf 'Blocked: could not check protected history for %s when pushing to %s.\n' \
+                        "$local_ref" "$destination_label" >&2
+                    return 1
+                fi
+            fi
+        done
+    done
+    return 0
+)
+
+_guard_protected_history "${2:-}" || exit 1
 
 # --- Mass-deletion guard (per-commit scan) ---
 # Scans every commit in the push range for catastrophic deletions.
@@ -37,23 +237,266 @@ if [ -n "$_GUARD_SCRIPT" ]; then
     # shellcheck source=../../../scripts/git/guard-mass-delete.sh
     source "$_GUARD_SCRIPT"
 
+    # Build the per-remote exclusion list once (the push destination is constant
+    # across all refs in one invocation).  Exclude only remotes whose push URL
+    # differs from the destination so that:
+    #  - a stale tracking ref on the destination itself never hides a destructive
+    #    commit from the scan (the core P1 fix), and
+    #  - a URL alias of the destination is treated the same as its canonical name.
+    #
+    # Use argv[2] (the URL git supplies) as the identity source: it works even
+    # when the caller pushes to a bare URL instead of a configured remote name
+    # (in which case git remote get-url would fail).
+    _other_remote_prefixes=()
+    _other_fetch_patterns=()
+    _protected_ref_prefixes=()
+    _protected_fetch_patterns=()
+    _protect_remote_refs() {
+        local remote="$1" spec destination
+        _protected_ref_prefixes+=("refs/remotes/${remote}/")
+        # Tracking refs need not live under the remote's name. Protect every
+        # configured fetch destination too, including exact and wildcard maps.
+        # Ignore negative/source-only refspecs: neither writes a local ref.
+        while IFS= read -r spec; do
+            [[ "$spec" == ^* || "$spec" != *:* ]] && continue
+            destination="${spec#*:}"
+            if [ -n "$destination" ]; then
+                _protected_fetch_patterns+=("$destination")
+            fi
+        done < <(git config --get-all "remote.${remote}.fetch" 2>/dev/null)
+    }
+    _dest_push_url="${2:-}"
+    if [ -z "$_dest_push_url" ] && [ -n "$PUSH_REMOTE_NAME" ]; then
+        _dest_push_url="$(git remote get-url --push "$PUSH_REMOTE_NAME" 2>/dev/null || true)"
+    fi
+    _dest_push_identity="$(_canonical_remote_url "$_dest_push_url")"
+
+    while IFS= read -r _r; do
+        # The named destination is never independent published history.
+        if [ "$_r" = "$PUSH_REMOTE_NAME" ]; then
+            _protect_remote_refs "$_r"
+            continue
+        fi
+        # Skip URL aliases of the push destination and remotes that FETCH from
+        # the same repository. Tracking refs describe what was fetched, not
+        # where pushes land. A remote whose fetch URL matches the destination
+        # can have a stale tracking ref pointing to a destructive commit we are
+        # about to re-push — the same bypass the dest-tracking-ref fix closed.
+        if [ -n "$_dest_push_identity" ]; then
+            _r_push_matches=false
+            while IFS= read -r _r_push_url; do
+                _r_push_identity="$(_canonical_remote_url "$_r_push_url")"
+                if [ "$_r_push_identity" = "$_dest_push_identity" ]; then
+                    _r_push_matches=true
+                    break
+                fi
+            done < <(git remote get-url --push --all "$_r" 2>/dev/null)
+            if [ "$_r_push_matches" = true ]; then
+
+                _protect_remote_refs "$_r"
+                continue
+            fi
+            _r_fetch_url="$(git remote get-url "$_r" 2>/dev/null || true)"
+            _r_fetch_identity="$(_canonical_remote_url "$_r_fetch_url")"
+            if [ "$_r_fetch_identity" = "$_dest_push_identity" ]; then
+                _protect_remote_refs "$_r"
+                continue
+            fi
+        fi
+        _other_remote_prefixes+=("refs/remotes/${_r}/")
+        while IFS= read -r _spec; do
+            [[ "$_spec" == ^* || "$_spec" != *:* ]] && continue
+            _target="${_spec#*:}"
+            if [ -n "$_target" ]; then
+                _other_fetch_patterns+=("$_target")
+            fi
+        done < <(git config --get-all "remote.${_r}.fetch" 2>/dev/null)
+    done < <(git remote 2>/dev/null)
+    # --remotes=team recursively includes team/fork. Expand to explicit refs,
+    # then conservatively retain every destination/alias namespace in the scan,
+    # even when another remote's prefix overlaps it. Snapshot object IDs in the
+    # same enumeration so a concurrent fetch/prune cannot invalidate exclusions.
+    _other_remotes=""
+    while read -r _ref _oid _symref; do
+        # A symbolic alias can resolve into the protected destination namespace;
+        # its name is not evidence of independent history on another remote.
+        [ -n "$_symref" ] && continue
+        # Mirror/exact fetch mappings can target ordinary local branches and
+        # tags. Those refs may contain unpublished commits created here; a
+        # matching fetch destination does not make them remote history.
+        case "$_ref" in refs/heads/*|refs/tags/*) continue ;; esac
+        _protected=false
+        for _prefix in "${_protected_ref_prefixes[@]}"; do
+            if [[ "$_ref" == "$_prefix"* ]]; then
+                _protected=true
+                break
+            fi
+        done
+        for _pattern in "${_protected_fetch_patterns[@]}"; do
+            # The unquoted RHS deliberately interprets the refspec's wildcard.
+            # shellcheck disable=SC2053
+            if [[ "$_ref" == $_pattern ]]; then
+                _protected=true
+                break
+            fi
+        done
+        [ "$_protected" = true ] && continue
+        _other=false
+        for _prefix in "${_other_remote_prefixes[@]}"; do
+            if [[ "$_ref" == "$_prefix"* ]]; then
+                _other=true
+                break
+            fi
+        done
+        for _pattern in "${_other_fetch_patterns[@]}"; do
+            # shellcheck disable=SC2053
+            if [[ "$_ref" == $_pattern ]]; then
+                _other=true
+                break
+            fi
+        done
+        if [ "$_other" = true ]; then
+            # Append in place: `x="$x $oid"` copies the whole string per ref,
+            # which is quadratic and took ~28s on a 24k-ref checkout.
+            _other_remotes+=" $_oid"
+        fi
+    done < <(git for-each-ref --format='%(refname) %(objectname) %(symref)' refs/ 2>/dev/null)
+
+
+    # Live default-branch baseline for new-branch pushes.
+    #
+    # Cached destination tracking refs cannot prove the server still holds
+    # their history (gptme/gptme-contrib#1950). A live advertisement can: ask
+    # the push destination once for its current master/main tips. Any tip that
+    # exists locally is history the server already has, so excluding it from a
+    # NEW branch's scan range hides nothing we are about to publish.
+    #
+    # Queried lazily (only when the conservative range would exceed the limit),
+    # once per invocation, against the push URL git supplied. Bounded by a
+    # timeout, never prompts, discards stderr (an error can echo a credentialed
+    # URL). Any failure yields no tips, i.e. today's scan-or-block behaviour.
+    _live_dest_tips=""
+    _live_dest_tips_loaded=false
+    _load_live_dest_tips() {
+        [ "$_live_dest_tips_loaded" = true ] && return 0
+        _live_dest_tips_loaded=true
+        [ -n "$_dest_push_url" ] || return 0
+        # Never let a URL be parsed as an option.
+        [[ "$_dest_push_url" == -* ]] && return 0
+        local out oid ref timeout_s
+        timeout_s="${MASS_DELETE_LS_REMOTE_TIMEOUT:-15}"
+        case "$timeout_s" in '' | *[!0-9]* | 0) timeout_s=15 ;; esac
+        local -a cmd=(git ls-remote "$_dest_push_url" refs/heads/master refs/heads/main)
+        if command -v timeout >/dev/null 2>&1; then
+            cmd=(timeout "$timeout_s" "${cmd[@]}")
+        fi
+        out="$(GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "${cmd[@]}" </dev/null 2>/dev/null)" || return 0
+        while read -r oid ref; do
+            case "$ref" in refs/heads/master | refs/heads/main) ;; *) continue ;; esac
+            [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || continue
+            git cat-file -e "$oid^{commit}" 2>/dev/null || continue
+            _live_dest_tips="$_live_dest_tips $oid"
+        done <<< "$out"
+    }
+
     for line in "${STDIN_LINES[@]}"; do
         read -r local_ref local_sha remote_ref remote_sha <<< "$line"
 
         # Skip branch deletions
         [ "$local_sha" = "$ZERO" ] && continue
 
-        # Determine the range of commits being pushed
-        if [ "$remote_sha" = "$ZERO" ]; then
-            # New branch: check commits not reachable from any remote branch
-            range="$local_sha --not --remotes=origin"
+        # Determine the range of commits being pushed. Skip commits that any
+        # non-destination remote-tracking ref already contains: rebasing a fork
+        # branch onto upstream master otherwise rescans upstream's own commits,
+        # and a landed mass rename (aw-webui's JS->TS migration, 54 files) trips
+        # the guard on every fork push.
+        #
+        # For existing branches we only exclude OTHER remotes' tracking refs, not
+        # the push destination's. Its tracking ref may be stale (e.g. after a
+        # human force-reset the remote behind this clone's back), and blindly
+        # excluding it would hide the destructive commit from the scan.
+        if [ "$remote_sha" != "$ZERO" ] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+            range="$local_sha --not $remote_sha${_other_remotes:+ $_other_remotes}"
+            _new_branch_range=false
         else
-            range="$remote_sha..$local_sha"
+            # Git advertises the old tip without downloading it. If it is not
+            # available locally, scan conservatively as for a new branch.
+            # Cached destination refs cannot prove the server still has their
+            # history, even when they are strict ancestors of the pushed tip.
+            range="$local_sha${_other_remotes:+ --not $_other_remotes}"
+            _new_branch_range=true
         fi
 
-        # Check each commit in the range
-        # shellcheck disable=SC2086  # $range intentionally unquoted (may contain --not --remotes=origin)
-        for commit in $(git rev-list $range 2>/dev/null); do
+        # O(N) protection: block an over-limit scan, never silently skip it.
+        #
+        # The loop below is O(commits). A first push to a NEW remote (a mirror, a
+        # backup forge, a fork) has a range of the entire history. Measured
+        # 2026-08-06 pushing a brain repo to a fresh Forgejo mirror: 24,548
+        # commits, 30+ minutes, 5GB read, and git had not even begun packing.
+        # The failure mode is a SILENT HANG with no indication the hook is
+        # running, so it reads as "the remote is broken" or "the repo is too
+        # big" — both wrong, and both send you down a dead end.
+        #
+        # Count first, then require a deliberate full scan or override rather
+        # than assuming imported history was checked by our pre-commit hook.
+        #
+        # 0 means "no limit — always scan", which is what the message below
+        # tells you to set. It has to be special-cased: `_range_count -gt 0` is
+        # true for every non-empty range, so a plain comparison made
+        # MASS_DELETE_COMMIT_RANGE_LIMIT=0 disable the guard on every push —
+        # the exact opposite of the documented override, and silently.
+        # A non-numeric value falls back to the default rather than erroring.
+        _range_limit="${MASS_DELETE_COMMIT_RANGE_LIMIT:-500}"
+        case "$_range_limit" in
+            '' | *[!0-9]*) _range_limit=500 ;;
+        esac
+        # Stream revision tokens through stdin: expanding a large tracking-ref
+        # snapshot into external argv can exceed ARG_MAX and skip the scan.
+        _range_revisions() {
+            # Only object IDs and --not occur in range; printf is a Bash builtin.
+            # shellcheck disable=SC2086
+            printf '%s\n' $range
+        }
+        if ! _range_count=$(_range_revisions | git rev-list --count --stdin); then
+            echo "PUSH BLOCKED: cannot enumerate mass-delete scan range" >&2
+            exit 1
+        fi
+        # A new branch over the limit: retry against the destination's live
+        # default-branch tips (see _load_live_dest_tips above).
+        _live_baseline_note=""
+        if [ "$_new_branch_range" = true ] && [ "$_range_limit" -ne 0 ] \
+            && [ "$_range_count" -gt "$_range_limit" ]; then
+            _load_live_dest_tips
+            if [ -n "$_live_dest_tips" ]; then
+                range="$local_sha --not$_live_dest_tips${_other_remotes:+ $_other_remotes}"
+                if ! _range_count=$(_range_revisions | git rev-list --count --stdin); then
+                    echo "PUSH BLOCKED: cannot enumerate mass-delete scan range" >&2
+                    exit 1
+                fi
+                _live_baseline_note="   Live destination master/main was excluded; the rest is unpublished."
+            else
+                _live_baseline_note="   No live destination master/main tip available locally (offline, or fetch first)."
+            fi
+        fi
+        if [ "$_range_limit" -ne 0 ] && [ "$_range_count" -gt "$_range_limit" ]; then
+            if [ "${ALLOW_MASS_DELETE:-}" != "1" ]; then
+                echo "PUSH BLOCKED: mass-delete scan range exceeds limit" >&2
+                echo "   Range: $_range_count commits (limit $_range_limit)." >&2
+                [ -n "$_live_baseline_note" ] && echo "$_live_baseline_note" >&2
+                echo "   Run the full scan: MASS_DELETE_COMMIT_RANGE_LIMIT=0 git push ... (may be slow)" >&2
+                echo "   After inspecting history, deliberately override: ALLOW_MASS_DELETE=1 git push ..." >&2
+                exit 1
+            fi
+            continue
+        fi
+
+        # Capture status before iterating: a failed rev-list must not look like
+        # an empty, safe range (including after a successful count).
+        if ! _range_commits=$(_range_revisions | git rev-list --stdin); then
+            echo "PUSH BLOCKED: cannot enumerate mass-delete scan commits" >&2
+            exit 1
+        fi
+        for commit in $_range_commits; do
             guard_mass_delete_commit "$commit"
         done
     done
@@ -73,8 +516,64 @@ if [ -z "${ALLOW_FORCE_RESET_PUSH:-}" ]; then
         [ "$local_sha" = "$ZERO" ] && continue
         [ "$remote_sha" = "$ZERO" ] && continue
 
-        # Fetch to get the latest remote state (updates reflog)
+        # This guard is about ORIGIN's history being force-reset, so the whole
+        # check — not just the fetch — is meaningless when pushing elsewhere.
+        #
+        # Skipping only the fetch was a half-fix: the reflog comparison below
+        # reads refs/remotes/origin/$branch unconditionally, so a stale
+        # non-fast-forward transition left by some earlier fetch still blocked
+        # mirror pushes with an error about a remote you were not pushing to.
+        #
+        # Git passes the remote NAME as $1. Empty means invoked outside git
+        # (tests) — keep the old behaviour there rather than silently skipping.
+        #
+        # Compare canonical repository identities, not raw URL strings. Git
+        # accepts several spellings for the same remote (HTTPS with/without
+        # `.git`, scp-style SSH, case variants), and treating an alias spelling
+        # as a mirror would bypass the origin force-reset guard. Unknown URL
+        # shapes fail closed by staying distinct.
+        # (_canonical_remote_url is defined near the top of this hook.)
+
         _remote_branch="${remote_ref#refs/heads/}"
+        if [ -n "${PUSH_REMOTE_NAME:-}" ] && [ "${PUSH_REMOTE_NAME:-}" != "origin" ]; then
+            # `--push` on BOTH sides: the question is where a push LANDS, and
+            # `remote.<name>.pushurl` overrides `url` for exactly that. Reading
+            # the fetch URL inverted the guard in the case that matters most —
+            # a remote whose `url` differs from origin's but whose `pushurl` IS
+            # origin's compares unequal, so the guard was skipped for a push
+            # that really does rewrite origin. `--push` falls back to `url`
+            # when no pushurl is configured, so this is a strict refinement.
+            _origin_url="$(git remote get-url --push origin 2>/dev/null || true)"
+            _push_url="$(git remote get-url --push "$PUSH_REMOTE_NAME" 2>/dev/null || true)"
+            _origin_identity="$(_canonical_remote_url "$_origin_url")"
+            _push_identity="$(_canonical_remote_url "$_push_url")"
+            # Unknown/unresolvable remote: fall through to the guard rather than
+            # skipping it — an unrecognised name is not evidence of a mirror.
+            if [ -n "$_origin_identity" ] && [ -n "$_push_identity" ] && [ "$_origin_identity" != "$_push_identity" ]; then
+                continue
+            fi
+        fi
+
+        # Safety check: if origin's pushurl points to a different repository than
+        # its fetchurl, the fetch below would update the reflog for the fetch-URL
+        # target, not for where the push actually lands. A force-reset on the push
+        # target would be invisible to the reflog check. Fail closed rather than
+        # silently running a guard that cannot see the real endpoint.
+        _ofetch_url="$(git remote get-url origin 2>/dev/null || true)"
+        _opush_url="$(git remote get-url --push origin 2>/dev/null || true)"
+        if [ -n "$_ofetch_url" ] && [ -n "$_opush_url" ]; then
+            _ofetch_id="$(_canonical_remote_url "$_ofetch_url")"
+            _opush_id="$(_canonical_remote_url "$_opush_url")"
+            if [ -n "$_ofetch_id" ] && [ -n "$_opush_id" ] && [ "$_ofetch_id" != "$_opush_id" ]; then
+                echo "ERROR: origin.pushurl points to a different repository than origin.url." >&2
+                echo "       The force-reset guard cannot verify the correct reflog endpoint." >&2
+                echo "       Use one URL for both fetch and push, or bypass with:" >&2
+                echo "         ALLOW_FORCE_RESET_PUSH=1 git push" >&2
+                exit 1
+            fi
+        fi
+
+        # Fetch to get the latest remote state (updates reflog).
         git fetch origin "$_remote_branch" --quiet 2>/dev/null || true
 
         # Read the two most recent entries from the remote branch reflog.
@@ -100,7 +599,9 @@ fi
 # --- Master/Main Push Protection ---
 # Source allowed repos from config file (shared with pre-commit hook)
 # Falls back to empty array if config doesn't exist (backwards compatible)
-source "$SCRIPT_DIR/../allowed-repos.conf" 2>/dev/null || ALLOWED_PATTERNS=()
+# No "$SCRIPT_DIR/.." fallback: through the installed hooks symlink that would
+# load the shared checkout's template config instead of the agent's own.
+_read_hook_conf allowed-repos.conf ALLOWED_PATTERNS || ALLOWED_PATTERNS=()
 
 REMOTE_URL=$(git remote get-url origin 2>/dev/null || echo "")
 
@@ -125,6 +626,42 @@ if [ "$is_allowed" = false ] && [[ "$REMOTE_URL" == *"gptme-agent-template"* ]];
     is_allowed=true
 fi
 
+# Path-scoped direct publication: an exact repository listed in
+# direct-publish.json may push prose-only history to its default branch. The
+# checker judges each tuple's own remote_old..local_new range, against the push
+# destination URL git supplied ($2). It and its config come from this hook's own
+# install root, never from the pushed repository; anything missing, malformed or
+# not approved (exit != 0) leaves the push blocked below.
+_dp_protected_tuple=false
+for _dp_line in "${STDIN_LINES[@]}"; do
+    read -r _dp_lref _dp_lsha _dp_rref _dp_rsha <<< "$_dp_line"
+    if [[ "$_dp_rref" == "refs/heads/master" || "$_dp_rref" == "refs/heads/main" ]]; then
+        _dp_protected_tuple=true
+    fi
+done
+if [ "$is_allowed" = false ] && [ "$_dp_protected_tuple" = true ] &&
+    [ -f "$HOOK_CONF_DIR/direct-publish.json" ]; then
+    # Resolve symlinks first and require the installation layout; a blind
+    # walk from .git/modules/sub/hooks lands in an untrusted superproject.
+    # Config still comes from the installed HOOK_CONF_DIR above.
+    _DP_HOOKS_REAL="$(cd "$SCRIPT_DIR" && pwd -P)" || _DP_HOOKS_REAL=""
+    _DP_ROOT=""
+    case "$_DP_HOOKS_REAL" in
+        */dotfiles/.config/git/hooks)
+            _DP_CANDIDATE="${_DP_HOOKS_REAL%/dotfiles/.config/git/hooks}"
+            case "$_DP_CANDIDATE" in
+                */.git|*/.git/*) ;;
+                *) _DP_ROOT="$_DP_CANDIDATE" ;;
+            esac
+            ;;
+    esac
+    if [ -n "$_DP_ROOT" ] && [ -f "$_DP_ROOT/scripts/git/direct-publish-policy.py" ] &&
+        printf '%s\n' "${STDIN_LINES[@]}" | python3 "$_DP_ROOT/scripts/git/direct-publish-policy.py" push \
+            --config "$HOOK_CONF_DIR/direct-publish.json" --remote-url "${2:-}" >&2; then
+        is_allowed=true
+    fi
+fi
+
 # If not allowed, check for master/main pushes
 if [ "$is_allowed" = false ]; then
     for line in "${STDIN_LINES[@]}"; do
@@ -134,10 +671,26 @@ if [ "$is_allowed" = false ]; then
             echo ""
             echo "This prevents accidental pushes that bypass PR review."
             echo ""
-            echo "If intentional, use: git push --no-verify"
-            echo "Otherwise, create a branch:"
-            echo "  git checkout -b feature-branch"
-            echo "  git push -u origin feature-branch"
+            local_branch="${_local_ref#refs/heads/}"
+            if [[ "$_local_ref" == refs/heads/* && "refs/heads/$local_branch" != "$remote_ref" ]]; then
+                # A differently-named local branch is heading to master/main.
+                # Check whether this is the push.default=upstream tracking trap.
+                tracked_remote=$(git config "branch.${local_branch}.remote" 2>/dev/null || true)
+                tracked_merge=$(git config "branch.${local_branch}.merge" 2>/dev/null || true)
+                echo "Local branch '$local_branch' is being pushed to ${remote_ref#refs/heads/}."
+                if [[ "$tracked_remote" == "origin" && "$tracked_merge" == "$remote_ref" ]]; then
+                    echo "It tracks origin/${remote_ref#refs/heads/} — likely due to push.default=upstream."
+                fi
+                echo "Push it under its own name instead:"
+                echo "  git push -u origin $local_branch:refs/heads/$local_branch"
+            else
+                echo "Create a branch and push that:"
+                echo "  git switch -c feature-branch"
+                echo "  git push -u origin feature-branch:refs/heads/feature-branch"
+            fi
+            echo ""
+            echo "Do NOT retry with --no-verify: that pushes the same commits to the"
+            echo "default branch. A deliberate direct push is an operator decision."
             exit 1
         fi
     done
@@ -149,5 +702,196 @@ printf '%s\n' "${STDIN_LINES[@]}" | "$SCRIPT_DIR/validate-worktree-tracking.sh" 
 
 # --- Git LFS support (don't fail hook if LFS has issues) ---
 command -v git-lfs >/dev/null 2>&1 && printf '%s\n' "${STDIN_LINES[@]}" | git lfs pre-push "$@" 2>/dev/null || true
+
+# --- Chain the repository's own .git/hooks/pre-push ---
+# A global core.hooksPath replaces <git-dir>/hooks wholesale, so a repo-local
+# pre-push (e.g. the brain's scripts/git/pre-push-guard, which holds the
+# gate-authority push guard) never runs unless this hook calls it. Hooks inside
+# <git-common-dir>/hooks are never part of a clone, so running it carries the
+# same trust as any local hook. Run it before branch claims and auto-merge
+# changes: a local rejection must leave those untouched.
+#
+# The local guard may itself chain the global hook; BOB_SKIP_GLOBAL_PREPUSH=1
+# stops that direction, and BOB_SKIP_REPO_PREPUSH=1 (set for the child) stops a
+# global hook it calls from chaining back. Its slow scoped-test phase stays off
+# by default (the status quo, since the chain never ran); set
+# BOB_SKIP_PREPUSH_TESTS=0 to opt in.
+# Existing local hooks (including LFS/framework shims) are now authoritative:
+# failures block the push, even if a duplicate global check is fail-open.
+# Remove stale local hooks or opt out with BOB_SKIP_REPO_PREPUSH=1.
+if [ -z "${BOB_SKIP_REPO_PREPUSH:-}" ]; then
+    _REPO_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+    _REPO_LOCAL_HOOK="$_REPO_COMMON_DIR/hooks/pre-push"
+    if [ -n "$_REPO_COMMON_DIR" ] && [ -x "$_REPO_LOCAL_HOOK" ] && [ -f "$_REPO_LOCAL_HOOK" ] \
+       && ! [ "$_REPO_LOCAL_HOOK" -ef "${BASH_SOURCE[0]}" ]; then
+        _REPO_HOOK_RC=0
+        # Process substitution preserves the hook's own exit status even if
+        # it accepts without consuming stdin (the writer may get SIGPIPE).
+        BOB_SKIP_GLOBAL_PREPUSH=1 BOB_SKIP_REPO_PREPUSH=1 BOB_SKIP_PREPUSH_TESTS="${BOB_SKIP_PREPUSH_TESTS-1}" \
+            "$_REPO_LOCAL_HOOK" "$@" < <(
+                if [ "${#STDIN_LINES[@]}" -gt 0 ]; then
+                    printf '%s\n' "${STDIN_LINES[@]}"
+                fi
+            ) || _REPO_HOOK_RC=$?
+        if [ "$_REPO_HOOK_RC" -ne 0 ]; then
+            exit "$_REPO_HOOK_RC"
+        fi
+    fi
+fi
+
+# --- Worktree branch-binding guard (fail-open) ---
+# Auto-claims pushed branches as pr-branch:org/repo#branch coordination keys
+# and warns when a live sibling session holds the claim. No-op without a
+# session id in the environment; never blocks unless
+# AGENT_WORKTREE_PUSH_GUARD_DENY=1 (or the legacy
+# BOB_WORKTREE_PUSH_GUARD_DENY=1) is set.
+# See scripts/hooks/worktree-push-guard.
+#
+# SECURITY: resolve the guard from the checkout that owns this hook — never
+# from the repository being pushed ($REPO_ROOT). This hook is installed
+# globally; executing a repo-supplied script at the same path would let any
+# cloned repository run arbitrary code with the user's privileges. `$SCRIPT_DIR`
+# may be a symlinked global hooks dir (core.hooksPath), so `readlink -f` + `git
+# -C` finds the checkout that actually owns this hook file.
+# A copied install outside any checkout (install root holding
+# dotfiles/.config/git/hooks and scripts/hooks side by side) has no git root.
+# Fall back to that install root, derived textually from the hook's own
+# physical path. Only that exact layout qualifies: a blind walk-up from e.g.
+# <superproject>/.git/modules/<sub>/hooks would land in a cloned working tree.
+#
+# Git runs hooks with its repository-locating environment exported (GIT_DIR,
+# GIT_WORK_TREE, GIT_COMMON_DIR, ...; a linked-worktree push exports an
+# absolute GIT_DIR). `git -C` honours those, so a copied install would be
+# answered with the *pushing* repository's root instead of failing — the
+# fallback below would be skipped and the guard never found. Discovery must see
+# only the hook's own location, so Git's local environment is cleared for this
+# one command. The working-repository operations elsewhere keep it untouched.
+_HOOKS_REAL="$(readlink -f "$SCRIPT_DIR" 2>/dev/null || printf '%s' "$SCRIPT_DIR")"
+_HOOK_DISCOVERY_UNSET=()
+while IFS= read -r _git_local_var; do
+    [ -n "$_git_local_var" ] || continue
+    [ -n "${!_git_local_var:-}" ] || continue
+    _HOOK_DISCOVERY_UNSET+=(-u "$_git_local_var")
+done < <(git rev-parse --local-env-vars 2>/dev/null || true)
+_HOOK_REPO="$(env ${_HOOK_DISCOVERY_UNSET[@]+"${_HOOK_DISCOVERY_UNSET[@]}"} \
+    git -C "$_HOOKS_REAL" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$_HOOK_REPO" ]; then
+    case "$_HOOKS_REAL" in
+        */dotfiles/.config/git/hooks)
+            _HOOK_INSTALL_ROOT="${_HOOKS_REAL%/dotfiles/.config/git/hooks}"
+            # A root inside a git directory is not an install root: a
+            # submodule gitdir at <super>/.git/modules/dotfiles/.config/git
+            # ends in the same suffix, and its parent holds no guard of ours.
+            case "$_HOOK_INSTALL_ROOT" in
+                */.git|*/.git/*) ;;
+                *) _HOOK_REPO="$_HOOK_INSTALL_ROOT" ;;
+            esac
+            ;;
+    esac
+fi
+_GUARD=""
+if [ -n "$_HOOK_REPO" ] && [ -x "$_HOOK_REPO/scripts/hooks/worktree-push-guard" ]; then
+    _GUARD="$_HOOK_REPO/scripts/hooks/worktree-push-guard"
+fi
+if [ -n "$_GUARD" ] && [ -x "$_GUARD" ]; then
+    # Exit 1 is the guard's deliberate deny signal. Startup/infrastructure
+    # failures use other codes and must remain fail-open.
+    _GUARD_RC=0
+    printf '%s\n' "${STDIN_LINES[@]}" | "$_GUARD" "$@" || _GUARD_RC=$?
+    if [ "$_GUARD_RC" -eq 1 ]; then
+        exit 1
+    fi
+fi
+
+# --- Optional public-text checker (opt-in, fail-open) ---
+# A branch push to a public GitHub repo publishes the commit text before any PR
+# exists, so a checker that only runs at PR creation sees it too late. When
+# `git config --global pre-push.publicTextChecker` names an executable, feed it
+# the pushed commits' messages plus their added diff lines on stdin, with
+# `--repo OWNER/REPO` for the destination. The checker decides scope; exit 2
+# blocks the push, any other status is allowed. Machine-wide config, never read
+# from the pushed repository (see the SECURITY note above). Unset: no-op.
+# Bypass for a false positive: SKIP_PUBLIC_TEXT_CHECK=1.
+_text_checker="$(git config --global --get pre-push.publicTextChecker 2>/dev/null || true)"
+_text_repo=""
+# Parse the authority before matching: a GitHub-looking path on another forge
+# must not opt that remote into the checker. Preserve the path's original case.
+_text_remote="${2:-}"
+case "$_text_remote" in
+    *://*)
+        _text_authority="${_text_remote#*://}"
+        _text_authority="${_text_authority%%/*}"
+        _text_host="${_text_authority##*@}"
+        _text_path="${_text_remote#*://*/}"
+        ;;
+    *)
+        _text_authority="${_text_remote%%:*}"
+        _text_host="${_text_authority#*@}"
+        _text_path="${_text_remote#*:}"
+        ;;
+esac
+_text_host="$(printf '%s' "$_text_host" | tr '[:upper:]' '[:lower:]')"
+if [[ "$_text_host" =~ ^(github\.com|ssh\.github\.com)(:[0-9]+)?$ ]]; then
+    _text_repo="$(printf '%s' "$_text_path" | sed -E 's#^/+##; s#/+$##; s#\.git$##')"
+fi
+if [ -n "$_text_checker" ] && [ -x "$_text_checker" ] && [ -n "$_text_repo" ] &&
+    [ "${SKIP_PUBLIC_TEXT_CHECK:-}" != "1" ]; then
+    for _line in "${STDIN_LINES[@]}"; do
+        read -r _l_ref _l_sha _r_ref _r_sha <<< "$_line"
+        if [ -z "${_l_sha:-}" ] || [ "$_l_sha" = "$ZERO" ]; then continue; fi
+        # Existing remote tip: only the new commits. New branch (or a tip not
+        # available locally): what the destination's tracking refs do not
+        # contain. Bounded so a first push of a large history cannot hang; a
+        # failed log fails open.
+        if [ "${_r_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${_r_sha}^{commit}" 2>/dev/null; then
+            _t_range=("$_l_sha" --not "$_r_sha")
+        else
+            # Exclude only the destination's tracking refs: commits that live
+            # on another (possibly private) remote are NOT published here.
+            _t_range=("$_l_sha")
+            if [ -n "$PUSH_REMOTE_NAME" ]; then
+                _t_range+=(--not "--remotes=${PUSH_REMOTE_NAME}")
+            fi
+        fi
+        # `git log -p` shows no diff for a merge, so text added while
+        # resolving a conflict would go unscanned. A remerge diff shows exactly
+        # what the resolution changed (git >= 2.36); older git falls back to
+        # the plain patch.
+        _push_text="$(
+            git log --max-count=500 --format=%B "${_t_range[@]}" 2>/dev/null || true
+            {
+                # Scan raw added lines without color or executing repository-
+                # selected diff/textconv commands. Binary document contents
+                # requiring textconv are intentionally outside this scan.
+                git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                    --no-textconv --diff-merges=remerge "${_t_range[@]}" 2>/dev/null ||
+                    git log --max-count=500 --format= -p --no-color --no-ext-diff \
+                        --no-textconv "${_t_range[@]}" 2>/dev/null
+            } | grep '^+' || true
+        )"
+        [ -n "$_push_text" ] || continue
+        _TEXT_RC=0
+        printf '%s\n' "$_push_text" |
+            "$_text_checker" --repo "$_text_repo" || _TEXT_RC=$?
+        if [ "$_TEXT_RC" -eq 2 ]; then
+            echo "PUSH BLOCKED: pushed commit text refused by $_text_checker (${_l_ref:-?})" >&2
+            exit 1
+        fi
+    done
+fi
+
+# --- Refuse a queued PR, else disarm auto-merge, before a gptme/gptme PR
+# branch moves (fail-closed) ---
+# Runs last, so a push another guard rejects leaves the request alone. The script
+# comes from the checkout that owns this hook (see above) and does nothing for
+# branches without an open PR. The URL filter keeps it out of other pushes.
+case "${2:-}" in
+    *github.com*/[Gg][Pp][Tt][Mm][Ee]*)
+        if [ -n "$_HOOK_REPO" ] && [ -x "$_HOOK_REPO/scripts/hooks/disarm_auto_merge.py" ]; then
+            printf '%s\n' "${STDIN_LINES[@]}" |
+                "$_HOOK_REPO/scripts/hooks/disarm_auto_merge.py" "$@" || exit 1
+        fi
+        ;;
+esac
 
 exit 0

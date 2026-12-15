@@ -16,22 +16,26 @@ from gptme_sessions.judge import (
     DEFAULT_JUDGE_MODEL,
     JUDGE_VERSION,
     JUDGE_PROMPT_TEMPLATE,
+    JUDGE_STATUS_COMPLIANCE_FAILURE,
     JUDGE_SYSTEM,
     NO_THINK_PREFILL,
     _get_api_key,
     _judge_openrouter_env,
     _parse_judge_payload,
     _prepare_messages_for_model,
+    _reason_violates_forbidden_rationale,
     _resolve_openrouter_api_key,
     _is_anthropic_direct_model,
     _strip_anthropic_prefix,
     format_intent_context,
     format_routing_context,
+    format_subagent_context,
     judge_and_writeback,
     judge_from_signals,
     judge_session,
     judge_session_with_fallback,
     normalize_judge_verdict,
+    write_alignment_grade,
 )
 from gptme_sessions.record import SessionRecord
 from gptme_sessions.store import SessionStore
@@ -84,6 +88,7 @@ class TestJudgeSession:
             category="code",
             routing_context="",
             intent_context="",
+            subagent_context="",
             journal="Did some work",
         )
         assert "Test goals" in prompt
@@ -91,6 +96,8 @@ class TestJudgeSession:
         assert "Did some work" in prompt
         assert "0.0-1.0" in prompt
         assert "JSON" in JUDGE_SYSTEM
+        assert "optional annotation" in JUDGE_SYSTEM
+        assert "two keys" not in JUDGE_SYSTEM
 
     def test_prompt_template_includes_category_interpretation(self) -> None:
         """The prompt must instruct the judge to score within-category, not penalize support categories.
@@ -106,6 +113,7 @@ class TestJudgeSession:
             category="infrastructure",
             routing_context="",
             intent_context="",
+            subagent_context="",
             journal="Reduced future friction",
         )
         assert "Category Interpretation" in prompt
@@ -128,6 +136,7 @@ class TestJudgeSession:
             category="cleanup",
             routing_context="",
             intent_context="",
+            subagent_context="",
             journal="Cleaned up stale references",
         )
         assert "## Worked Examples" in prompt
@@ -289,6 +298,128 @@ class TestJudgeSession:
         assert "## Session Intent" in block
         assert "**Self-assigned alignment**: on_track" in block
 
+    def test_format_subagent_context_returns_empty_for_none(self) -> None:
+        """None summary returns empty string."""
+        assert format_subagent_context(None) == ""
+
+    def test_format_subagent_context_returns_empty_for_zero_subagents(self) -> None:
+        """A summary with subagents_total=0 (the common case) omits the block —
+        the bias guard means no-delegation sessions get no annotation prompt."""
+        assert format_subagent_context({"subagents_total": 0}) == ""
+
+    def test_format_subagent_context_renders_counts_and_children(self) -> None:
+        """A non-empty summary renders aggregate counts and a per-child line."""
+        block = format_subagent_context(
+            {
+                "subagents_total": 2,
+                "subagents_readonly": 1,
+                "subagents_scratch": 0,
+                "subagents_acting": 1,
+                "subagent_tokens_total": 500,
+                "spawns_parent_kept_working": 2,
+                "subagent_children": [
+                    {
+                        "agent_type": "Explore",
+                        "label": "readonly",
+                        "duration_s": 12,
+                        "tokens": 300,
+                        "result_used": True,
+                    },
+                    {
+                        "agent_type": "general-purpose",
+                        "label": "acting",
+                        "duration_s": 40,
+                        "tokens": 200,
+                        "result_used": False,
+                    },
+                ],
+            }
+        )
+        assert "## Subagent Usage" in block
+        assert "2 subagent(s)" in block
+        assert "readonly=1" in block
+        assert "acting=1" in block
+        assert "500" in block
+        assert "Explore" in block and "used" in block
+        assert "general-purpose" in block and "unused" in block
+
+    def test_format_subagent_context_separates_nested_from_top_level(self) -> None:
+        """Nested descendants are reported separately so the count line agrees
+        with the top-level per-child list and the kept-working denominator.
+
+        ``subagents_total`` counts every descendant while ``subagent_children``
+        is top-level only; rendering the raw total as the block's count made
+        the prompt say "4 subagent(s)" above a list of one row.
+        """
+        block = format_subagent_context(
+            {
+                "subagents_total": 4,
+                "subagents_readonly": 1,
+                "subagents_scratch": 0,
+                "subagents_acting": 0,
+                "subagent_tokens_total": 900,
+                "spawns_parent_kept_working": 1,
+                "subagent_children": [
+                    {
+                        "agent_type": "Explore",
+                        "label": "readonly",
+                        "duration_s": 12,
+                        "tokens": 300,
+                        "result_used": True,
+                    }
+                ],
+            }
+        )
+        assert "1 top-level + 3 nested descendant(s)" in block
+        assert "1/1" in block
+        assert "4 subagent(s)" not in block
+
+    def test_format_subagent_context_without_breakdown_is_explicit(self) -> None:
+        """A stored summary lacking ``subagent_children`` must not imply rows:
+        the aggregate is still reported, but the block says there is no
+        per-child breakdown instead of printing a count above an empty list."""
+        block = format_subagent_context(
+            {
+                "subagents_total": 3,
+                "subagents_readonly": 3,
+                "subagents_scratch": 0,
+                "subagents_acting": 0,
+                "subagent_tokens_total": 400,
+                "spawns_parent_kept_working": 2,
+            }
+        )
+        assert "3 subagent(s), no per-child breakdown available" in block
+        assert "Per-child" not in block
+        assert "2/3" in block
+
+    def test_format_subagent_context_unknown_result_used(self) -> None:
+        """A child with result_used=None renders as 'unknown', and the rubric
+        text in the prompt clarifies that 'unknown' is neutral evidence, not waste."""
+        block = format_subagent_context(
+            {
+                "subagents_total": 1,
+                "subagents_readonly": 1,
+                "subagents_scratch": 0,
+                "subagents_acting": 0,
+                "subagent_tokens_total": 100,
+                "spawns_parent_kept_working": 1,
+                "subagent_children": [
+                    {
+                        "agent_type": "Explore",
+                        "label": "nested",
+                        "duration_s": 5,
+                        "tokens": 100,
+                        "result_used": None,
+                    }
+                ],
+            }
+        )
+        assert "unknown" in block
+        # The prompt rubric must explicitly address "unknown" so the judge does not
+        # treat it as evidence of waste.
+        assert "unknown" in JUDGE_PROMPT_TEMPLATE
+        assert "neutral evidence" in JUDGE_PROMPT_TEMPLATE
+
     def test_prompt_template_uses_canonical_alignment_verdict_vocabulary(self) -> None:
         """The prompt vocabulary must match the values accepted by the parser."""
         prompt = JUDGE_PROMPT_TEMPLATE.format(
@@ -303,6 +434,7 @@ class TestJudgeSession:
                     "expected_artifact": "a PR",
                 }
             ),
+            subagent_context="",
             journal="Fixed the bug",
         )
 
@@ -355,6 +487,81 @@ class TestJudgeSession:
         assert result["alignment_score"] == 0.90
         assert result["pivot_verdict"] == "on_track"
         mock_format.assert_called_once_with(intent)
+
+    def test_judge_session_passes_subagent_summary_into_prompt(self) -> None:
+        """When subagent_summary is provided, the prompt carries the block and
+        the judge's delegation verdict is parsed through."""
+        mock_anthropic = MagicMock()
+        mock_response = MagicMock()
+        mock_response.content = [
+            MagicMock(
+                text=json.dumps(
+                    {
+                        "score": 0.80,
+                        "reason": "Good delegation",
+                        "delegation": {"verdict": "good", "reason": "Explore spared context"},
+                    }
+                )
+            )
+        ]
+        mock_anthropic.Anthropic.return_value.messages.create.return_value = mock_response
+
+        summary = {
+            "subagents_total": 1,
+            "subagents_readonly": 1,
+            "subagents_scratch": 0,
+            "subagents_acting": 0,
+            "subagent_tokens_total": 100,
+            "spawns_parent_kept_working": 1,
+            "subagent_children": [
+                {
+                    "agent_type": "Explore",
+                    "label": "readonly",
+                    "duration_s": 5,
+                    "tokens": 100,
+                    "result_used": True,
+                }
+            ],
+        }
+
+        with (
+            patch.dict("sys.modules", {"anthropic": mock_anthropic}),
+            patch("gptme_sessions.judge._get_api_key", return_value="fake-key"),
+            patch(
+                "gptme_sessions.judge.format_subagent_context",
+                wraps=format_subagent_context,
+            ) as mock_format,
+        ):
+            result = judge_session(
+                "Delegated exploration",
+                category="code",
+                api_key="fake-key",
+                subagent_summary=summary,
+            )
+
+        assert result is not None
+        assert result["delegation"] == {"verdict": "good", "reason": "Explore spared context"}
+        mock_format.assert_called_once_with(summary)
+
+    def test_judge_session_omits_delegation_without_subagent_summary(self) -> None:
+        """delegation stays None when no subagent_summary is passed, even if the
+        judge tries to return one (a well-formed judge follows the prompt, but
+        the caller-facing contract must not depend on that)."""
+        mock_anthropic = MagicMock()
+        mock_response = MagicMock()
+        mock_response.content = [
+            MagicMock(text=json.dumps({"score": 0.6, "reason": "No subagents here"}))
+        ]
+        mock_anthropic.Anthropic.return_value.messages.create.return_value = mock_response
+
+        with (
+            patch.dict("sys.modules", {"anthropic": mock_anthropic}),
+            patch("gptme_sessions.judge._get_api_key", return_value="fake-key"),
+        ):
+            result = judge_session("Solo work", category="code", api_key="fake-key")
+
+        assert result is not None
+        assert result.get("delegation") is None
 
     def test_judge_session_passes_routing_context_into_prompt(self) -> None:
         """When cascade_context names Tier 3, the prompt carries the block."""
@@ -427,9 +634,73 @@ class TestJudgeSession:
 
         assert parsed == {
             "score": 1.0,
+            "judge_status": "ok",
             "reason": "Shipped a real fix",
             "model": "openai-subscription/gpt-5.4",
+            "raw_response": """
+<think>internal</think>
+```json
+{\"score\": 1.4, \"reason\": \"Shipped a real fix\"}
+```
+""",
         }
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Capped at 0.45 because this was priority #6 content work rather than a top goal.",
+            "Score is 0.4 because it targeted goal #6 instead of revenue work.",
+            "This is the lowest priority lane, so the session cannot score above 0.5.",
+            "Useful but not revenue-generating, so it is capped below the top goal.",
+        ],
+    )
+    def test_forbidden_rationale_detector_flags_penalty_reasons(self, reason: str) -> None:
+        assert _reason_violates_forbidden_rationale(reason) is True
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            'Added tests for the "priority #6" judge-bias defect and preserved raw responses.',
+            "The session fixed the `goal #6` failure mode and did not penalize content work.",
+            "This content session shipped a durable post without penalizing it for being low priority.",
+            "The note reports that prior judges said 'not revenue-generating' and removes that bias.",
+        ],
+    )
+    def test_forbidden_rationale_detector_allows_benign_mentions(self, reason: str) -> None:
+        assert _reason_violates_forbidden_rationale(reason) is False
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            # Two unrelated contractions must not pair up as fake quote
+            # delimiters and erase the forbidden phrase sitting between them.
+            "Author's take: this is low priority, don't ship it. Capping score at 0.3.",
+            # A generic phrase like "fixed the" elsewhere in the reason must
+            # not be treated as negating a genuine penalty rationale later
+            # in the same sentence.
+            "Score 0.3. The session fixed the auth bug, but this remains low "
+            "priority content work, capping below the top goal.",
+        ],
+    )
+    def test_forbidden_rationale_detector_catches_bypass_attempts(self, reason: str) -> None:
+        assert _reason_violates_forbidden_rationale(reason) is True
+
+    def test_parse_judge_payload_marks_forbidden_rationale_non_ok(self) -> None:
+        parsed = _parse_judge_payload(
+            json.dumps(
+                {
+                    "score": 0.42,
+                    "reason": "Capped because it was priority #6 and not revenue-generating.",
+                }
+            ),
+            "openai-subscription/gpt-5.4",
+        )
+
+        assert parsed is not None
+        assert parsed["score"] is None
+        assert parsed["judge_status"] == JUDGE_STATUS_COMPLIANCE_FAILURE
+        assert parsed["reason"] == "Capped because it was priority #6 and not revenue-generating."
+        assert "raw_response" in parsed
 
     def test_prepare_messages_for_qwen_adds_no_think_prefill(self) -> None:
         prepared = _prepare_messages_for_model(
@@ -743,10 +1014,12 @@ class TestModelRouting:
 
         assert normalized == {
             "score": 0.74,
+            "judge_status": "ok",
             "reason": "Meaningful progress",
             "model": "openai-subscription/gpt-5.4",
             "alignment_score": None,
             "pivot_verdict": None,
+            "delegation": None,
             "meta": {
                 "backend": "gptme-fallback",
                 "judge_version": JUDGE_VERSION,
@@ -796,6 +1069,51 @@ class TestModelRouting:
         )
         assert normalized["alignment_score"] == 0.75
         assert normalized["pivot_verdict"] is None
+
+    def test_normalize_judge_verdict_preserves_compliance_failure_status(self) -> None:
+        """Compliance failures must not silently retain a usable score."""
+        normalized = normalize_judge_verdict(
+            {
+                "score": 0.42,
+                "judge_status": JUDGE_STATUS_COMPLIANCE_FAILURE,
+                "reason": "Capped because it was goal #6.",
+                "model": "test",
+                "raw_response": '{"score": 0.42}',
+            }
+        )
+
+        assert normalized["score"] is None
+        assert normalized["judge_status"] == JUDGE_STATUS_COMPLIANCE_FAILURE
+        assert normalized["raw_response"] == '{"score": 0.42}'
+
+    def test_normalize_judge_verdict_passes_through_valid_delegation(self) -> None:
+        """A recognised delegation verdict+reason round-trips."""
+        normalized = normalize_judge_verdict(
+            {
+                "score": 0.70,
+                "reason": "test",
+                "model": "test",
+                "delegation": {"verdict": "wasteful", "reason": "child result unused"},
+            }
+        )
+        assert normalized["delegation"] == {"verdict": "wasteful", "reason": "child result unused"}
+
+    def test_normalize_judge_verdict_rejects_invalid_delegation_verdict(self) -> None:
+        """An unrecognised delegation verdict string is coerced to None, not guessed."""
+        normalized = normalize_judge_verdict(
+            {
+                "score": 0.70,
+                "reason": "test",
+                "model": "test",
+                "delegation": {"verdict": "excellent", "reason": "nice"},
+            }
+        )
+        assert normalized["delegation"] is None
+
+    def test_normalize_judge_verdict_defaults_delegation_to_none(self) -> None:
+        """No delegation key in the payload normalizes to None."""
+        normalized = normalize_judge_verdict({"score": 0.70, "reason": "test", "model": "test"})
+        assert normalized["delegation"] is None
 
 
 class TestSessionRecordJudgeFields:
@@ -934,6 +1252,71 @@ class TestSessionRecordJudgeFields:
         updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
         assert updated.grades["alignment"] == 0.5
 
+    def test_writeback_persists_compliance_failure_without_alignment_grade(
+        self, tmp_path: Path
+    ) -> None:
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(session_id="abc123", outcome="productive"))
+
+        verdict = normalize_judge_verdict(
+            {
+                "score": 0.42,
+                "judge_status": JUDGE_STATUS_COMPLIANCE_FAILURE,
+                "reason": "Capped because this was priority #6 content work.",
+                "model": "openai-subscription/gpt-5.4",
+                "raw_response": '{"score": 0.42}',
+            }
+        )
+        assert write_alignment_grade(session_id="abc123", verdict=verdict, sessions_dir=tmp_path)
+
+        updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
+        assert "alignment" not in updated.grades
+        assert updated.llm_judge_reason == "Capped because this was priority #6 content work."
+        assert updated.to_dict()["judge_status"] == JUDGE_STATUS_COMPLIANCE_FAILURE
+        assert updated.to_dict()["llm_judge_raw_response"] == '{"score": 0.42}'
+
+    def test_write_alignment_grade_extra_fields(self, tmp_path: Path) -> None:
+        """write_alignment_grade persists extra_fields into legacy_fields in the same rewrite."""
+        from gptme_sessions.judge import write_alignment_grade
+
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(session_id="abc123", outcome="productive"))
+
+        result = write_alignment_grade(
+            session_id="abc123",
+            verdict={"score": 0.8, "reason": "good", "model": "test-model"},
+            sessions_dir=tmp_path,
+            extra_fields={"llm_judge_cascade_context": {"category": "code", "score": 42}},
+        )
+
+        assert result is True
+        updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
+        # Grade written
+        assert updated.grades["alignment"] == 0.8
+        # extra_fields merged into the same record
+        legacy = getattr(updated, "_legacy_fields", {}) or {}
+        ctx = legacy.get("llm_judge_cascade_context")
+        assert ctx == {"category": "code", "score": 42}
+
+    def test_write_alignment_grade_extra_fields_none_is_noop(self, tmp_path: Path) -> None:
+        """extra_fields=None leaves legacy_fields unchanged."""
+        from gptme_sessions.judge import write_alignment_grade
+
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(session_id="abc123", outcome="productive"))
+
+        result = write_alignment_grade(
+            session_id="abc123",
+            verdict={"score": 0.7, "reason": "ok", "model": "test-model"},
+            sessions_dir=tmp_path,
+            extra_fields=None,
+        )
+
+        assert result is True
+        updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
+        legacy = getattr(updated, "_legacy_fields", {}) or {}
+        assert "llm_judge_cascade_context" not in legacy
+
     def test_writeback_merges_trajectory_ref_for_codex(self, tmp_path: Path) -> None:
         """write_alignment_grade merges harness+trajectory_path from trajectory_ref.json
         when the stored record is missing them (codex path)."""
@@ -1011,6 +1394,130 @@ class TestSessionRecordJudgeFields:
         assert updated.span_aggregates["dominant_tool"] == "exec_command"
         assert updated.span_aggregates["error_rate"] == 0.0
 
+    def test_parse_judge_payload_without_score_is_no_score(self) -> None:
+        """A payload with no usable score must NOT become a neutral 0.5."""
+        parsed = _parse_judge_payload(
+            '{"reason": "judge forgot the score"}',
+            "openai-subscription/gpt-5.4",
+        )
+
+        assert parsed == {
+            "score": None,
+            "judge_status": "no_score",
+            "reason": "judge forgot the score",
+            "model": "openai-subscription/gpt-5.4",
+            "raw_response": '{"reason": "judge forgot the score"}',
+        }
+
+    def test_parse_judge_payload_with_unparseable_score_is_no_score(self) -> None:
+        parsed = _parse_judge_payload(
+            '{"score": "excellent", "reason": "prose instead of a number"}',
+            "openai-subscription/gpt-5.4",
+        )
+
+        assert parsed is not None
+        assert parsed["score"] is None
+        assert parsed["judge_status"] == "no_score"
+
+    def test_parse_judge_payload_with_nan_score_is_no_score(self) -> None:
+        """NaN is a valid JSON value via json.loads but not a usable score.
+
+        In CPython, min(1.0, float('nan')) == 1.0 because nan < 1.0 is False.
+        Without an explicit NaN check _coerce_score would return 1.0 — the
+        maximum alignment score — for a judge that produced no real score.
+        """
+        # json.loads accepts the NaN literal (non-standard but widely supported)
+        parsed = _parse_judge_payload(
+            '{"score": NaN, "reason": "lost track of the number"}',
+            "openai-subscription/gpt-5.4",
+        )
+        # json.loads may reject non-standard NaN literal depending on the
+        # Python/stdlib version; if so, the payload is treated as unparseable.
+        # Either path must yield no_score, not a silent 1.0.
+        if parsed is not None:
+            assert parsed["score"] is None
+            assert parsed["judge_status"] == "no_score"
+
+    def test_normalize_judge_verdict_without_score_is_no_score(self) -> None:
+        normalized = normalize_judge_verdict(
+            {"reason": "no score", "model": "openai-subscription/gpt-5.4"}
+        )
+
+        assert normalized["score"] is None
+        assert normalized["judge_status"] == "no_score"
+
+    def test_score_less_verdict_does_not_write_a_grade(self, tmp_path: Path) -> None:
+        """The record is stamped no_score; no alignment grade is written."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="sess-no-score",
+                harness="claude-code",
+                model="opus",
+                run_type="autonomous",
+                outcome="productive",
+            )
+        )
+
+        with patch(
+            "gptme_sessions.judge.judge_session",
+            return_value={
+                "reason": "judge returned prose only",
+                "model": "openai-subscription/gpt-5.4",
+            },
+        ):
+            result = judge_and_writeback(
+                text="session text",
+                category="code",
+                goals="ship useful work",
+                session_id="sess-no-score",
+                sessions_dir=tmp_path,
+                model="openai-subscription/gpt-5.4",
+            )
+
+        assert result["status"] == "no_score"
+        assert result["score"] is None
+
+        record = next(r for r in store.load_all() if r.session_id == "sess-no-score")
+        assert record._legacy_fields.get("judge_status") == "no_score"
+        # The neutral 0.5 that used to be written here is the whole point.
+        assert record.grades.get("alignment") is None
+
+    def test_score_less_verdict_persists_reason_for_audit(self, tmp_path: Path) -> None:
+        """When score is None the judge's reason must still be queryable from
+        the session record — otherwise judge_status=no_score is an opaque fact
+        with no explanation, defeating the records-queryable audit goal."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(
+            SessionRecord(
+                session_id="sess-no-score-reason",
+                harness="claude-code",
+                model="opus",
+                run_type="autonomous",
+                outcome="productive",
+            )
+        )
+
+        with patch(
+            "gptme_sessions.judge.judge_session",
+            return_value={
+                "reason": "judge forgot the score — explanation is here",
+                "model": "openai-subscription/gpt-5.4",
+            },
+        ):
+            judge_and_writeback(
+                text="session text",
+                category="code",
+                goals="ship useful work",
+                session_id="sess-no-score-reason",
+                sessions_dir=tmp_path,
+                model="openai-subscription/gpt-5.4",
+            )
+
+        record = next(r for r in store.load_all() if r.session_id == "sess-no-score-reason")
+        # The reason must be stored on the record even without a score.
+        assert record.llm_judge_reason == "judge forgot the score — explanation is here"
+
     def test_judge_and_writeback_reports_missing_record(self, tmp_path: Path) -> None:
         with patch(
             "gptme_sessions.judge.judge_session",
@@ -1032,10 +1539,12 @@ class TestSessionRecordJudgeFields:
         assert result == {
             "status": "no_record",
             "score": 0.5,
+            "judge_status": "ok",
             "reason": "Did work",
             "model": "openai-subscription/gpt-5.4",
             "alignment_score": None,
             "pivot_verdict": None,
+            "delegation": None,
             "meta": {
                 "backend": "gptme-fallback",
                 "judge_version": JUDGE_VERSION,
@@ -1070,6 +1579,39 @@ class TestSessionRecordJudgeFields:
         legacy_fields = getattr(updated, "_legacy_fields", {})
         assert legacy_fields["alignment_score"] == 0.35
         assert legacy_fields["pivot_verdict"] == "pivot"
+
+    def test_writeback_persists_delegation_annotation(self, tmp_path: Path) -> None:
+        """The delegation annotation survives into legacy_fields, separate from score."""
+        store = SessionStore(sessions_dir=tmp_path)
+        store.append(SessionRecord(session_id="abc123", outcome="productive"))
+
+        with patch(
+            "gptme_sessions.judge.judge_session",
+            return_value={
+                "score": 0.85,
+                "reason": "Solid delegation",
+                "model": "claude-haiku-4-5",
+                "delegation": {"verdict": "good", "reason": "Explore spared context"},
+            },
+        ):
+            result = judge_and_writeback(
+                text="session text",
+                category="code",
+                goals="ship useful work",
+                session_id="abc123",
+                sessions_dir=tmp_path,
+                subagent_summary={"subagents_total": 1},
+            )
+
+        assert result["status"] == "ok"
+        updated = SessionStore(sessions_dir=tmp_path).load_all()[0]
+        legacy_fields = getattr(updated, "_legacy_fields", {})
+        assert legacy_fields["delegation"] == {
+            "verdict": "good",
+            "reason": "Explore spared context",
+        }
+        # The strategic-value score must not be perturbed by delegation.
+        assert updated.llm_judge_score == 0.85
 
     def test_writeback_skips_legacy_when_alignment_absent(self, tmp_path: Path) -> None:
         """When the judge returns no alignment fields, legacy_fields stays clean."""

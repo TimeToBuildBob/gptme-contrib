@@ -1,5 +1,8 @@
 .PHONY: test typecheck publish
 
+export MYPY_CACHE_DIR ?= $(shell git rev-parse --show-toplevel)/.mypy_cache
+export RUFF_CACHE_DIR ?= $(shell git rev-parse --show-toplevel)/.ruff_cache
+
 test:  ## Run tests for this package
 	@if [ -d tests ] && [ "$$(find tests -name '*.py' 2>/dev/null | head -1)" ]; then \
 		uv run --with pytest pytest tests/ -v; \
@@ -8,7 +11,7 @@ test:  ## Run tests for this package
 	fi
 
 typecheck:  ## Run mypy for this package
-	uv run --with mypy --with types-tabulate mypy -p gptodo --ignore-missing-imports --disable-error-code=unused-ignore
+	uv run --with mypy --with types-tabulate --with types-PyYAML mypy -p gptodo --ignore-missing-imports --disable-error-code=unused-ignore --explicit-package-bases
 
 publish:  ## Build and publish to PyPI
 	uv build

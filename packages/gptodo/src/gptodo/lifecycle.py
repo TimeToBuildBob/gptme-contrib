@@ -1,0 +1,774 @@
+"""Canonical lifecycle transformation and transactional task mutation.
+
+Mutation locks are short-lived serialization locks, not execution leases. Callers
+supply patches/callbacks, never a stale replacement Post. Validation precedes
+atomic replacement, so rejected edits leave the exact pre-image untouched.
+"""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import hashlib
+import math
+import os
+import re
+import tempfile
+import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator, Literal
+
+import yaml
+
+from gptodo.frontmatter_compat import frontmatter, render_update
+from gptodo.gate import check_gate_change, stamp_deadline_push
+from gptodo.utils import (
+    advance_wait,
+    find_repo_root,
+    is_valid_recur_value,
+    load_tasks,
+    normalize_state,
+    parse_recur_interval,
+    parse_wait,
+    validate_task_file,
+)
+
+Intent = Literal["normal", "operator_reopen", "sync_reopen", "requeue", "alert_refire"]
+CANONICAL_LIST_FIELDS = {"tags", "depends", "requires", "blocks", "related", "discovered-from"}
+Change = tuple[str, str, Any]
+
+
+class TransitionError(ValueError):
+    """Invalid or unauthorized lifecycle transition."""
+
+
+class StaleTaskError(TransitionError):
+    """The candidate no longer has the expected state."""
+
+
+@dataclass
+class MutationResult:
+    old_state: str
+    requested_state: str | None
+    effective_state: str
+    changed_fields: dict[str, tuple[Any, Any]]
+    post: Any
+    written: bool
+
+
+def validate_transition(
+    old: str,
+    new: Any,
+    *,
+    force: bool = False,
+    intent: Intent = "normal",
+    strict: bool | None = None,
+) -> str:
+    from gptodo.checker import VALID_TRANSITIONS
+
+    if not isinstance(new, str) or not new:
+        raise TransitionError("state cannot be null or removed")
+    new = str(normalize_state(new, warn=False))
+    if new not in VALID_TRANSITIONS:
+        raise TransitionError(f"Invalid state: {new}")
+    if old == new:
+        return str(new)
+    if force or intent == "operator_reopen":
+        return str(new)
+    if intent == "sync_reopen" and old == "done" and new == "active":
+        return str(new)
+    # Requeue returns an active task to a queue state: todo, or backlog when the
+    # claim that promoted it is released (receipt-bound restore).
+    if intent == "requeue" and old == "active" and new in ("todo", "backlog"):
+        return str(new)
+    if intent == "alert_refire" and old in ("done", "cancelled") and new in ("todo", "waiting"):
+        return str(new)
+    if old in ("done", "cancelled"):
+        raise TransitionError("Refusing to reopen terminal state(s) without --force")
+    if new not in VALID_TRANSITIONS.get(old, []):
+        if strict is None:
+            strict = os.environ.get("GPTODO_STRICT_TRANSITIONS", "").lower() in ("1", "true", "yes")
+        message = f"Illegal state transition: {old} -> {new}. Legal from '{old}': {', '.join(VALID_TRANSITIONS.get(old, []))}"
+        if strict:
+            raise TransitionError(message)
+        warnings.warn(message, UserWarning, stacklevel=2)
+    return str(new)
+
+
+def _list_item_matches(item: Any, value: Any) -> bool:
+    """Whether a CLI string names a list item YAML may have loaded as non-str.
+
+    A hand-written ``tags: [2026, on]`` holds an int and a bool, which never
+    equal the CLI strings "2026" and "on". Compare against the value as YAML
+    reads it, by type too so True does not match 1.
+    """
+    if item == value or isinstance(item, str) or not isinstance(value, str):
+        return bool(item == value)
+    try:
+        typed = yaml.safe_load(value)
+    except (yaml.YAMLError, ValueError):
+        return False
+    if type(item) is not type(typed):
+        return False
+    if isinstance(item, float) and math.isnan(item) and math.isnan(typed):
+        return True
+    return bool(item == typed)
+
+
+def resolve_subtask_lines(content: str, edits: list[tuple[str, str]]) -> dict[str, int]:
+    """Map each checklist selector to its unique line in ``content`` (empty if no edits).
+
+    Resolved against the original body so a batch is order-independent: a missing,
+    ambiguous or line-sharing selector rejects the whole batch.
+    """
+    import re
+
+    if not edits:
+        return {}
+    lines = content.split("\n")
+    selected: dict[str, int] = {}
+    used: set[int] = set()
+    for text, _state in edits:
+        matches = [
+            i
+            for i, line in enumerate(lines)
+            if text in line and re.match(r"^\s*(?:>\s*)?- \[[ x-]\]", line)
+        ]
+        if not matches:
+            raise TransitionError(f"Subtask not found: {text}")
+        if len(matches) != 1:
+            raise TransitionError(f"Ambiguous subtask: {text}")
+        if matches[0] in used:
+            raise TransitionError(f"Duplicate subtask: {text}")
+        used.add(matches[0])
+        selected[text] = matches[0]
+    return selected
+
+
+def set_subtask_line_state(line: str, value: str) -> str:
+    """Return a checklist ``line`` toggled to ``value`` ("done" or "todo").
+
+    The single definition of what ``--set-subtask`` writes, shared by
+    ``transform_post`` and the CLI's done-gate preview so both agree on every
+    checkbox form ``resolve_subtask_lines`` selects (bare, blockquoted, skipped).
+    """
+    import re
+
+    target = "- [x]" if value == "done" else "- [ ]"
+    # "- [-]" is the intentionally-skipped marker; recognize it so an
+    # already-skipped item can still be toggled back to done/todo.
+    # Setting an item *to* skipped is not exposed via the CLI: a skip
+    # must carry a reason (see TASKS.md, Checkbox Semantics).
+    for marker in ("- [ ]", "- [x]", "- [-]"):
+        # Anchor to line start (after optional whitespace/blockquote)
+        # so prose occurrences like "- [x] See - [ ] item" don't
+        # steal the slot before the actual leading checkbox is found.
+        if re.match(rf"^\s*(?:>\s*)?{re.escape(marker)}", line):
+            new_line = line.replace(marker, target, 1)
+            # Strikethrough forms must have their ~~ markup stripped when
+            # toggling back; otherwise count_subtasks re-classifies the
+            # result as skipped and the toggle is a silent no-op.
+            new_line = re.sub(r"([ \t]*- \[[x ]\])\s*~~(.+?)~~.*$", r"\1 \2", new_line)
+            # Bare [-] form: strip the trailing reason parenthetical via
+            # regex (one nested level, e.g. "(deferred: see (issue #5))").
+            if marker == "- [-]":
+                new_line = re.sub(r"\s*\([^)]*(?:\([^)]*\)[^)]*)*\)\s*$", "", new_line).rstrip()
+            return new_line
+    return line
+
+
+def transform_post(
+    prior: Any,
+    changes: list[Change],
+    *,
+    now: datetime | None = None,
+    force: bool = False,
+    intent: Intent = "normal",
+    strict: bool | None = None,
+) -> Any:
+    """Pure edit lifecycle, including body changes and effective recurrence state.
+
+    Same-state terminal reassertions do not invent completion timestamps. Explicit
+    completed overrides win. Cron remains terminal with scheduler fields intact.
+    Recurrence uses the legacy advance_wait algorithm and a single atomic write.
+    """
+    now = now or datetime.now(timezone.utc)
+    post = copy.deepcopy(prior)
+    old = normalize_state(str(prior.metadata.get("state") or "backlog"), warn=False)
+    for op, field, value in changes:
+        if op not in ("set", "add", "remove", "set_subtask", "set_body"):
+            raise TransitionError(f"Unknown mutation operation: {op}")
+        if field == "state":
+            if op != "set":
+                raise TransitionError("state must be set, never added/removed")
+            validate_transition(old, value, force=force, intent=intent, strict=strict)
+    # Snapshot the pre-edit state: the completed-stamp logic below must key off
+    # a real *transition*, not the post-edit final state (which cannot tell an
+    # idempotent re-save apart from a state change).
+    _prior_state = normalize_state(
+        str(post.metadata.get("state", "backlog") or "backlog"), warn=False
+    )
+
+    body_changes = [value for op, _field, value in changes if op == "set_body"]
+    if len(body_changes) > 1:
+        raise TransitionError("body may only be replaced once per mutation")
+    subtask_content = body_changes[0] if body_changes else post.content
+    subtask_lines = resolve_subtask_lines(
+        subtask_content, [(f, v) for op, f, v in changes if op == "set_subtask"]
+    )
+
+    # Apply all changes. Body replacement is applied first so checklist indices
+    # are resolved against and written to the same content regardless of operation order.
+    if body_changes:
+        post.content = body_changes[0]
+    # Apply all changes
+    for op, field, value in changes:
+        if op == "set_body":
+            continue
+        elif op == "set_subtask":
+            # field is subtask_text, value is state ("done" or "todo"). The target
+            # line was resolved against the effective body above, so a batch is
+            # order-independent and never lands on a line another selector hit.
+            lines = post.content.split("\n")
+            i = subtask_lines[field]
+            lines[i] = set_subtask_line_state(lines[i], value)
+            post.content = "\n".join(lines)
+        elif field in CANONICAL_LIST_FIELDS and op in ("add", "remove"):
+            # Handle incremental list edits (after normalization via FIELD_ALIASES).
+            current = post.metadata.get(field)
+            # A null field or a hand-written scalar ("tags: infra") is a list of
+            # zero or one items, not a crash.
+            if current is None:
+                current = []
+            elif isinstance(current, str):
+                current = [current]
+            elif not isinstance(current, list):
+                raise TransitionError(
+                    f"Cannot {op} {field}: expected a list, got {type(current).__name__}"
+                )
+            if op == "add":
+                # Dedupe by equality, not hashing: hand-written items can be
+                # mappings (related: [{url: ...}]), which dict.fromkeys rejects.
+                merged: list[Any] = []
+                for item in current:
+                    if item not in merged:
+                        merged.append(item)
+                # Only the incoming CLI value is a selector; preserve distinct
+                # stored types such as 2026 and "2026" in the existing list.
+                if not any(_list_item_matches(item, value) for item in merged):
+                    merged.append(value)
+                post.metadata[field] = merged
+            else:
+                post.metadata[field] = [x for x in current if not _list_item_matches(x, value)]
+        else:  # set operation, including replacement/clearing of list fields
+            if value is None:  # Clear field with "none" value
+                post.metadata.pop(field, None)
+            else:
+                # Normalize deprecated states at write time (defense in depth)
+                if field == "state":
+                    value = normalize_state(value, warn=False)
+
+                post.metadata[field] = value
+    # Gate updates follow the final value, just like the last-assignment-wins
+    # apply loop (e.g. --set wait none --set wait NEW preserves the gate).
+    wait_changed = any(op == "set" and field == "wait" for op, field, _value in changes)
+    wait_cleared = wait_changed and post.metadata.get("wait") is None
+    wait_set = wait_changed and not wait_cleared
+    explicit_state = any(op == "set" and field == "state" for op, field, _value in changes)
+    # A machine gate without a date or probe is no longer a machine gate.
+    if wait_cleared and not post.metadata.get("probe"):
+        if post.metadata.get("wait_kind") == "machine":
+            post.metadata.pop("wait_kind", None)
+    # A new date on a waiting recurring task with no other blocker is its
+    # recurrence gate again.
+    if (
+        wait_set
+        and post.metadata.get("state") == "waiting"
+        and post.metadata.get("recur")
+        and not post.metadata.get("waiting_for")
+    ):
+        post.metadata["wait_kind"] = "machine"
+    # Clearing wait: on a recurrence-gated waiting task means it is no longer
+    # gated. Without an explicit state or another declared blocker, release it
+    # to todo instead of leaving a waiting task with nothing to wait on.
+    if (
+        wait_cleared
+        and not explicit_state
+        and post.metadata.get("state") == "waiting"
+        and post.metadata.get("recur")
+        and not post.metadata.get("waiting_for")
+        and not post.metadata.get("probe")
+    ):
+        post.metadata["state"] = "todo"
+    # A manual release out of waiting (`--set state todo`) clears the human
+    # blocker too: a leftover waiting_for keeps the released task hidden from
+    # ready selection exactly like the recurrence case above. Fields this edit
+    # sets explicitly win; wait: and probe: stay (date and provenance).
+    if _prior_state == "waiting" and post.metadata.get("state") != "waiting":
+        _explicit = {field for op, field, _value in changes if op == "set"}
+        for _blocker_field in ("waiting_for", "waiting_since", "wait_kind", "recheck_after"):
+            if _blocker_field not in _explicit:
+                post.metadata.pop(_blocker_field, None)
+    # Auto-set waiting_since only when THIS edit explicitly sets state to waiting
+    # AND waiting_for is either already present or being set in the same edit.
+    # Guarding on waiting_for prevents an injected waiting_since from triggering
+    # the pre-commit hook error "waiting_since requires waiting_for".
+    transitioning_to_waiting = any(
+        op == "set" and field == "state" and value == "waiting" for op, field, value in changes
+    )
+    waiting_for_present = post.metadata.get("waiting_for") or any(
+        op == "set" and field == "waiting_for" and value is not None for op, field, value in changes
+    )
+    if transitioning_to_waiting and waiting_for_present:
+        # Full ISO datetime for intra-day resolution (ErikBjare request, 2026-06-16).
+        # validate_task_frontmatter.py's validate_timestamp() accepts both YYYY-MM-DD
+        # and full ISO datetime via datetime.fromisoformat().
+        _now_iso = now.isoformat(timespec="seconds")
+        if not post.metadata.get("waiting_since"):
+            post.metadata["waiting_since"] = _now_iso
+
+        # Cumulative waiting history (TASKS.md schema), written here so it can
+        # never disagree with waiting_since. Both fields were documented but
+        # had no live writer until 2026-09-03 — the only writer was a one-shot
+        # git-history backfill with no caller, so every value in the tree was
+        # frozen at whenever someone last ran it by hand.
+        #
+        # The discriminator is the *prior* state, not a missing waiting_since:
+        # leaving waiting does not clear waiting_since, so its absence would
+        # miss exactly the re-parks these fields exist to count.
+        if _prior_state != "waiting":
+            # first_waiting_since is stamped once and never overwritten — it
+            # is the cumulative blocker age that survives re-parks.
+            _since = post.metadata.get("waiting_since")
+            # YAML loads an unquoted timestamp as a datetime; str() would write
+            # it with a space separator, unlike waiting_since.
+            post.metadata.setdefault(
+                "first_waiting_since",
+                _now_iso
+                if _since is None
+                else _since.isoformat()
+                if isinstance(_since, datetime | date)
+                else str(_since),
+            )
+
+            # waiting_spell_count counts distinct waiting spells; >= 3 is the
+            # re-park signal read by task_metadata_hygiene_audit check 16.
+            # Absent (or hand-corrupted) means "no spells recorded yet", so
+            # the post-increment value is 1.
+            try:
+                _prior_spells = int(post.metadata.get("waiting_spell_count") or 0)
+            except (TypeError, ValueError):
+                _prior_spells = 0
+            post.metadata["waiting_spell_count"] = max(_prior_spells, 0) + 1
+
+    # Strip now-stale actionable/blocker metadata when the edit lands the task
+    # in a terminal state (TASKS.md best-practice #7: terminal tasks must not
+    # keep next_action/waiting_for/waiting_since/wait). Recurring tasks reset to
+    # waiting further below and must keep these fields, so skip when recur is set.
+    # tracking_issue / upstream_coordination_id are intentionally preserved for
+    # permanent traceability.
+    # cancelled is terminal regardless of recur. A done task only escapes the
+    # terminal path when the recurrence reset below actually fires, and that
+    # reset is gated on parse_recur_interval() — so gate the *completed stamp*
+    # on the same parse rather than on the truthiness of recur:. Values the
+    # parser rejects (malformed strings, and cron expressions, which are
+    # documented-valid but not yet computed) leave the task sitting in done, so
+    # they are terminal in practice and must be stamped like any other.
+    #
+    # Stale-field cleanup is deliberately gated *differently*, on
+    # is_valid_recur_value() rather than parse_recur_interval(). A cron recur:
+    # is a documented-valid recurrence that gptodo simply cannot compute yet —
+    # the next-fire date lives in wait: and is maintained by whatever external
+    # scheduler owns the cron. Stripping wait:/next_action: there destroys that
+    # external state irrecoverably, so cron tasks keep their scheduling fields
+    # even though they are stamped and left in done. Genuinely malformed recur:
+    # values are not a recurrence at all, so they are cleaned like any terminal
+    # task.
+    recur = post.metadata.get("recur")
+    _will_recur = (
+        post.metadata.get("state") == "done"
+        and recur is not None
+        and parse_recur_interval(str(recur)) is not None
+    )
+    _recur_is_valid = recur is not None and is_valid_recur_value(str(recur))
+    _is_terminal_nonrecurring = post.metadata.get("state") == "cancelled" or (
+        post.metadata.get("state") == "done" and not _will_recur
+    )
+    _should_strip_stale_fields = post.metadata.get("state") == "cancelled" or (
+        post.metadata.get("state") == "done" and not _recur_is_valid
+    )
+    if _should_strip_stale_fields:
+        _stale_fields = (
+            "next_action",
+            "waiting_for",
+            "waiting_since",
+            "wait",
+            # Cumulative waiting history is cleared on terminal states only
+            # (TASKS.md schema): it exists to answer "how long was this
+            # really stuck?" and is meaningless once the task is closed.
+            "first_waiting_since",
+            "waiting_spell_count",
+        )
+        # An explicit value for a field the strip is about to drop would be
+        # reported as a successful edit while writing nothing. Refuse instead;
+        # clearing (value None) stays allowed. Match the apply loop's
+        # last-assignment-wins semantics when a field is set more than once.
+        _final_stale_sets = {
+            field: value for op, field, value in changes if op == "set" and field in _stale_fields
+        }
+        _explicit_stale = sorted(
+            field for field, value in _final_stale_sets.items() if value is not None
+        )
+        if _explicit_stale:
+            raise TransitionError(
+                f"Refusing to set {', '.join(_explicit_stale)} on a "
+                f"{post.metadata.get('state')} task: terminal tasks drop "
+                "actionable/blocker fields. Reopen the task first."
+            )
+        for _stale_field in _stale_fields:
+            post.metadata.pop(_stale_field, None)
+
+    # Auto-set completed timestamp when transitioning to a terminal state, and
+    # clear a stale stamp when this edit reopens a task. Both halves defer to an
+    # explicit `--set completed ...` in the same edit: the user's value wins over
+    # the automation in either direction.
+    #
+    # A non-terminal task carrying completed is stale even if the reopen happened
+    # outside gptodo (for example by editing the Markdown directly). Replace that
+    # stale value on the next terminal transition so the latest completion gets
+    # the timestamp, unless this invocation explicitly supplies or clears it.
+    #
+    # Both halves are gated on `_prior_state` — the state the task held *before*
+    # this edit — because a post-edit-only check cannot distinguish a transition
+    # from a re-assertion:
+    #   - Without the prior-state gate on the stamp, re-saving an already-done
+    #     legacy task (`--set state done` on a task that is already done and
+    #     predates this feature, so has no `completed`) fabricates a completion
+    #     of "just now", corrupting exactly the completion-duration / fast-close
+    #     signals this stamp exists to measure.
+    #   - Without the prior-state gate on the clear, an ordinary forward move
+    #     like waiting → active or backlog → todo silently deletes a `completed`
+    #     the task legitimately carries. Only a genuine reopen (terminal → open)
+    #     should drop it.
+    _terminal_states = ("done", "cancelled")
+    _state_target = next(
+        (value for op, field, value in reversed(changes) if op == "set" and field == "state"),
+        None,
+    )
+    _completed_explicitly_cleared = any(
+        op == "set" and field == "completed" and value is None for op, field, value in changes
+    )
+    _completed_explicitly_set = any(
+        op == "set" and field == "completed" and value is not None for op, field, value in changes
+    )
+    _is_terminal_transition = (
+        _prior_state not in _terminal_states
+        and _state_target in _terminal_states
+        and _is_terminal_nonrecurring
+    )
+    if (
+        _is_terminal_transition
+        and not _completed_explicitly_set
+        and not _completed_explicitly_cleared
+    ):
+        post.metadata["completed"] = now.isoformat(timespec="seconds")
+    elif (
+        _prior_state in _terminal_states
+        and _state_target is not None
+        and _state_target not in _terminal_states
+        and not _completed_explicitly_set
+    ):
+        post.metadata.pop("completed", None)
+
+    if any(op == "set" and field == "state" and value == "done" for op, field, value in changes):
+        recur = post.metadata.get("recur")
+        if (
+            post.metadata.get("state") == "done"
+            and recur
+            and parse_recur_interval(str(recur)) is not None
+        ):
+            next_wait = advance_wait(parse_wait(post.metadata.get("wait")), str(recur), now=now)
+            wait_iso = next_wait.isoformat()
+            post.metadata.update(
+                state="waiting",
+                wait=wait_iso,
+                wait_kind="machine",
+                waiting_since=now.isoformat(timespec="seconds"),
+            )
+            # recur: + wait: are the gate; no waiting_for restating the date.
+            post.metadata.pop("waiting_for", None)
+            post.metadata.pop("probe", None)
+            # The completed cycle's gate cannot constrain the next recurrence.
+            post.metadata.pop("gate", None)
+            if not _completed_explicitly_set:
+                post.metadata.pop("completed", None)
+            # A new cycle starts with an open checklist. Leaving last cycle's
+            # `- [x]` ticked makes the revived task show N/N done, so it can be
+            # closed again without doing the work.
+            post.content = untick_checklist(post.content)
+    return post
+
+
+_TICKED_RE = re.compile(
+    r"^([ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+)(?:\[[xX]\](?=[ \t]|$)|✅(?P<tight>(?![ \t]|$))?)"
+)
+_QUOTE_RE = re.compile(r"^([ \t]*>[ \t]?)+")
+# A blockquote may open inside a list item on the marker line (`- > ```...`).
+_FENCE_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*+]|[0-9]+[.)])[ \t]+(?P<quotes>(?:>[ \t]?)*))?(?P<fence>`{3,}|~{3,})"
+)
+_LIST_RE = re.compile(r"^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+")
+
+
+def _columns(text: str, prefix: str) -> int:
+    """Measure Markdown indentation with four-column tabs at the source offset."""
+    return len((prefix + text).expandtabs(4)) - len(prefix.expandtabs(4))
+
+
+def untick_checklist(content: str) -> str:
+    """Reset `- [x]` and `- ✅` items to `- [ ]` for a new recurrence cycle.
+
+    Fenced code blocks are left alone (they hold examples, not the task's
+    checklist). `- [-]` skipped items keep their marker and reason: a skip is a
+    deliberate, documented decision, not a completed action to reopen.
+    """
+    out = []
+    fence = ""
+    fence_quotes = 0
+    quote_list_boundary: tuple[int, int] | None = None
+    list_indent = 0
+    list_containers: list[tuple[int, int]] = []
+    for line in content.split("\n"):
+        # Remove quote containers for parsing only; retain their exact bytes.
+        quote = _QUOTE_RE.match(line)
+        prefix = quote.group() if quote else ""
+        candidate = line[len(prefix) :]
+        quote_depth = prefix.count(">")
+        if fence and quote_depth >= fence_quotes:
+            # Inside code, additional '>' characters are literal content, not
+            # new quote containers (and must not turn into closing fences).
+            container = re.match(rf"^(?:[ \t]*>[ \t]?){{{fence_quotes}}}", line)
+            assert container is not None
+            candidate = line[container.end() :]
+        outside_quote_list = False
+        if fence and quote_list_boundary:
+            outer_depth, required_indent = quote_list_boundary
+            outer = re.match(rf"^(?:[ \t]*>[ \t]?){{{outer_depth}}}", line)
+            if outer is not None:
+                remainder = line[outer.end() :]
+                padding = remainder[: len(remainder) - len(remainder.lstrip(" \t"))]
+                outside_quote_list = bool(remainder.strip()) and (
+                    _columns(padding, outer.group()) < required_indent
+                )
+        source_prefix = line[: len(line) - len(candidate)]
+        whitespace = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
+        indent = _columns(whitespace, source_prefix)
+        if fence and (
+            quote_depth < fence_quotes
+            or outside_quote_list
+            or (candidate.strip() and indent < list_indent)
+        ):
+            # A container can end a fence without an explicit delimiter. Parse
+            # this same line again outside the fence so later work reopens.
+            fence = ""
+            candidate = line[len(prefix) :]
+            whitespace = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
+            indent = _columns(whitespace, prefix)
+        if not fence:
+            # List context survives blank lines and also owns fences opened on
+            # continuation lines, rather than directly after a list marker.
+            while list_containers and (
+                quote_depth != list_containers[-1][0]
+                or (candidate.strip() and indent < list_containers[-1][1])
+            ):
+                list_containers.pop()
+            # Fence indentation is relative to the enclosing container, not
+            # the new list marker (if any) on this line. Four extra columns
+            # denote indented code, not a fence delimiter.
+            container_indent = list_containers[-1][1] if list_containers else 0
+            if item := _LIST_RE.match(candidate):
+                list_containers.append((quote_depth, _columns(item.group(), prefix)))
+        if fence:
+            # Only a matching delimiter of at least the opening length closes
+            # a fence; inner examples and info strings are not closing fences.
+            if indent - list_indent <= 3 and re.fullmatch(
+                rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}\s*", candidate
+            ):
+                fence = ""
+        elif (
+            (opening := _FENCE_RE.match(candidate))
+            and indent - container_indent <= 3
+            and not (opening["fence"].startswith("`") and "`" in candidate[opening.end() :])
+        ):
+            # Backtick fence info strings cannot contain backticks: a line
+            # like ```example``` is an inline code span, not a fence opener.
+            fence = opening["fence"]
+            # Quotes nested in the list item own the fence: continuation lines
+            # carry them as a prefix, and indentation restarts inside them.
+            nested_quotes = (opening["quotes"] or "").count(">")
+            # Keep the list boundary outside the nested quote as well as the
+            # indentation inside it; a dedented quote starts a new block.
+            quote_list_boundary = list_containers[-1] if nested_quotes else None
+            fence_quotes = quote_depth + nested_quotes
+            list_indent = list_containers[-1][1] if list_containers and not nested_quotes else 0
+        else:
+            # `- ✅shipped` needs a separator to become a real `- [ ] ` checkbox.
+            line = prefix + _TICKED_RE.sub(
+                lambda m: m[1] + ("[ ] " if m["tight"] is not None else "[ ]"), candidate, count=1
+            )
+        out.append(line)
+    return "\n".join(out)
+
+
+@contextmanager
+def mutation_lock(path: Path) -> Iterator[None]:
+    # A stable separate inode must survive os.replace. Locking the task inode
+    # would allow a waiter and a new opener to lock different generations.
+    canonical = path.resolve()
+    directory = Path(tempfile.gettempdir()) / f"gptodo-mutations-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    lock_path = directory / (hashlib.sha256(os.fsencode(canonical)).hexdigest() + ".lock")
+    with lock_path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.chmod(path.stat().st_mode & 0o777)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def mutate_task(
+    path: Path,
+    changes: list[Change] | None = None,
+    *,
+    patch: dict[str, Any] | None = None,
+    expected_state: str | None = None,
+    prepare: Callable[[Any], list[Change]] | None = None,
+    now: datetime | None = None,
+    force: bool = False,
+    intent: Intent = "normal",
+    strict: bool | None = None,
+    dry_run: bool = False,
+    completion_effects: bool = True,
+) -> MutationResult:
+    """Fresh-read, validate and replace a task under a per-path mutation lock.
+
+    ``prepare`` derives both metadata/body changes from the locked fresh Post.
+    ``None`` patch values remove optional fields; state=None always fails.
+    Hooks and propagation run after releasing the lock. Like CLI edit, an
+    explicit same-state done request can rerun hooks (not timestamps).
+    """
+    path = Path(path).resolve()
+    with mutation_lock(path):
+        raw_text = path.read_text(encoding="utf-8")
+        prior = frontmatter.loads(raw_text)
+        old = normalize_state(str(prior.metadata.get("state") or "backlog"), warn=False)
+        if expected_state is not None and old != normalize_state(expected_state, warn=False):
+            raise StaleTaskError(f"Expected state {expected_state}, found {old}: {path}")
+        operations = list(changes or []) + [
+            ("set", key, value) for key, value in (patch or {}).items()
+        ]
+        if prepare is not None:
+            operations.extend(prepare(copy.deepcopy(prior)))
+        post = transform_post(prior, operations, now=now, force=force, intent=intent, strict=strict)
+        stamp_deadline_push(prior.metadata, post.metadata)
+        # Legacy malformed recurrence can still be closed/cleaned. Do not
+        # reject an unrelated pre-existing schema defect, but never introduce
+        # new ones. State null/invalid is independently rejected above.
+        prior_errors = validate_task_file(path, prior)
+        errors = [error for error in validate_task_file(path, post) if error not in prior_errors]
+        errors.extend(check_gate_change(prior.metadata, post.metadata))
+        if errors:
+            raise TransitionError("; ".join(errors))
+        fields = {
+            key: (prior.metadata.get(key), post.metadata.get(key))
+            for key in prior.metadata.keys() | post.metadata.keys()
+            if prior.metadata.get(key) != post.metadata.get(key)
+        }
+        changed = bool(fields) or prior.content != post.content
+        requested = next(
+            (value for op, key, value in reversed(operations) if op == "set" and key == "state"),
+            None,
+        )
+        effective = normalize_state(str(post.metadata.get("state") or old), warn=False)
+        result = MutationResult(old, requested, effective, fields, post, changed and not dry_run)
+        if result.written:
+            _write_atomic(path, render_update(raw_text, prior, post))
+    if (
+        not dry_run
+        and completion_effects
+        and requested == "done"
+        and result.effective_state == "done"
+    ):
+        run_completion_effects(path)
+    return result
+
+
+_effect_paths: ContextVar[frozenset[Path]] = ContextVar(
+    "gptodo_completion_paths", default=frozenset()
+)
+
+
+def run_completion_effects(path: Path) -> None:
+    """Run hooks and propagation for a task after its mutation is committed."""
+    path = Path(path).resolve()
+    active = _effect_paths.get()
+    if path in active:
+        return
+    token = _effect_paths.set(active | {path})
+    try:
+        _run_completion_effects(path)
+    finally:
+        _effect_paths.reset(token)
+
+
+# Internal compatibility alias for callers/tests written before the public batch helper.
+_completion_effects = run_completion_effects
+
+
+def _run_completion_effects(path: Path) -> None:
+    import subprocess
+    from gptodo.unblock import auto_unblock_with_fan_in
+
+    repo_root = find_repo_root(path.parent.parent if path.parent.name == "tasks" else path.parent)
+    tasks_dir = repo_root / "tasks"
+    if not tasks_dir.is_dir():
+        return
+    tasks = load_tasks(tasks_dir)
+    completed = next((task for task in tasks if task.path.resolve() == path), None)
+    if completed is None or _current_state(path) != "done":
+        return
+    hook = os.environ.get("HOOK_TASK_DONE")
+    if hook:
+        try:
+            subprocess.run([hook, completed.id, completed.name, str(repo_root)], check=False)
+        except Exception as exc:
+            warnings.warn(f"Task completion hook error: {exc}", stacklevel=2)
+    # A hook can itself reopen the task. Do not propagate stale completion.
+    if _current_state(path) == "done":
+        auto_unblock_with_fan_in([completed.id], tasks, tasks_dir)
+
+
+def _current_state(path: Path) -> str | None:
+    try:
+        value = frontmatter.load(path).metadata.get("state")
+        return value if isinstance(value, str) else None
+    except OSError:
+        return None

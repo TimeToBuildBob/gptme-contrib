@@ -17,6 +17,7 @@ if _plugin_src not in sys.path:
 
 # Now imports can happen at module level (path setup required first)
 from gptme_lsp.hooks import register  # noqa: E402
+from gptme_lsp.lsp_client import TextEdit, WorkspaceEdit  # noqa: E402
 from gptme_lsp.tools import tool  # noqa: E402
 from gptme_lsp.tools.lsp_tool import _get_workspace, execute  # noqa: E402
 
@@ -88,6 +89,39 @@ def test_execute_unknown_action():
     assert "Unknown action" in result.content
 
 
+def test_execute_rename_previews_workspace_edit(tmp_path):
+    """Test rename action formats LSP workspace edit previews."""
+    test_file = tmp_path / "module.py"
+    test_file.write_text("def old_name():\n    return old_name()\n")
+    edit = TextEdit(
+        file=test_file,
+        start_line=1,
+        start_column=5,
+        end_line=1,
+        end_column=13,
+        new_text="new_name",
+    )
+
+    with patch("gptme_lsp.tools.lsp_tool._get_workspace", return_value=tmp_path):
+        with patch(
+            "gptme_lsp.tools.lsp_tool._get_lsp_rename",
+            return_value=WorkspaceEdit([edit]),
+        ) as mock_rename:
+            result = execute(
+                code="",
+                args=["rename", f"{test_file}:1:5", "new_name"],
+                kwargs={},
+                confirm=lambda x: True,
+            )
+
+    assert result is not None
+    assert "Rename to 'new_name'" in result.content
+    assert "1 edit(s) in 1 file(s)" in result.content
+    assert "**module.py**" in result.content
+    assert "Line 1:5-1:13" in result.content
+    mock_rename.assert_called_once_with(test_file, 1, 5, "new_name", tmp_path)
+
+
 def test_execute_diagnostics_missing_file(tmp_path):
     """Test diagnostics with missing file."""
     result = execute(
@@ -139,10 +173,62 @@ def test_execute_diagnostics_python_file(tmp_path):
     assert "Diagnostics" in result.content
 
 
-def test_hooks_module_exists():
-    """Test that hooks module can be imported."""
-    # Just test that registration function exists and is callable
-    assert callable(register)
+def test_register_attaches_post_edit_hooks(tmp_path):
+    """register() must target a HookType that exists in gptme.
+
+    gptme's plugin loader logs and swallows exceptions from register(), so a
+    wrong enum member silently disables the post-save diagnostics hook.
+    """
+    from gptme.hooks import (
+        HookRegistry,
+        HookType,
+        get_registry,
+        set_registry,
+        trigger_hook,
+    )
+
+    old = get_registry()
+    registry = HookRegistry()
+    set_registry(registry)
+    try:
+        register()
+        names = [h.name for h in registry.get_hooks(HookType.FILE_SAVE_POST)]
+        assert names == ["lsp.post_save_diagnostics"]
+        names = [h.name for h in registry.get_hooks(HookType.FILE_PATCH_POST)]
+        assert names == ["lsp.post_patch_diagnostics"]
+
+        # Dispatch with the kwargs gptme's save and patch tools pass. The
+        # diagnostics call is stubbed so no language server starts. A yielded
+        # sentinel proves the hook ran: gptme drops kwargs a hook does not
+        # declare, but a required parameter the tool does not pass raises a
+        # TypeError that the dispatcher swallows, leaving an empty result.
+        saved = tmp_path / "mod.py"
+        saved.write_text("x = 1\n")
+        with patch(
+            "gptme_lsp.hooks.post_save._get_quick_lsp_diagnostics",
+            return_value="SENTINEL-DIAG",
+        ) as diag:
+            for hook_type, created in (
+                (HookType.FILE_SAVE_POST, True),
+                (HookType.FILE_PATCH_POST, False),
+            ):
+                msgs = list(
+                    trigger_hook(
+                        hook_type,
+                        log=None,
+                        workspace=None,
+                        path=saved,
+                        content="x = 1\n",
+                        created=created,
+                    )
+                    or []
+                )
+                assert len(msgs) == 1, (hook_type, msgs)
+                assert "SENTINEL-DIAG" in msgs[0].content
+                assert "`lsp diagnostics mod.py`" in msgs[0].content
+        assert diag.call_count == 2
+    finally:
+        set_registry(old)
 
 
 def test_tools_module_exists():
@@ -179,3 +265,96 @@ def test_lsp_command_returns_generator():
     messages = list(result)
     assert len(messages) == 1
     assert "LSP Status" in messages[0].content
+
+
+def test_initialize_includes_workspace_folders():
+    """Regression: initialize must send workspaceFolders for full-workspace indexing.
+
+    Without workspaceFolders, pyright runs in open-files-only mode and rename/
+    references silently under-report cross-file edits (only the target file is
+    indexed instead of the whole project).
+    """
+    from gptme_lsp.lsp_client import LSPServer
+
+    server = LSPServer(
+        name="test",
+        command=["true"],
+        workspace=Path("/tmp/workspace-folders-test"),
+    )
+    sent = {}
+
+    def fake_send_request(method, params):
+        sent[method] = params
+        # Return a truthy result so _initialize proceeds
+        return {"capabilities": {}}
+
+    with patch.object(server, "_send_request", side_effect=fake_send_request):
+        server._initialize()
+
+    init_params = sent.get("initialize", {})
+    assert "workspaceFolders" in init_params
+    folders = init_params["workspaceFolders"]
+    assert isinstance(folders, list) and len(folders) == 1
+    assert folders[0]["uri"] == Path("/tmp/workspace-folders-test").as_uri()
+    assert folders[0]["name"] == "workspace-folders-test"
+    # LSP spec: clients must advertise workspace.workspaceFolders for servers
+    # to enable workspace-folder-aware indexing (not just send the folder list).
+    caps = init_params.get("capabilities", {})
+    assert caps.get("workspace", {}).get("workspaceFolders") is True
+
+
+def test_diagnostics_formats_without_info(tmp_path):
+    """Regression: diagnostics must not crash when no info-level diagnostics exist.
+
+    The `header` variable was previously nested inside `if info_count:`, so when a
+    file had only errors/warnings (info_count == 0) it was never assigned and the
+    formatter raised UnboundLocalError.
+    """
+    from gptme_lsp.lsp_client import Diagnostic
+    from gptme_lsp.tools import lsp_tool
+
+    test_file = tmp_path / "module.py"
+    test_file.write_text("def foo():\n    pass\n")
+
+    diagnostics = [
+        Diagnostic(
+            file=test_file,
+            line=1,
+            column=1,
+            severity="error",
+            message="expected expression",
+        ),
+        Diagnostic(
+            file=test_file,
+            line=2,
+            column=5,
+            severity="warning",
+            message="unused variable",
+        ),
+    ]
+    fake_server = MagicMock()
+    fake_server.get_diagnostics.return_value = diagnostics
+
+    with (
+        patch.object(lsp_tool, "_get_or_start_server", return_value=fake_server),
+        patch.object(lsp_tool, "_get_workspace", return_value=tmp_path),
+    ):
+        result = lsp_tool._get_lsp_diagnostics(test_file, tmp_path)
+
+    assert result is not None
+    assert "Found 1 error(s), 1 warning(s)" in result
+    assert "Line 1: expected expression" in result
+    assert "Line 2: unused variable" in result
+
+
+def test_execute_called_like_gptme_dispatch():
+    """gptme calls ``tool.execute(content, args, kwargs)`` with no confirm arg."""
+    result = execute(None, ["status"], None)
+    assert "Usage: lsp" not in result.content
+
+
+def test_execute_native_kwargs():
+    """A native tool call passes the declared parameters as kwargs, args is None."""
+    native = execute(None, None, {"action": "status"})
+    markdown = execute(None, ["status"], None)
+    assert native.content == markdown.content

@@ -67,6 +67,9 @@ def _load_twitter_module() -> tuple[Any, dict[str, Any], list[str]]:
     auth_tokens_stub: Any = types.ModuleType("gptmail.communication_utils.auth.tokens")
     auth_tokens_stub.TokenInfo = SimpleNamespace
 
+    outbound_stub: Any = types.ModuleType("gptmail.communication_utils.outbound_redact")
+    outbound_stub.guard_outbound = lambda *args, **kwargs: True
+
     messaging_stub: Any = types.ModuleType("gptmail.communication_utils.messaging")
     messaging_stub.split_thread = lambda text: [SimpleNamespace(text=text)]
 
@@ -91,6 +94,7 @@ def _load_twitter_module() -> tuple[Any, dict[str, Any], list[str]]:
         "gptmail.communication_utils.auth.oauth": auth_oauth_stub,
         "gptmail.communication_utils.auth.tokens": auth_tokens_stub,
         "gptmail.communication_utils.messaging": messaging_stub,
+        "gptmail.communication_utils.outbound_redact": outbound_stub,
     }
 
     original_modules = {
@@ -112,8 +116,12 @@ def _load_twitter_module() -> tuple[Any, dict[str, Any], list[str]]:
 
 
 @pytest.fixture(scope="module")
-def twitter_module() -> Generator[Any, None, None]:
+def twitter_module(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Generator[Any, None, None]:
     module, original_modules, original_sys_path = _load_twitter_module()
+    # Never let post() write dedup markers into the real ~/.local/state.
+    module.POST_DEDUP_DIR = tmp_path_factory.mktemp("twitter-post-dedup")
     yield module
     sys.path[:] = original_sys_path
     sys.modules.pop("twitter_post_guard_under_test", None)
@@ -137,7 +145,7 @@ def test_post_aborts_before_single_tweet_with_dead_url(
     monkeypatch.setattr(
         twitter_module,
         "load_twitter_client",
-        lambda require_auth=True: SimpleNamespace(
+        lambda require_auth=True, headless=False: SimpleNamespace(
             create_tweet=lambda **kwargs: posted.append(kwargs["text"])
         ),
     )
@@ -175,7 +183,7 @@ def test_post_aborts_before_thread_with_dead_followup_url(
     monkeypatch.setattr(
         twitter_module,
         "load_twitter_client",
-        lambda require_auth=True: SimpleNamespace(
+        lambda require_auth=True, headless=False: SimpleNamespace(
             create_tweet=lambda **kwargs: posted.append(kwargs["text"])
         ),
     )

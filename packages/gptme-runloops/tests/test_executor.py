@@ -1,13 +1,18 @@
 """Tests for the executor abstraction."""
 
+import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from gptme_runloops.utils import execution as execution_mod
 from gptme_runloops.utils.execution import ExecutionResult
 from gptme_runloops.utils.executor import (
     ClaudeCodeExecutor,
@@ -105,6 +110,198 @@ def test_gptme_executor_passes_run_type():
 
         call_kwargs = mock.call_args
         assert call_kwargs[1]["run_type"] == "autonomous"
+
+
+class _FinishedPopen:
+    """Stand-in for a pipeline that already exited 0."""
+
+    pid = -1
+
+    def wait(self, timeout=None):
+        return 0
+
+
+@pytest.fixture
+def gptme_child_env(tmp_path, monkeypatch):
+    """Capture what a real child process receives through the gptme route."""
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    binary = binary_dir / "gptme"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "Path('child-env.json').write_text(json.dumps(dict(os.environ)))\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GPTME_SHELL_AUTO_BACKGROUND", "true")
+    monkeypatch.setenv("GPTME_SHELL_FOREGROUND_TIMEOUT", "120")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", logs)
+    return tmp_path / "child-env.json"
+
+
+@pytest.mark.parametrize(
+    ("inherited", "override", "expected"),
+    [
+        (None, None, "600"),
+        ("", None, "600"),
+        ("120", None, "600"),
+        ("1260", None, "1260"),
+        ("3", None, "3"),
+        ("120", "120", "120"),
+        ("1260", "5", "5"),
+    ],
+)
+def test_gptme_executor_child_shell_timeout(
+    tmp_path, monkeypatch, gptme_child_env, inherited, override, expected
+):
+    """Default leaves time to promote; explicit and longer timeouts survive."""
+    if inherited is None:
+        monkeypatch.delenv("GPTME_SHELL_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("GPTME_SHELL_TIMEOUT", inherited)
+    env = {"GPTME_SHELL_TIMEOUT": override} if override is not None else None
+
+    result = GptmeExecutor().execute("Test", tmp_path, timeout=10, env=env)
+
+    assert result.success
+    child_env = json.loads(gptme_child_env.read_text())
+    assert child_env["GPTME_SHELL_TIMEOUT"] == expected
+    assert child_env["GPTME_SHELL_FOREGROUND_TIMEOUT"] == "120"
+    assert child_env["GPTME_SHELL_AUTO_BACKGROUND"] == "true"
+
+
+@pytest.mark.parametrize(("override", "expected"), [(None, "120"), ("5", "5")])
+def test_execute_gptme_explicit_shell_timeout(
+    tmp_path, monkeypatch, gptme_child_env, override, expected
+):
+    """Explicit arguments win over inherited env, caller env wins over both."""
+    monkeypatch.setenv("GPTME_SHELL_TIMEOUT", "1260")
+    env = {"GPTME_SHELL_TIMEOUT": override} if override is not None else None
+    result = execution_mod.execute_gptme(
+        "Test", tmp_path, timeout=10, shell_timeout=120, env=env
+    )
+    assert result.success
+    assert json.loads(gptme_child_env.read_text())["GPTME_SHELL_TIMEOUT"] == expected
+
+
+def test_execute_gptme_persists_trajectory_and_removes_isolated_logs(
+    tmp_path, monkeypatch
+):
+    """execute_gptme copies conversation.jsonl durably and removes GPTME_LOGS_HOME."""
+    global_log_dir = tmp_path / "global-logs"
+    global_log_dir.mkdir()
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", global_log_dir)
+    monkeypatch.setattr(execution_mod.shutil, "which", lambda _: "/usr/bin/gptme")
+
+    isolated_log_dirs: list[Path] = []
+
+    def fake_run(cmd, *, env, **kwargs):
+        isolated_logs = Path(env["GPTME_LOGS_HOME"])
+        isolated_log_dirs.append(isolated_logs)
+        session_dir = isolated_logs / "2026-07-02-test-session"
+        session_dir.mkdir(parents=True)
+        (session_dir / "conversation.jsonl").write_text('{"role": "user"}\n')
+        return _FinishedPopen()
+
+    monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)
+
+    result = execution_mod.execute_gptme(
+        "Test prompt",
+        workspace=tmp_path,
+        timeout=60,
+        run_type="test",
+    )
+
+    assert result.success
+    assert result.trajectory_path is not None
+    assert result.trajectory_path.exists()
+    assert result.trajectory_path.parent.parent == global_log_dir
+    assert isolated_log_dirs
+    assert isolated_log_dirs[0] not in result.trajectory_path.parents
+    assert not isolated_log_dirs[0].exists()
+    assert not list(tmp_path.glob(".gptme-prompt-*.txt"))
+
+
+def test_execute_gptme_logs_duplicate_conversation_files(tmp_path, monkeypatch):
+    """Unexpected duplicate conversation.jsonl files are visible in the run log."""
+    global_log_dir = tmp_path / "global-logs"
+    global_log_dir.mkdir()
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", global_log_dir)
+    monkeypatch.setattr(execution_mod.shutil, "which", lambda _: "/usr/bin/gptme")
+
+    def fake_run(cmd, *, env, **kwargs):
+        isolated_logs = Path(env["GPTME_LOGS_HOME"])
+        session_a = isolated_logs / "a-session"
+        session_b = isolated_logs / "b-session"
+        session_a.mkdir(parents=True)
+        session_b.mkdir(parents=True)
+        (session_a / "conversation.jsonl").write_text('{"session": "a"}\n')
+        (session_b / "conversation.jsonl").write_text('{"session": "b"}\n')
+        return _FinishedPopen()
+
+    monkeypatch.setattr(execution_mod.subprocess, "Popen", fake_run)
+
+    result = execution_mod.execute_gptme(
+        "Test prompt",
+        workspace=tmp_path,
+        timeout=60,
+        run_type="duplicate",
+    )
+
+    assert result.trajectory_path is not None
+    assert result.trajectory_path.read_text() == '{"session": "a"}\n'
+    log_text = "\n".join(path.read_text() for path in global_log_dir.glob("*.log"))
+    assert "Multiple conversation.jsonl files found" in log_text
+    assert "a-session/conversation.jsonl" in log_text
+    assert "b-session/conversation.jsonl" in log_text
+
+
+@pytest.mark.parametrize("child_exit", [0, 1, 75, 3])
+def test_execute_gptme_preserves_child_exit_status_through_tee(
+    tmp_path, monkeypatch, child_exit
+):
+    """A child exit status must survive the `... | tee` pipeline.
+
+    The wrapper streams output through `tee`, and without `pipefail` the
+    pipeline reports tee's status (0), so a failed or rate-limited gptme run
+    was recorded as a success. Exit 75 is core's rate-limit class, which the
+    retry/rearm logic keys on.
+    """
+    global_log_dir = tmp_path / "global-logs"
+    global_log_dir.mkdir()
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", global_log_dir)
+
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    binary = binary_dir / "gptme"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "print('child ran', flush=True)\n"
+        f"sys.exit({child_exit})\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+
+    result = execution_mod.execute_gptme(
+        "Test prompt", workspace=tmp_path, timeout=60, run_type="exit-status"
+    )
+
+    assert result.exit_code == child_exit
+    assert result.success is (child_exit == 0)
+    log_text = "\n".join(path.read_text() for path in global_log_dir.glob("*.log"))
+    assert f"Exit code: {child_exit}" in log_text
+    # Streaming is preserved: tee still writes the child's stdout to the log.
+    assert "child ran" in log_text
+    # The run header survives tee (gptme/gptme-contrib#3060): tee must append,
+    # not truncate, and the header stays ahead of the child's output.
+    assert "Command:" in log_text
+    assert "Shell timeout:" in log_text
+    assert log_text.index("=== Output ===") < log_text.index("child ran")
 
 
 def test_gptme_executor_is_available():
@@ -409,7 +606,10 @@ def test_full_cycle_with_custom_executor():
         (workspace / "logs").mkdir()
         loop = TestLoop(workspace, "test", executor=mock_executor)
 
-        with patch("gptme_runloops.base.git_pull_with_retry", return_value=True):
+        with (
+            patch("gptme_runloops.base.git_pull_with_retry", return_value=True),
+            patch.object(loop, "_record_session"),
+        ):
             exit_code = loop.run()
             assert exit_code == 0
 
@@ -641,3 +841,59 @@ def test_grok_build_executor_uses_devnull_stdin():
 
         call_kwargs = mock_run.call_args[1]
         assert call_kwargs["stdin"] == subprocess.DEVNULL
+
+
+def test_execute_gptme_timeout_kills_gptme_not_just_the_wrapper(tmp_path, monkeypatch):
+    """A timed-out run must stop gptme itself, not only the bash/tee wrapper."""
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    marker = tmp_path / "still-running"
+    binary = binary_dir / "gptme"
+    binary.write_text(f"#!/bin/bash\nsleep 3\ntouch {marker}\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{binary_dir}{os.pathsep}{os.environ['PATH']}")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setattr(execution_mod, "GLOBAL_LOG_DIR", logs)
+
+    result = execution_mod.execute_gptme("Test", tmp_path, timeout=1)
+
+    assert result.timed_out and result.exit_code == 124
+    time.sleep(3.5)
+    assert not marker.exists(), "gptme kept running after the timeout was reported"
+
+
+def test_kill_process_group_escalates_after_wrapper_exits(tmp_path):
+    """Reaping bash does not mean its SIGTERM-ignoring child has stopped."""
+    ready = tmp_path / "ready"
+    marker = tmp_path / "still-running"
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import signal, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"Path({str(ready)!r}).touch()\n"
+        "time.sleep(1)\n"
+        f"Path({str(marker)!r}).touch()\n"
+    )
+    proc = subprocess.Popen(
+        ["bash", "-c", '"$1" "$2" & wait', "bash", sys.executable, str(child)],
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists():
+            assert time.monotonic() < deadline, "child did not become ready"
+            time.sleep(0.01)
+
+        execution_mod._kill_process_group(proc, grace=0.1)
+
+        assert proc.returncode is not None, "wrapper was not reaped"
+        time.sleep(1.1)
+        assert not marker.exists(), "SIGTERM-ignoring child survived cleanup"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)

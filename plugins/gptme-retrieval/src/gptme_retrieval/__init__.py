@@ -225,7 +225,9 @@ def _retrieve_gptme_rag(query: str, max_results: int) -> list[dict[str, Any]]:
         return results
 
     except FileNotFoundError:
-        logger.warning("gptme-rag not found - install with: pipx install gptme-rag")
+        logger.warning(
+            'gptme-rag not found - install with: pipx install "gptme-rag[full]"'
+        )
         return []
     except subprocess.TimeoutExpired:
         logger.warning("gptme-rag timed out")
@@ -505,10 +507,17 @@ If you see "## Retrieved Context" in system messages, that's retrieved
 information relevant to the current query.
 """
 
+
+def _init() -> ToolSpec:
+    """ToolSpec.init hook: gptme requires init() to return a ToolSpec."""
+    register_hooks()
+    return plugin
+
+
 # Plugin specification
 plugin = ToolSpec(
     name="gptme_retrieval",
     desc="Automatic context retrieval using qmd or other backends",
     instructions=_instructions,
-    init=register_hooks,
+    init=_init,
 )

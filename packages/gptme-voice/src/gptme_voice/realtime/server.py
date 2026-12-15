@@ -9,19 +9,22 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Awaitable, Callable
 
 import click
 import uvicorn
@@ -31,30 +34,148 @@ from starlette.responses import FileResponse, PlainTextResponse
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
-from ..handoff import HandoffWriter
+from ..body import body_adapter_from_env, body_tool_schemas
+from ..handoff import HandoffWriter, get_valid_agents
+from ..rag import VoiceRag, rag_instruction_preamble, rag_tool_schema
+from ..vision import VisionSessionBridge, vision_tool_schema
+from . import browser_call
 from .audio import AudioConverter
+from .browser_call import (  # noqa: F401 - re-exported: /local and tests use them
+    _is_probe_call,
+    _notify_after,
+    _probe_caller_id,
+    _probe_reporting,
+    _same_dir,
+)
+from .call_record import current_transcript_start, turn_payload
+
+# Used by browser_call via this module (and patched here in tests).
+from .conversation_link import (  # noqa: F401
+    LiveTranscriptSink,
+    fetch_conversation_context,
+)
+from .latency import latency_trace_from_env
+from .missed_call_context import (
+    CALLBACK_GREETING,
+    CALLBACK_GUIDANCE,
+    load_callback_brief,
+    load_callback_candidate,
+    load_callback_history_index,
+)
 from .openai_client import (
     OpenAIRealtimeClient,
     SessionConfig,
+    _detect_agent_name,
     _detect_agent_repo,
+    _display_name,
     _get_openai_api_key,
     _load_project_instructions,
 )
+from .planned_calls import (
+    LIVE_FEEDBACK_DEFERRAL,
+    DeferOnce,
+    fulfill_planned_call,
+    fulfillment_tool_schema,
+    load_pending_planned_calls,
+    planned_call_guidance,
+    unasked_skip_question,
+)
+from .playback import TwilioPlayback
+from .resumable import ResumableSocket
+from .sounds import (
+    CANCEL_CUE_MULAW,
+    DISPATCH_CUE_MULAW,
+    PCM_CUES,
+    READ_CUE_MULAW,
+    SAMPLE_RATE,
+    TIMEOUT_CUE_MULAW,
+)
 from .tool_bridge import GptmeToolBridge
 from .twilio_integration import (
+    STREAM_TOKEN_TTL_SECONDS,
     _get_config_env,
     build_connect_stream_twiml,
     build_stream_url,
+    sign_stream_params,
+    verify_stream_params,
 )
 from .xai_client import XAIRealtimeClient, _get_xai_api_key
 
+# Longest typed message accepted from the browser during a call.
+# Teardown waits this long for typed messages still being delivered.
+_TYPED_DRAIN_TIMEOUT_SECONDS = 3.0
+_MAX_TYPED_MESSAGE_CHARS = 8000
+
+# Header gptme-server's tunnel sets when this process is its voice sidecar.
+_BROWSER_SECRET_HEADER = "x-gptme-voice-secret"
+
+
+def _websocket_peer_host(websocket) -> str | None:
+    """Peer host from a Starlette (or mock) websocket.
+
+    Starlette's ``websocket.client`` is ``Address(host, port)`` — a namedtuple
+    with a ``.host`` field that is also a plain ``(host, port)`` tuple. ASGI
+    scope values and some test doubles are just the tuple. Accept both; never
+    assume ``.host`` exists.
+    """
+    client = getattr(websocket, "client", None)
+    if client is None:
+        return None
+    host = getattr(client, "host", None)
+    if isinstance(host, str) and host:
+        return host
+    if isinstance(client, tuple | list) and client:
+        first = client[0]
+        if isinstance(first, str) and first:
+            return first
+    return None
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Whether a peer host is loopback, including IPv4-mapped IPv6."""
+    if host == "localhost":
+        return True
+    if host is None:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return address.is_loopback or (mapped is not None and mapped.is_loopback)
+
+
+def _websocket_has_vision(websocket) -> bool:
+    """Whether a local client advertised an attached camera bridge."""
+    query_params = getattr(websocket, "query_params", {})
+    value = query_params.get("vision") if query_params is not None else None
+    return isinstance(value, str) and value.lower() in {"1", "true", "yes"}
+
+
 logger = logging.getLogger(__name__)
+
+
+def _hangup_on_session_failure(
+    hangup: Callable[[str | None], Awaitable[None]],
+) -> Callable[[str], Awaitable[None]]:
+    """Adapt a transport hangup callback into a realtime ``on_session_failed``."""
+
+    async def _on_session_failed(reason: str) -> None:
+        await hangup(f"realtime session.update rejected: {reason}")
+
+    return _on_session_failed
 
 
 @dataclass
 class CallerIdentity:
     canonical_name: str
     preferred_spoken_name: str
+    # True when the caller's people file marks them as the operator
+    # (`- Call role: operator`).  Operators get internal context (activity
+    # digest, ops status); everyone else is treated as an external guest.
+    is_operator: bool = False
+    # Preferred spoken language from `- Call language: <lang>`, if present.
+    call_language: str | None = None
 
 
 _DEFAULT_RESUME_WINDOW_SECONDS = 300
@@ -101,12 +222,12 @@ def _http_post_sync(url: str, payload: bytes, api_key: str) -> None:
         logger.warning("Transcript promotion failed (network): %s", exc)
 
 
-# Brief pause so any queued farewell audio still reaches the caller.
-# The old 5.0s delay was a problem because it kept the call accepting audio
-# long after the model said goodbye. The real termination now happens via the
-# Twilio REST API (calls.update(status='completed')), so the WebSocket close
-# delay only needs to be long enough for buffered audio to drain.
+# Legacy local/browser transports have no playback acknowledgement.
 _HANGUP_FAREWELL_DELAY_SECONDS = 0.5
+_OWED_QUESTION_GRACE_SECONDS = 8.0
+# Termination ignores cancellation, so the REST kill needs its own bound or a
+# stalled request would block call-end teardown.
+_TWILIO_REST_TIMEOUT_SECONDS = 10.0
 _CALL_END_DRAIN_TIMEOUT_SECONDS = 1.5
 _CALL_END_IDLE_TIMEOUT_SECONDS = 0.25
 _USER_HANGUP_INTENT_RE = re.compile(
@@ -146,6 +267,11 @@ _ASSISTANT_HANGUP_DISQUALIFIERS_RE = re.compile(
 class TranscriptTurn:
     role: str
     text: str
+    item_id: str | None = None
+    # ISO UTC provider speech/response start (callback arrival if unavailable).
+    # None for legacy turns. Places tool_calls between turns (gptme-contrib#3221).
+    # Metadata, not identity: two turns with the same speech compare equal.
+    at: str | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -156,8 +282,13 @@ class RecentCallRecord:
     transcript: list[TranscriptTurn]
     metadata: dict[str, str]
     subagent_timings: list[dict[str, object]] = field(default_factory=list)
+    # Realtime tool calls in dispatch order (gptme-contrib#3221).
+    tool_calls: list[dict[str, object]] = field(default_factory=list)
     archive_record_paths: list[str] = field(default_factory=list)
     pending_post_call_unit: str | None = None
+    call_group_id: str | None = None
+    # Wall-clock time the call began; None for records written before it was tracked.
+    started_at: float | None = None
 
 
 @dataclass
@@ -167,13 +298,29 @@ class SessionBootstrap:
     initial_response_instructions: str = ""
 
 
-def _extract_preferred_spoken_name(text: str, canonical_name: str) -> str:
+def _extract_people_field(text: str, field: str) -> str | None:
+    """Extract a `- <field>: value` line from a people file (case-insensitive).
+
+    Handles markdown-bolded property names/values too, e.g.
+    `- **Call name**: Erik` or `- Call name: **Erik**`.
+    """
+    pattern = re.compile(
+        rf"^-\s*\*{{0,2}}{re.escape(field)}\*{{0,2}}\s*:\s*(.+)$",
+        re.IGNORECASE,
+    )
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.lower().startswith("- call name:"):
-            value = stripped.split(":", 1)[1].strip()
+        m = pattern.match(line.strip())
+        if m:
+            value = m.group(1).strip().strip("*").strip()
             if value:
                 return value
+    return None
+
+
+def _extract_preferred_spoken_name(text: str, canonical_name: str) -> str:
+    value = _extract_people_field(text, "call name")
+    if value:
+        return value
     parts = canonical_name.split()
     return parts[0] if parts else canonical_name
 
@@ -202,9 +349,12 @@ def _lookup_caller_identity(
                         preferred_spoken_name = _extract_preferred_spoken_name(
                             text, canonical_name
                         )
+                        call_role = _extract_people_field(text, "call role")
                         return CallerIdentity(
                             canonical_name=canonical_name,
                             preferred_spoken_name=preferred_spoken_name,
+                            is_operator=(call_role or "").lower() == "operator",
+                            call_language=_extract_people_field(text, "call language"),
                         )
                 except Exception:
                     pass
@@ -237,21 +387,90 @@ def _build_caller_instructions(
             f"You know this person — refer to them by name."
             f"{name_hint}"
         )
+        if not caller_identity.is_operator:
+            caller_ctx += "\n\n" + _external_caller_guidance(caller_identity)
     else:
         caller_ctx = (
             f"The current caller's phone number is {from_number}. "
-            f"You do not recognise this number; treat the caller as an unknown guest."
+            f"You do not recognise this number; treat the caller as an unknown guest. "
+            + _external_caller_guidance(None)
         )
 
     return f"{caller_ctx}\n\n{base_instructions}"
 
 
+def _external_caller_guidance(caller_identity: CallerIdentity | None) -> str:
+    """Conversation guidance for callers who are not the operator.
+
+    External callers should get a friendly host, not an ops report: no
+    unprompted tool calls, no internal status (subagent state, task queues,
+    work summaries), and speech in their language.
+    """
+    if caller_identity and caller_identity.call_language:
+        language_line = (
+            f"Speak {caller_identity.call_language} with this caller "
+            "unless they switch language themselves."
+        )
+    else:
+        language_line = (
+            "Mirror the caller's language: if they speak another language "
+            "than English, answer in that language."
+        )
+    return (
+        "EXTERNAL CALLER GUIDANCE:\n"
+        "- This caller is NOT the operator. Do not volunteer internal "
+        "operational status (subagent status, task queues, PR/CI state, or "
+        "work summaries), and do not call tools unprompted.\n"
+        "- Be a friendly, concise host: answer their questions, and only use "
+        "tools when their request genuinely needs one.\n"
+        f"- {language_line}"
+    )
+
+
+def _resolve_protocol_identity(workspace: str | None, configured: str | None) -> str:
+    """Map a configured agent name to the handoff protocol identity.
+
+    The protocol identity is the roster key that signs handoffs, deliberately
+    independent of the display name. It is taken only from a source that
+    states it unambiguously:
+
+    - ``configured`` (``GPTME_VOICE_AGENT_NAME``) verbatim (lowercased): the
+      operator is naming the protocol identity directly.
+    - otherwise the workspace's declared ``[agent].name`` when it is an exact,
+      case-insensitive match for a registered agent.
+
+    A workspace name that is not a registered agent — including a
+    human-readable multi-word display name such as ``"Alice Smith"`` — is
+    returned as-is so the caller fails loudly (handoff disabled with a remedy
+    in the log) instead of signing as somebody else.
+
+    Inferring the identity from a display name's first word is deliberately
+    *not* done. ``"Alice Smith"`` (the registered alice) and ``"Alice Nova"``
+    (a different agent whose first name happens to be Alice) are
+    indistinguishable from the name alone, so that heuristic would let any
+    fork silently sign handoffs as the registered ``alice`` — exactly the
+    impersonation this function exists to prevent. A deployment that declares
+    nothing gets the generic ``"agent"`` identity; it cannot sign handoffs
+    unless the deployment explicitly registers that identity.
+    """
+    if configured:
+        return configured.lower()
+    declared = _detect_agent_name(workspace)
+    if not declared:
+        return "agent"
+    return declared.lower()
+
+
 def _build_fresh_call_greeting_instructions(
-    from_number: str, workspace: str | None
+    from_number: str, workspace: str | None, agent_name: str | None = None
 ) -> str:
     caller_identity = (
         _lookup_caller_identity(from_number, workspace) if from_number else None
     )
+    # Callers that pass no explicit identity get the workspace's declared agent
+    # name; undeclared installations use a neutral identity.
+    resolved_name = agent_name or _detect_agent_name(workspace) or "agent"
+    self_identity = f"You are {_display_name(resolved_name)}. "
     if caller_identity:
         spoken_name = caller_identity.preferred_spoken_name
         canonical_name = caller_identity.canonical_name
@@ -266,17 +485,42 @@ def _build_fresh_call_greeting_instructions(
                 f"not their full name, in one short sentence, for example 'Hi {spoken_name}' "
                 f"or 'Hey {spoken_name}, what's up?'. "
             )
+        language_hint = (
+            f"Greet in {caller_identity.call_language}. "
+            if caller_identity.call_language
+            else ""
+        )
         return (
-            greeting_target
+            self_identity
+            + greeting_target
+            + language_hint
             + "Do NOT say 'thanks for calling' or use other stock phone greetings. "
             "Then stop and wait for them to speak."
         )
 
     return (
-        "A fresh inbound phone call has just connected and the caller is unknown. "
-        "Introduce yourself by name, then ask exactly: 'Who am I speaking to?' "
+        self_identity
+        + "A fresh inbound phone call has just connected and the caller is unknown. "
+        f"Say 'Hello, this is {_display_name(resolved_name)}. Who am I speaking to?' "
         "Do NOT say 'thanks for calling' or use other stock phone greetings. "
         "Then stop and wait for them to answer."
+    )
+
+
+def _build_callback_greeting_instructions(
+    workspace: str | None, agent_name: str | None = None
+) -> str:
+    """Opening for an inbound missed-call callback, with the agent's identity.
+
+    ``CALLBACK_GREETING`` alone never names the agent, so a realtime model fills
+    the gap with its own product name ("Hi, this is Grok Voice"). Prefix the same
+    self-identity the fresh-call greeting uses. Provider/model questions are still
+    answered truthfully by the main instructions; this only governs the opener.
+    """
+    display = _display_name(agent_name or _detect_agent_name(workspace) or "agent")
+    return (
+        f"You are {display}. Introduce yourself as {display}, never as the voice "
+        "provider or model. " + CALLBACK_GREETING
     )
 
 
@@ -313,7 +557,67 @@ def _build_standup_instructions_guidance() -> str:
         "changed since generation. Frame pending items as 'as of ~30 minutes ago' "
         "rather than definitely pending. Do NOT volunteer stale queue state that "
         "is not mentioned in the brief.\n"
+        f"- {LIVE_FEEDBACK_DEFERRAL}\n"
     )
+
+
+# Stale threshold for the pre-computed voice digest (4 hours).  A digest older
+# than this is too stale to be useful and may mislead the model.
+_VOICE_DIGEST_MAX_AGE_SECONDS = 4 * 3600
+
+
+def _load_voice_digest(workspace: str | None) -> str | None:
+    """Load the pre-computed voice activity digest if one exists and is fresh.
+
+    The digest is written by ``scripts/voice-digest-precompute.py`` (run at
+    autonomous session start via autonomous-fanout.sh).  It contains recent
+    session outcome summaries sourced from journal ``**Outcome**`` lines — the
+    same high-level signal used by the outbound standup brief path.
+
+    Returns None when the workspace is unknown, the file is absent, or the
+    file is older than ``_VOICE_DIGEST_MAX_AGE_SECONDS``.
+    """
+    if not workspace:
+        return None
+    digest_path = Path(workspace) / "state" / "voice-digest.md"
+    try:
+        if not digest_path.exists():
+            return None
+        age = time.time() - digest_path.stat().st_mtime
+        if age > _VOICE_DIGEST_MAX_AGE_SECONDS:
+            logger.debug(
+                "voice digest stale (%.0fs > %ds) — skipping",
+                age,
+                _VOICE_DIGEST_MAX_AGE_SECONDS,
+            )
+            return None
+        return digest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("failed to read voice digest %s: %s", digest_path, exc)
+        return None
+
+
+def _prepend_activity_digest(digest_text: str, instructions: str) -> str:
+    """Prepend the voice digest to call instructions with guidance to use it.
+
+    Mirrors ``_build_standup_instructions_guidance()`` for the inbound case:
+    the model is told to answer recap questions from the pre-loaded digest
+    instead of spawning a subagent.
+    """
+    guidance = (
+        "ACTIVITY DIGEST (pre-computed — do not read aloud):\n"
+        "- A compact summary of recent work is loaded below. "
+        "Use it to answer questions like 'what did you do today?', "
+        "'what happened in the last hour?', or 'what have you been working on?' "
+        "without spawning a subagent. The digest covers the most recent sessions "
+        "within the last 24 hours — 'last hour' questions are answerable from it.\n"
+        "- Treat this as of the 'Generated at' timestamp shown in the digest; "
+        "sessions that started after that point are not included.\n"
+        "- For questions about specific task status or anything genuinely absent "
+        "from the digest, you may use the subagent tool for a targeted lookup.\n\n"
+        f"{digest_text.strip()}\n"
+    )
+    return guidance + "\n\n" + instructions
 
 
 def _build_standup_call_instructions(brief_text: str) -> str:
@@ -373,12 +677,75 @@ def _build_standup_call_instructions(brief_text: str) -> str:
 
 
 def _append_transcript_turn(
-    transcript: list[TranscriptTurn], role: str, text: str
+    transcript: list[TranscriptTurn],
+    role: str,
+    text: str,
+    *,
+    item_id: str | None = None,
+    allow_continuation: bool = True,
 ) -> None:
-    """Append a cleaned turn to the transcript if it contains useful text."""
+    """Add a transcript turn, replacing the last entry when it is a partial of the same utterance.
+
+    Some ASR providers (e.g. xAI/Grok) fire the completed event multiple times
+    for the same utterance, each time with the full accumulated text so far.
+
+    When item_id is provided (preferred): replace if and only if the last same-role entry
+    carries the same item_id.  This is exact and avoids the false-positive where a new
+    utterance happens to begin with the same text as the previous one.
+
+    When item_id is absent (fallback): replace if the new text is a prefix-extension of
+    the last same-role entry AND the last entry also has no item_id.  Providers that do
+    not expose item_id in the event still benefit from deduplication; the false-positive
+    risk (two distinct utterances sharing a prefix, both without item_id) is inherent
+    to the heuristic but is significantly narrowed by requiring both sides to be
+    id-less — an entry already anchored to an item_id can never be silently replaced
+    by a no-id event.
+
+    Set allow_continuation=False (e.g. for assistant turns) to always append as a new
+    entry, preventing the prefix heuristic from treating two distinct final transcripts
+    as continuations of the same utterance.
+    """
     cleaned = text.strip()
-    if cleaned:
-        transcript.append(TranscriptTurn(role=role, text=cleaned))
+    if not cleaned:
+        return
+
+    # Fast path: exact item_id match (authoritative provider correlation key).
+    # Replace only when the new text is at least as long as the stored one —
+    # a shorter retransmission (e.g. a provider-side correction) is silently
+    # ignored so we never truncate a longer partial already in the transcript.
+    # Look back a few turns: a typed turn can land between a partial and its completion.
+    if allow_continuation and item_id is not None:
+        for index in range(len(transcript) - 1, max(-1, len(transcript) - 6), -1):
+            turn = transcript[index]
+            if turn.role == role and turn.item_id == item_id:
+                if len(cleaned) >= len(turn.text):
+                    transcript[index] = TranscriptTurn(
+                        role=role, text=cleaned, item_id=item_id, at=turn.at
+                    )
+                return  # same item_id — never append a second entry regardless
+
+    # Prefix heuristic fallback: only when BOTH the current event and the
+    # stored entry have no item_id.  If the stored entry has item_id="A"
+    # and a new event arrives with item_id=None, the new event is a
+    # different utterance even if its text happens to extend the prior one.
+    is_continuation = allow_continuation and (
+        transcript
+        and transcript[-1].role == role
+        and item_id is None
+        and transcript[-1].item_id is None
+        and cleaned.startswith(transcript[-1].text)
+    )
+
+    if is_continuation:
+        transcript[-1] = TranscriptTurn(
+            role=role, text=cleaned, item_id=item_id, at=transcript[-1].at
+        )
+    else:
+        transcript.append(
+            TranscriptTurn(
+                role=role, text=cleaned, item_id=item_id, at=current_transcript_start()
+            )
+        )
 
 
 def _normalize_transcript_text(text: str) -> str:
@@ -555,15 +922,15 @@ class VoiceServer:
         else:
             self._api_key = openai_api_key or _get_openai_api_key()
         self.workspace = workspace or _detect_agent_repo()
-        # Prepend a truthful runtime-identity block so the voice model can answer
-        # "what model is powering this call?" honestly instead of confabulating.
-        # Built from self.provider/self.model, so it applies to every downstream
-        # call path (caller, resume, standup, handoff) that derives from
-        # self._instructions.
-        self._instructions = (
-            _build_runtime_identity_instructions(self.provider, self.model)
-            + "\n\n"
-            + _load_project_instructions(self.workspace)
+        # Shared across calls so the recency corpus stays warm. Opt-in via
+        # GPTME_VOICE_RAG=1 — off by default so generic installs do not
+        # advertise a tool they cannot serve.
+        self._rag = VoiceRag.from_env(self.workspace)
+        self._agent_name = (
+            _get_config_env("GPTME_VOICE_AGENT_NAME")
+            or _get_config_env("AGENT_NAME")
+            or _detect_agent_name(self.workspace)
+            or "agent"
         )
         self.resume_window_seconds = int(
             _get_config_env("GPTME_VOICE_RESUME_WINDOW_SECONDS")
@@ -576,6 +943,20 @@ class VoiceServer:
         self.post_call_command = _get_config_env("GPTME_VOICE_POST_CALL_COMMAND")
         self.gptme_server_url = _get_config_env("GPTME_VOICE_GPTME_SERVER_URL") or ""
         self.gptme_server_key = _get_config_env("GPTME_VOICE_GPTME_SERVER_KEY") or ""
+        # Set by gptme-server when it runs this process as its voice sidecar:
+        # /voice then requires the secret and accepts ?conversation_id=.
+        self.browser_secret = _get_config_env("GPTME_VOICE_BROWSER_SECRET") or ""
+        # Gateway mode (gptme-cloud's shared voice gateway): /voice takes a
+        # single-use ?ticket= and redeems it here for the call's instance URL,
+        # token and conversation. See gateway.py.
+        self.gateway_redeem_url = (
+            _get_config_env("GPTME_VOICE_GATEWAY_REDEEM_URL") or ""
+        )
+        self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
+        # Where each reply's provider usage is reported for billing.
+        self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        # Resume token -> the gateway call it rejoins (see resumable.py).
+        self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(
             _get_config_env("GPTME_VOICE_STATE_DIR") or _DEFAULT_STATE_DIR
         )
@@ -583,47 +964,143 @@ class VoiceServer:
 
         # Cross-agent handoff writer (optional — only active when GPTME_VOICE_HANDOFF_DIR set)
         handoff_dir_env = _get_config_env("GPTME_VOICE_HANDOFF_DIR")
-        agent_name = _get_config_env("GPTME_VOICE_AGENT_NAME") or "bob"
+        handoff_agent_name = _resolve_protocol_identity(
+            self.workspace, _get_config_env("GPTME_VOICE_AGENT_NAME")
+        )
         handoff_secret_env = _get_config_env("GPTME_VOICE_HANDOFF_SECRET")
         handoff_agents_env = _get_config_env("GPTME_VOICE_HANDOFF_AGENTS")
+        # Roster of protocol participants, resolved per process so
+        # ``GPTME_VOICE_AGENTS`` overrides extend/limit every deployment from
+        # one place instead of two.
+        _valid_agents = get_valid_agents()
         # Comma-separated list of agents the running server can hand off to.
-        # Defaults to the known agents minus the current one.
-        _default_agents = [
-            a for a in ["alice", "gordon", "sven", "bob"] if a != agent_name
-        ]
+        # Defaults to the protocol's registered agents minus this server's own
+        # identity.
+        _default_agents = sorted(_valid_agents - {handoff_agent_name})
         self._available_agents: list[str] = (
             [a.strip() for a in handoff_agents_env.split(",") if a.strip()]
             if handoff_agents_env
             else _default_agents
         )
+        # Optional physical body (BobBrain): registers capability-gated
+        # body_* tools when GPTME_VOICE_BODY_URL is set.
+        self.body_adapter = body_adapter_from_env()
+        if self.body_adapter is not None:
+            logger.info(
+                "Body adapter configured: %s (capabilities: %s)",
+                self.body_adapter.name,
+                sorted(self.body_adapter.capabilities) or "none",
+            )
+        self._handoff_writer: HandoffWriter | None = None
         if handoff_dir_env:
             if not handoff_secret_env:
                 logger.warning(
                     "GPTME_VOICE_HANDOFF_SECRET not set while GPTME_VOICE_HANDOFF_DIR is "
-                    "configured — using insecure fallback. Set GPTME_VOICE_HANDOFF_SECRET "
-                    "to a strong random value in production."
+                    "configured — handoff disabled. Set GPTME_VOICE_HANDOFF_SECRET "
+                    "to a strong random value; never fall back to a known default."
                 )
-            handoff_secret = (handoff_secret_env or "dev-only-secret").encode("utf-8")
-            self._handoff_writer: HandoffWriter | None = HandoffWriter(
-                Path(handoff_dir_env),
-                from_agent=agent_name,
-                secret=handoff_secret,
-            )
-            logger.info(
-                "Handoff enabled: from_agent=%s, dir=%s", agent_name, handoff_dir_env
-            )
-        else:
-            self._handoff_writer = None
+            elif not _valid_agents:
+                # Handoff is configured but the deployment roster is empty:
+                # every identity fails the membership check below, so the
+                # feature would silently no-op. Make that loud instead.
+                logger.error(
+                    "GPTME_VOICE_HANDOFF_DIR is configured but the agent roster "
+                    "is empty (GPTME_VOICE_AGENTS unset or blank) — handoff "
+                    "disabled. Set GPTME_VOICE_AGENTS to the registered "
+                    "protocol agents to enable handoff."
+                )
+            elif handoff_agent_name not in _valid_agents:
+                # A forked agent that is not yet a protocol participant must not
+                # crash the call server at startup (HandoffWriter rejects
+                # unknown identities) nor silently sign as another agent.
+                logger.error(
+                    "Handoff identity %r is not a registered protocol agent (%s) — "
+                    "handoff disabled. Set GPTME_VOICE_AGENT_NAME to a registered "
+                    "agent, or register this agent via the GPTME_VOICE_AGENTS env var.",
+                    handoff_agent_name,
+                    ", ".join(sorted(_valid_agents)),
+                )
+            else:
+                self._handoff_writer = HandoffWriter(
+                    Path(handoff_dir_env),
+                    from_agent=handoff_agent_name,
+                    secret=handoff_secret_env.encode("utf-8"),
+                )
+                logger.info(
+                    "Handoff enabled: from_agent=%s, dir=%s",
+                    handoff_agent_name,
+                    handoff_dir_env,
+                )
+
+        if self._handoff_writer is None:
+            # Never advertise targets we cannot serve. A deployment without a
+            # handoff writer has no way to complete a transfer, so listing
+            # agents would make the model promise transfers that then fail
+            # with "not_supported". Emptying the roster also lets the client
+            # drop the handoff tool entirely.
+            self._available_agents = []
+
+        # Prepend the stable persona name and truthful runtime identity so neither
+        # gets lost when the compact voice prompt truncates personality files.
+        # Built here, after the handoff roster is resolved, so the prompt never
+        # describes a handoff tool the deployment cannot serve (the client drops
+        # the tool when ``_available_agents`` is empty).
+        self._instructions = self._base_instructions(self.workspace)
 
         # Active connections: call_sid -> (twilio_ws, realtime_client)
         self._connections: dict[str, tuple] = {}
         self._pending_post_calls: dict[str, str] = {}
         self._pending_archive_records: dict[str, list[Path]] = {}
+        # One open group per remote party. Resume/redial inside the hold window
+        # reuses that group even when CallSids differ. Overlapping teardowns
+        # from the same number are serialized via `_call_end_locks` so a
+        # last-writer cannot drop a sibling archive path.
+        self._pending_call_groups: dict[str, str] = {}
+        self._call_end_locks: dict[str, asyncio.Lock] = {}
+        # Caller-scoped prior-leg subagent timings, filled when a resume
+        # record is consumed and taken when that caller's ToolBridge is built.
+        # Keyed by caller_id so a reconnect can inspect the previous task
+        # without leaking another caller's completions. A pre-warm that
+        # consumes resume and then expires unused must drop this stash —
+        # otherwise a later fresh call reports old tasks as prior_leg.
+        self._prior_subagent_status: dict[str, list[dict[str, object]]] = {}
         # Pre-warmed realtime connections: from_number -> (client, created_at)
         # Keyed by from_number, claimed and discarded when the Twilio stream starts.
         self._prewarm_sessions: dict[str, tuple[OpenAIRealtimeClient, float]] = {}
+        # CallSids whose first /twilio start carried a valid stream token.
+        self._authenticated_stream_calls: set[str] = set()
+        # Idle-eviction tasks for stream-auth bypass entries.
+        # Mirrors _twilio_grant_idle_tasks: schedule on disconnect-without-stop,
+        # cancel on reconnect.  Prevents indefinite TTL bypass after a drop.
+        self._stream_auth_idle_tasks: dict[str, asyncio.Task[None]] = {}
+        # In-flight pre-warm tasks by from_number, so _claim_prewarm can await
+        # a pre-warm that hasn't finished connecting yet instead of racing it
+        # into a duplicate cold session (observed 2026-08-27: Twilio's "start"
+        # arrived before "Pre-warm ready", leaving an orphaned provider session).
+        self._prewarm_tasks: dict[str, asyncio.Task] = {}
+        # Numbers whose pre-warm has connected and is finalizing (consuming
+        # resume state). Cancelling in this phase could lose resume context,
+        # so _claim_prewarm briefly extends its wait instead.
+        self._prewarm_connected: set[str] = set()
         # Max seconds a pre-warm session is kept before being discarded
         self._prewarm_ttl_seconds = 30
+        # Call-scoped body-tool grants minted by the signed /incoming webhook.
+        # The /twilio WebSocket is unauthenticated; customParameters.from_number
+        # is attacker-controlled, so body tools must not key off it. Token ->
+        # (from_number, call_sid, expires_monotonic). CallSid is bound from the
+        # signed webhook and is not copied into TwiML, so a stolen grant cannot
+        # be replayed onto a different call. Consume does not pop: Twilio
+        # reconnects resend the same start customParameters, and popping would
+        # leave an airborne vehicle with no body_stop. Mint TTL covers the
+        # /incoming-to-first-start window; first successful consume pins the
+        # grant (expires=inf) until Twilio stop, hangup, idle-disconnect, or
+        # process restart. Do not revoke on websocket drop itself — that is
+        # the reconnect path — but schedule an idle revoke so a call that
+        # never sends ``stop`` cannot leave a live bearer token forever.
+        self._twilio_body_grants: dict[str, tuple[str, str, float]] = {}
+        self._twilio_body_grant_ttl_s = 120.0
+        self._twilio_body_grant_idle_s = 90.0
+        self._twilio_grant_idle_tasks: dict[str, asyncio.Task[None]] = {}
 
         routes = [
             Route("/", self.health_check, methods=["GET"]),
@@ -635,7 +1112,284 @@ class VoiceServer:
             routes.append(WebSocketRoute("/voice", self.handle_browser_websocket))
             routes.append(Route("/browser", self.serve_browser_client, methods=["GET"]))
 
-        self.app = Starlette(routes=routes)
+        self.app = Starlette(routes=routes, lifespan=self._lifespan)
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(self, _app):
+        try:
+            if (
+                self.body_adapter is not None
+                and self.body_adapter.requires_startup_connection
+            ):
+                try:
+                    await self.body_adapter.ensure_connected()
+                except Exception as error:  # noqa: BLE001 - keep voice available
+                    logger.error(
+                        "Body adapter startup connection failed; body tools disabled: %s",
+                        error,
+                    )
+                    await self.body_adapter.close()
+                    self.body_adapter = None
+                else:
+                    logger.info(
+                        "Body adapter ready: %s (capabilities: %s)",
+                        self.body_adapter.name,
+                        sorted(self.body_adapter.capabilities) or "none",
+                    )
+            yield
+        finally:
+            await self._cancel_all_twilio_body_grant_idle_revokes()
+            for task in list(self._stream_auth_idle_tasks.values()):
+                task.cancel()
+            if self.body_adapter is not None:
+                await self.body_adapter.close()
+
+    def _twilio_body_caller_allowed(self, caller_id: str | None) -> bool:
+        """Twilio body tools require an explicit caller allowlist match.
+
+        Twilio's request signature proves the webhook came from Twilio, not
+        that the human on the line is authorized to fly a vehicle. Fail
+        closed: no allowlist, or a caller not on it, means no motion tools.
+        """
+        raw = _get_config_env("TWILIO_CALLER_ALLOWLIST")
+        if not raw or not caller_id:
+            return False
+        allowlist = {n.strip() for n in raw.split(",") if n.strip()}
+        return caller_id in allowlist
+
+    def _expire_twilio_body_grants(self) -> None:
+        now = time.monotonic()
+        expired = [
+            token
+            for token, (*_, expires) in self._twilio_body_grants.items()
+            if now > expires
+        ]
+        for token in expired:
+            self._twilio_body_grants.pop(token, None)
+
+    def _mint_twilio_body_grant(self, from_number: str, call_sid: str) -> str:
+        """Mint a call-scoped token proving /incoming authorized this caller.
+
+        Both From and CallSid must be non-empty. An empty CallSid would skip
+        the consume-time bind and let a stolen grant replay onto any start
+        event that presents the same From.
+        """
+        from_number = from_number.strip()
+        call_sid = call_sid.strip()
+        if not from_number or not call_sid:
+            logger.warning("Refusing Twilio body grant with empty From or CallSid")
+            return ""
+        self._expire_twilio_body_grants()
+        token = secrets.token_urlsafe(32)
+        self._twilio_body_grants[token] = (
+            from_number,
+            call_sid,
+            time.monotonic() + self._twilio_body_grant_ttl_s,
+        )
+        return token
+
+    def _consume_twilio_body_grant(self, token: str | None) -> tuple[str, str] | None:
+        """Return ``(from_number, call_sid)`` bound to a live grant, or None.
+
+        Call-scoped, not single-use: Twilio reconnects resend the same
+        ``start`` customParameters, so popping the token would leave an
+        airborne vehicle with no ``body_stop``. Replay onto a different
+        call is still fail-closed via CallSid binding. Unknown, expired,
+        and revoked tokens fail closed. Mint TTL covers first start;
+        a successful consume pins the grant until Twilio ``stop`` or hangup.
+        """
+        self._expire_twilio_body_grants()
+        if not token:
+            return None
+        entry = self._twilio_body_grants.get(token)
+        if entry is None:
+            return None
+        from_number, call_sid, expires = entry
+        if not from_number or not call_sid:
+            # Empty CallSid skips the start-event bind; drop the grant.
+            self._twilio_body_grants.pop(token, None)
+            return None
+        if time.monotonic() > expires:
+            self._twilio_body_grants.pop(token, None)
+            return None
+        # Pin after first start so a long call's later reconnect still
+        # has body_stop. Unused grants still expire at mint TTL.
+        if expires != float("inf"):
+            self._twilio_body_grants[token] = (from_number, call_sid, float("inf"))
+        return from_number, call_sid
+
+    def _revoke_twilio_body_grants_for_call(self, call_sid: str | None) -> None:
+        """Drop grants bound to a CallSid. Twilio ``stop`` is the real call end."""
+        if not call_sid:
+            return
+        self._cancel_twilio_body_grant_idle_revoke(call_sid)
+        to_drop = [
+            token
+            for token, (_from, sid, _exp) in self._twilio_body_grants.items()
+            if sid == call_sid
+        ]
+        for token in to_drop:
+            self._twilio_body_grants.pop(token, None)
+
+    def _cancel_twilio_body_grant_idle_revoke(self, call_sid: str | None) -> None:
+        """Cancel a pending idle-disconnect revoke for this CallSid."""
+        if not call_sid:
+            return
+        task = self._twilio_grant_idle_tasks.pop(call_sid, None)
+        if task is None or task.done():
+            return
+        # The idle task itself calls revoke; don't cancel the running task.
+        try:
+            if task is asyncio.current_task():
+                return
+        except RuntimeError:
+            pass
+        task.cancel()
+
+    async def _cancel_all_twilio_body_grant_idle_revokes(self) -> None:
+        tasks = [
+            self._twilio_grant_idle_tasks.pop(sid)
+            for sid in list(self._twilio_grant_idle_tasks)
+        ]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _cancel_stream_auth_idle_discard(self, call_sid: str | None) -> None:
+        """Cancel a pending idle-discard of the stream-auth bypass for this CallSid."""
+        if not call_sid:
+            return
+        task = self._stream_auth_idle_tasks.pop(call_sid, None)
+        if task is None or task.done():
+            return
+        try:
+            if task is asyncio.current_task():
+                return
+        except RuntimeError:
+            pass
+        task.cancel()
+
+    def _schedule_stream_auth_idle_discard(self, call_sid: str | None) -> None:
+        """Evict CallSid from _authenticated_stream_calls after an idle disconnect.
+
+        Twilio reconnects resend the first start's parameters (including the
+        original token) within seconds; the 90-second window preserves the TTL
+        bypass for those while closing the indefinite-replay window that would
+        otherwise exist when the socket drops without a ``stop`` event.
+        """
+        if not call_sid or call_sid not in self._authenticated_stream_calls:
+            return
+        self._cancel_stream_auth_idle_discard(call_sid)
+        delay = self._twilio_body_grant_idle_s  # same 90-second reconnect window
+
+        async def _idle_discard() -> None:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            if call_sid in self._connections:
+                return  # reconnect arrived — keep the bypass in place
+            logger.debug(
+                "Evicting stream-auth bypass for %s after idle disconnect", call_sid
+            )
+            self._authenticated_stream_calls.discard(call_sid)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._stream_auth_idle_tasks[call_sid] = loop.create_task(_idle_discard())
+
+    def _schedule_twilio_body_grant_idle_revoke(self, call_sid: str | None) -> None:
+        """Revoke pinned grants if this CallSid does not reconnect.
+
+        Twilio Media Stream reconnects drop the websocket without ``stop``.
+        Revoking in ``finally`` would take ``body_stop`` away mid-flight.
+        Waiting ``_twilio_body_grant_idle_s`` then revoking iff the CallSid
+        is still absent from ``_connections`` bounds the leak when neither
+        ``stop`` nor hangup arrives.
+        """
+        if not call_sid:
+            return
+        if not any(
+            sid == call_sid for _from, sid, _exp in self._twilio_body_grants.values()
+        ):
+            return
+        self._cancel_twilio_body_grant_idle_revoke(call_sid)
+        delay = self._twilio_body_grant_idle_s
+
+        async def _idle_revoke() -> None:
+            try:
+                await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            if call_sid in self._connections:
+                return
+            logger.info(
+                "Revoking Twilio body grants for %s after idle disconnect",
+                call_sid,
+            )
+            self._revoke_twilio_body_grants_for_call(call_sid)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._twilio_grant_idle_tasks[call_sid] = loop.create_task(_idle_revoke())
+
+    def _body_adapter_for_websocket(
+        self, websocket, *, transport: str, caller_id: str | None = None
+    ):
+        """Expose motion tools only on loopback or allowlisted Twilio callers."""
+        if self.body_adapter is None:
+            return None
+        if transport == "twilio":
+            if self._twilio_body_caller_allowed(caller_id):
+                return self.body_adapter
+            logger.warning(
+                "Body tools disabled for Twilio caller %s (not on TWILIO_CALLER_ALLOWLIST)",
+                caller_id or "unknown",
+            )
+            return None
+        host = _websocket_peer_host(websocket)
+        if _is_loopback_host(host):
+            return self.body_adapter
+        logger.warning(
+            "Body tools disabled for unauthenticated %s client %s",
+            transport,
+            host or "unknown",
+        )
+        return None
+
+    def _rag_for_websocket(
+        self, websocket, *, transport: str, caller_id: str | None = None
+    ) -> "VoiceRag | None":
+        """Expose workspace_search only on loopback or allowlisted Twilio callers.
+
+        Mirrors _body_adapter_for_websocket: external callers must not be able
+        to read journal content via a recap query on the Twilio number.
+        """
+        if self._rag is None or not self._rag.enabled:
+            return None
+        if transport == "twilio":
+            if self._twilio_body_caller_allowed(caller_id):
+                return self._rag
+            logger.warning(
+                "workspace_search disabled for Twilio caller %s (not on TWILIO_CALLER_ALLOWLIST)",
+                caller_id or "unknown",
+            )
+            return None
+        host = _websocket_peer_host(websocket)
+        if _is_loopback_host(host):
+            return self._rag
+        logger.warning(
+            "workspace_search disabled for unauthenticated %s client %s",
+            transport,
+            host or "unknown",
+        )
+        return None
 
     def _recent_call_path(self, caller_id: str) -> Path:
         digest = hashlib.sha256(caller_id.encode("utf-8")).hexdigest()[:16]
@@ -653,6 +1407,9 @@ class VoiceServer:
 
     def _call_archive_dir(self) -> Path:
         return self.state_dir / "archive"
+
+    def _call_group_manifest_dir(self) -> Path:
+        return self.state_dir / "call-groups"
 
     def _handoff_bootstrap_path(self, handoff_id: str) -> Path:
         safe_handoff_id = "".join(
@@ -689,13 +1446,19 @@ class VoiceServer:
             "caller_id": record.caller_id,
             "source": record.source,
             "ended_at": record.ended_at,
-            "transcript": [asdict(turn) for turn in record.transcript],
+            "transcript": [turn_payload(turn) for turn in record.transcript],
             "metadata": record.metadata,
         }
+        if record.started_at is not None:
+            payload["started_at"] = record.started_at
         if record.subagent_timings:
             payload["subagent_timings"] = record.subagent_timings
+        if record.tool_calls:
+            payload["tool_calls"] = record.tool_calls
         if include_pending_state and record.archive_record_paths:
             payload["archive_record_paths"] = record.archive_record_paths
+        if record.call_group_id:
+            payload["call_group_id"] = record.call_group_id
         if include_pending_state and record.pending_post_call_unit:
             payload["pending_post_call_unit"] = record.pending_post_call_unit
         return payload
@@ -740,7 +1503,12 @@ class VoiceServer:
             try:
                 payload = json.loads(path.read_text())
                 transcript = [
-                    TranscriptTurn(role=item["role"], text=item["text"])
+                    TranscriptTurn(
+                        role=item["role"],
+                        text=item["text"],
+                        item_id=item.get("item_id"),
+                        at=item.get("at") if isinstance(item.get("at"), str) else None,
+                    )
                     for item in payload.get("transcript", [])
                     if item.get("role") and item.get("text")
                 ]
@@ -748,7 +1516,12 @@ class VoiceServer:
                 subagent_timings = [
                     dict(item) for item in raw_timings if isinstance(item, dict)
                 ]
+                raw_tool_calls = payload.get("tool_calls") or []
+                tool_calls = [
+                    dict(item) for item in raw_tool_calls if isinstance(item, dict)
+                ]
                 raw_archive_paths = payload.get("archive_record_paths") or []
+                raw_started_at = payload.get("started_at")
                 return RecentCallRecord(
                     caller_id=payload["caller_id"],
                     source=payload.get("source", "unknown"),
@@ -760,6 +1533,7 @@ class VoiceServer:
                         if value is not None
                     },
                     subagent_timings=subagent_timings,
+                    tool_calls=tool_calls,
                     archive_record_paths=[
                         str(path)
                         for path in raw_archive_paths
@@ -769,6 +1543,18 @@ class VoiceServer:
                         payload.get("pending_post_call_unit")
                         if isinstance(payload.get("pending_post_call_unit"), str)
                         and payload.get("pending_post_call_unit")
+                        else None
+                    ),
+                    call_group_id=(
+                        payload.get("call_group_id")
+                        if isinstance(payload.get("call_group_id"), str)
+                        and payload.get("call_group_id")
+                        else None
+                    ),
+                    started_at=(
+                        float(raw_started_at)
+                        if isinstance(raw_started_at, int | float)
+                        and not isinstance(raw_started_at, bool)
                         else None
                     ),
                 )
@@ -782,6 +1568,9 @@ class VoiceServer:
     def _dedupe_record_paths(self, record_paths: list[Path]) -> list[Path]:
         return list(dict.fromkeys(record_paths))
 
+    def _call_end_lock_for(self, caller_id: str) -> asyncio.Lock:
+        return self._call_end_locks.setdefault(caller_id, asyncio.Lock())
+
     def _restore_archive_record_paths(self, raw_paths: list[str]) -> list[Path]:
         restored_paths: list[Path] = []
         for raw_path in raw_paths:
@@ -789,6 +1578,166 @@ class VoiceServer:
             if path.exists():
                 restored_paths.append(path)
         return self._dedupe_record_paths(restored_paths)
+
+    def _call_group_hold_seconds(self) -> int:
+        """Seconds a logical call stays open for resume before PM may consume it.
+
+        A first leg must not close while a reconnect is still in the resume
+        window, even if GPTME_VOICE_POST_CALL_DELAY_SECONDS is shorter.
+        """
+        return max(
+            int(self.post_call_delay_seconds), int(self.resume_window_seconds), 0
+        )
+
+    def _call_group_manifest_path(self, call_group_id: str) -> Path:
+        safe_id = "".join(
+            ch for ch in call_group_id if ch.isalnum() or ch in {"-", "_"}
+        )
+        if not safe_id:
+            safe_id = "call-group"
+        return self._call_group_manifest_dir() / f"{safe_id}.json"
+
+    def _build_call_group_id(self, caller_id: str, first_record_path: Path) -> str:
+        digest = hashlib.sha256()
+        digest.update(caller_id.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(first_record_path).encode("utf-8"))
+        return digest.hexdigest()[:16]
+
+    def _read_call_group_manifest(self, call_group_id: str) -> dict[str, object] | None:
+        path = self._call_group_manifest_path(call_group_id)
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @staticmethod
+    def _call_group_is_closed(
+        manifest: dict[str, object], *, now: float | None = None
+    ) -> bool:
+        if manifest.get("status") == "closed":
+            return True
+        closes_at = manifest.get("closes_at")
+        if isinstance(closes_at, int | float):
+            return (time.time() if now is None else now) >= float(closes_at)
+        return False
+
+    def _write_call_group_manifest(
+        self,
+        *,
+        caller_id: str,
+        call_group_id: str,
+        record_paths: list[Path],
+        status: str = "open",
+        remote_party: str | None = None,
+        closes_at: float | None = None,
+    ) -> Path:
+        existing = self._read_call_group_manifest(call_group_id) or {}
+        now = time.time()
+        if closes_at is None:
+            if status == "open":
+                closes_at = now + self._call_group_hold_seconds()
+            else:
+                raw_closes_at = existing.get("closes_at")
+                closes_at = (
+                    float(raw_closes_at)
+                    if isinstance(raw_closes_at, int | float)
+                    else now
+                )
+        existing_remote = existing.get("remote_party")
+        existing_paths = existing.get("archive_record_paths")
+        if not isinstance(existing_paths, list):
+            existing_paths = []
+        merged_paths = self._dedupe_record_paths(
+            [
+                Path(str(item))
+                for item in existing_paths
+                if isinstance(item, str) and item.strip()
+            ]
+            + list(record_paths)
+        )
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "call_group_id": call_group_id,
+            "status": status,
+            "caller_id": caller_id,
+            "remote_party": remote_party
+            or (
+                existing_remote
+                if isinstance(existing_remote, str) and existing_remote
+                else caller_id
+            ),
+            "archive_record_paths": [str(path) for path in merged_paths],
+            "closes_at": closes_at,
+            "updated_at": now,
+        }
+        if status == "closed":
+            payload["closed_at"] = now
+        manifest_path = self._call_group_manifest_path(call_group_id)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return manifest_path
+
+    def _open_call_group(
+        self,
+        caller_id: str,
+        record_paths: list[Path],
+        *,
+        remote_party: str | None = None,
+    ) -> str | None:
+        deduped = self._dedupe_record_paths(record_paths)
+        if not deduped:
+            return None
+        call_group_id = self._pending_call_groups.get(caller_id)
+        existing_closed = False
+        if call_group_id:
+            existing = self._read_call_group_manifest(call_group_id)
+            if existing and self._call_group_is_closed(existing):
+                existing_closed = True
+                call_group_id = None
+        if not call_group_id:
+            seed = deduped[-1] if existing_closed else deduped[0]
+            call_group_id = self._build_call_group_id(caller_id, seed)
+        self._pending_call_groups[caller_id] = call_group_id
+        self._write_call_group_manifest(
+            caller_id=caller_id,
+            call_group_id=call_group_id,
+            record_paths=deduped,
+            status="open",
+            remote_party=remote_party or caller_id,
+        )
+        return call_group_id
+
+    def _close_call_group(
+        self,
+        caller_id: str,
+        record_paths: list[Path] | None = None,
+    ) -> str | None:
+        call_group_id = self._pending_call_groups.get(caller_id)
+        if not call_group_id:
+            return None
+        paths = list(record_paths or self._pending_archive_records.get(caller_id, []))
+        if not paths:
+            existing = self._read_call_group_manifest(call_group_id) or {}
+            raw_paths = existing.get("archive_record_paths") or []
+            if isinstance(raw_paths, list):
+                paths = [Path(str(item)) for item in raw_paths]
+        self._write_call_group_manifest(
+            caller_id=caller_id,
+            call_group_id=call_group_id,
+            record_paths=paths,
+            status="closed",
+            remote_party=caller_id,
+        )
+        self._pending_call_groups.pop(caller_id, None)
+        self._pending_archive_records.pop(caller_id, None)
+        return call_group_id
 
     def _build_post_call_unit_name(
         self, caller_id: str, record_paths: list[Path]
@@ -910,8 +1859,13 @@ class VoiceServer:
         handoff_id: str | None = None,
         standup_brief: str | None = None,
         consume_recent: bool = True,
+        anonymous_is_operator: bool = True,
+        workspace_context: bool = True,
+        base_instructions: str | None = None,
     ) -> SessionBootstrap:
-        instructions = self._instructions
+        instructions = (
+            base_instructions if base_instructions is not None else self._instructions
+        )
         if from_number:
             instructions = _build_caller_instructions(
                 instructions, from_number, self.workspace
@@ -923,6 +1877,41 @@ class VoiceServer:
                 instructions=f"{handoff_resume_context}\n\n{instructions}",
                 should_greet_first=False,
             )
+
+        # Inject the pre-computed voice activity digest for inbound calls when no
+        # explicit standup_brief was provided.  This ensures Erik's "what did you
+        # do today?" question is answered from the digest rather than a live
+        # subagent lookup (which timed out on 2026-07-28).  Only loaded when the
+        # digest is fresh (< _VOICE_DIGEST_MAX_AGE_SECONDS).
+        #
+        # Operator-only: external callers (no `- Call role: operator` in their
+        # people file, or unknown numbers) must not get internal work status —
+        # the digest both leaks internals and steers the model into ops-speak
+        # (Philip's first call was greeted with subagent status, 2026-08-27).
+        # Calls with no from_number keep the digest only on the local/browser
+        # transports; phone calls with a withheld number are not the operator.
+        caller_is_operator = anonymous_is_operator
+        if from_number:
+            identity = _lookup_caller_identity(from_number, self.workspace)
+            caller_is_operator = bool(identity and identity.is_operator)
+        # The digest and call history describe this server's workspace; a
+        # call about another workspace (a webui conversation elsewhere) gets
+        # neither.
+        activity_digest = (
+            _load_voice_digest(self.workspace)
+            if caller_is_operator and workspace_context
+            else None
+        )
+        if activity_digest and not standup_brief:
+            instructions = _prepend_activity_digest(activity_digest, instructions)
+
+        # Inject the compact call history index for operator inbound calls.
+        # CALLBACK_WINDOW no longer gates this — the index covers all recent
+        # calls so the agent can reference them on demand without a time cap.
+        if caller_is_operator and workspace_context and not standup_brief:
+            history_index = load_callback_history_index(self.workspace)
+            if history_index:
+                instructions = history_index + "\n\n" + instructions
 
         # standup_brief takes priority over recent-call resume: an explicit outbound
         # standup should always deliver the brief, not silently resume a prior session.
@@ -942,13 +1931,18 @@ class VoiceServer:
             )
 
         recent_call = await self._consume_recent_call(caller_id, consume=consume_recent)
-        if recent_call:
+        instructions = _build_resume_instructions(
+            instructions,
+            recent_call,
+            self.resume_window_seconds,
+        )
+        # A caller who never spoke still needs a greeting on redial, but keep
+        # the prior assistant speech so a partially delivered brief isn't lost.
+        if recent_call and any(
+            turn.role == "user" and turn.text.strip() for turn in recent_call.transcript
+        ):
             return SessionBootstrap(
-                instructions=_build_resume_instructions(
-                    instructions,
-                    recent_call,
-                    self.resume_window_seconds,
-                ),
+                instructions=instructions,
                 should_greet_first=False,
             )
 
@@ -958,8 +1952,13 @@ class VoiceServer:
             initial_response_instructions=_build_fresh_call_greeting_instructions(
                 from_number,
                 self.workspace,
+                self._agent_name,
             ),
         )
+
+    def _drop_prior_subagent_status(self, caller_id: str) -> None:
+        """Forget stashed prior-leg timings for *caller_id*."""
+        self._prior_subagent_status.pop(caller_id, None)
 
     def _evict_stale_prewarms(self) -> None:
         """Discard pre-warm entries that exceeded TTL without being claimed."""
@@ -970,9 +1969,8 @@ class VoiceServer:
             if now - created_at > self._prewarm_ttl_seconds
         ]
         for num in stale:
-            client, _ = self._prewarm_sessions.pop(num)
             logger.info("Evicting stale pre-warm for %s", num)
-            asyncio.create_task(self._disconnect_realtime_client(client))
+            self._reap_prewarm_entry(num)
 
     async def _prewarm_for_inbound(self, from_number: str) -> None:
         """Pre-connect to the realtime API while Twilio is setting up the media stream.
@@ -984,6 +1982,8 @@ class VoiceServer:
         call-side WebSocket is ready; activate_session() releases it.
         """
         self._evict_stale_prewarms()
+        client: OpenAIRealtimeClient | None = None
+        stored = False
         try:
             # Peek at the resume record (consume_recent=False) so the on-disk
             # state file is NOT deleted until connect() succeeds.  If connect()
@@ -1001,20 +2001,151 @@ class VoiceServer:
                     if bootstrap.should_greet_first
                     else ""
                 ),
+                include_body_tools=self._twilio_body_caller_allowed(from_number),
+                include_rag_tools=self._twilio_body_caller_allowed(from_number),
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
             await client.connect()
+            # Mark the post-connect phase: from here on the task will consume
+            # the caller's resume state, so _claim_prewarm must not cancel it
+            # (cancellation mid-consume could delete the resume file without a
+            # session to show for it — losing the caller's resume context).
+            self._prewarm_connected.add(from_number)
             # connect() succeeded — now safely consume the resume state so a
             # cold-path fallback won't re-inject the same transcript.
             await self._consume_recent_call(from_number)
             self._prewarm_sessions[from_number] = (client, time.monotonic())
+            stored = True
+            # Guarantee eviction even if no further call ever arrives
+            # (_evict_stale_prewarms otherwise only runs on the next inbound).
+            asyncio.get_running_loop().call_later(
+                self._prewarm_ttl_seconds + 1, self._evict_stale_prewarms
+            )
             logger.info("Pre-warm ready for %s", from_number)
+        except asyncio.CancelledError:
+            # Claim timed out and cancelled us (or the server is shutting
+            # down): close the half-open provider session instead of leaking it.
+            logger.info("Pre-warm cancelled for %s", from_number)
+            if client is not None:
+                asyncio.create_task(self._disconnect_realtime_client(client))
+            raise
         except Exception as exc:
             logger.warning("Pre-warm failed for %s: %s", from_number, exc)
+            # connect() (or _consume_recent_call) failed after the client was
+            # created: close the half-open provider session instead of leaking
+            # one connection per failed pre-warm attempt.
+            if client is not None:
+                asyncio.create_task(self._disconnect_realtime_client(client))
+        finally:
+            self._prewarm_connected.discard(from_number)
+            # Consume-then-fail (or cancel after unlink) would otherwise leave
+            # prior_leg timings for a later fresh call that is not a resume.
+            if not stored:
+                self._drop_prior_subagent_status(from_number)
 
-    def _claim_prewarm(self, from_number: str) -> OpenAIRealtimeClient | None:
-        """Claim and remove a pre-warmed session for from_number if still fresh."""
+    def _register_prewarm_task(self, from_number: str) -> None:
+        """Start a pre-warm task for from_number and track it for claiming."""
+        task = asyncio.create_task(self._prewarm_for_inbound(from_number))
+        self._prewarm_tasks[from_number] = task
+
+        def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
+            if self._prewarm_tasks.get(num) is done:
+                self._prewarm_tasks.pop(num, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _claim_prewarm(
+        self,
+        from_number: str,
+        *,
+        wait_seconds: float = 2.0,
+        finalize_wait_seconds: float = 5.0,
+    ) -> OpenAIRealtimeClient | None:
+        """Claim and remove a pre-warmed session for from_number if still fresh.
+
+        If the pre-warm is still connecting, wait up to *wait_seconds* for it —
+        a near-ready pre-warm beats starting a cold session from scratch, and
+        racing past it would leave an orphaned provider session (the doubled
+        "Session created" observed on 2026-08-27).  On timeout the in-flight
+        task is cancelled so the cold path doesn't end up with a twin.
+        """
         entry = self._prewarm_sessions.pop(from_number, None)
+        if entry is None:
+            task = self._prewarm_tasks.get(from_number)
+            if task is not None and not task.done():
+                logger.info(
+                    "Pre-warm for %s still connecting — waiting up to %.1fs",
+                    from_number,
+                    wait_seconds,
+                )
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), wait_seconds)
+                except asyncio.TimeoutError:
+                    # The task may have completed (storing its session) between
+                    # the timeout firing and now — never discard that: the
+                    # completed pre-warm holds the caller's (already consumed)
+                    # resume context, so dropping it would greet fresh instead
+                    # of resuming. Claim it.
+                    entry = self._prewarm_sessions.pop(from_number, None)
+                    if entry is not None:
+                        logger.info(
+                            "Pre-warm for %s completed at the timeout boundary — claiming it",
+                            from_number,
+                        )
+                        return entry[0]
+                    if from_number in self._prewarm_connected:
+                        # Connected and finalizing (consuming resume state —
+                        # local file I/O, fast in practice). A post-connect
+                        # task is NEVER cancelled: cancellation could
+                        # interrupt _consume_recent_call after the resume
+                        # file's unlink but before the session is stored,
+                        # destroying the caller's resume context. Extend the
+                        # wait instead; if it still isn't done, fall back
+                        # cold WITHOUT cancelling — the finished session is
+                        # disconnected by TTL eviction.
+                        logger.info(
+                            "Pre-warm for %s is finalizing — extending wait",
+                            from_number,
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(task), finalize_wait_seconds
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "Pre-warm for %s still finalizing after "
+                                "%.1fs — using cold path without cancelling",
+                                from_number,
+                                finalize_wait_seconds,
+                            )
+                            return None
+                        except Exception:
+                            pass  # failure already logged by the task
+                        entry = self._prewarm_sessions.pop(from_number, None)
+                        if entry is not None:
+                            logger.info(
+                                "Claimed pre-warm for %s after finalize wait",
+                                from_number,
+                            )
+                            return entry[0]
+                        return None  # finalize failed — cold path
+                    logger.info(
+                        "Pre-warm for %s not ready in time — cancelling, using cold path",
+                        from_number,
+                    )
+                    # Pre-connect cancellation is safe: the peek design means
+                    # the resume state has not been consumed yet.
+                    task.cancel()
+                    # Finish cleanup before the cold path restores prior-leg
+                    # timings; otherwise the task's finally block can erase them.
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                    # Defensive: reap anything stored despite the paths above.
+                    self._reap_prewarm_entry(from_number)
+                    return None
+                except Exception:
+                    pass  # failure already logged by _prewarm_for_inbound
+                entry = self._prewarm_sessions.pop(from_number, None)
         if entry is None:
             return None
         client, created_at = entry
@@ -1028,18 +2159,44 @@ class VoiceServer:
         logger.info("Claimed pre-warm for %s (%.1fs old)", from_number, age)
         return client
 
+    def _reap_prewarm_entry(self, from_number: str) -> None:
+        """Remove and disconnect a stored pre-warm session, if one exists."""
+        entry = self._prewarm_sessions.pop(from_number, None)
+        if entry is not None:
+            client, _ = entry
+            asyncio.create_task(self._disconnect_realtime_client(client))
+        # The unused connection owned this caller's prior-leg stash. Drop it
+        # so a later inbound does not report those tasks as prior_leg.
+        self._drop_prior_subagent_status(from_number)
+
+    def _base_instructions(self, workspace: str | None) -> str:
+        """Identity + runtime + the project prompt files of *workspace*."""
+        return (
+            f"IDENTITY: You are {_display_name(self._agent_name)}. "
+            "Never claim to be another agent.\n\n"
+            + _build_runtime_identity_instructions(self.provider, self.model)
+            + "\n\n"
+            + _load_project_instructions(
+                workspace, available_agents=self._available_agents
+            )
+        )
+
     async def _build_session_instructions(
         self,
         *,
         caller_id: str | None,
         from_number: str = "",
         handoff_id: str | None = None,
+        workspace_context: bool = True,
+        base_instructions: str | None = None,
     ) -> str:
         return (
             await self._build_session_bootstrap(
                 caller_id=caller_id,
                 from_number=from_number,
                 handoff_id=handoff_id,
+                workspace_context=workspace_context,
+                base_instructions=base_instructions,
             )
         ).instructions
 
@@ -1068,6 +2225,18 @@ class VoiceServer:
         if not consume:
             return recent_call
 
+        if recent_call.subagent_timings:
+            copied: list[dict[str, object]] = []
+            for item in recent_call.subagent_timings:
+                if not isinstance(item, dict):
+                    continue
+                copy = dict(item)
+                inner = copy.get("timings")
+                if isinstance(inner, dict):
+                    copy["timings"] = dict(inner)
+                copied.append(copy)
+            self._prior_subagent_status[caller_id] = copied
+
         pending_unit = (
             self._pending_post_calls.pop(caller_id, None)
             or recent_call.pending_post_call_unit
@@ -1086,8 +2255,15 @@ class VoiceServer:
         )
         if restored_archive_paths:
             self._pending_archive_records[caller_id] = restored_archive_paths
+            restored_group = recent_call.call_group_id
+            if not restored_group:
+                restored_group = self._build_call_group_id(
+                    caller_id, restored_archive_paths[0]
+                )
+            self._pending_call_groups[caller_id] = restored_group
         else:
             self._pending_archive_records.pop(caller_id, None)
+            self._pending_call_groups.pop(caller_id, None)
 
         # Delete the resume-state file(s) so a crash-resume can't re-inject the old
         # transcript, but keep archived per-call records for post-call analysis.
@@ -1107,6 +2283,15 @@ class VoiceServer:
             int(age_seconds),
         )
         return recent_call
+
+    def _seed_bridge_from_prior_leg(
+        self, bridge: GptmeToolBridge, caller_id: str | None
+    ) -> None:
+        if not caller_id:
+            return
+        prior = self._prior_subagent_status.pop(caller_id, [])
+        if prior:
+            bridge.seed_prior_leg_status(prior)
 
     async def _run_post_call_command(
         self,
@@ -1186,15 +2371,21 @@ class VoiceServer:
                 None, self._cancel_post_call_schedule, existing_unit
             )
 
-        deduped_record_paths = self._dedupe_record_paths(record_paths)
+        deduped_record_paths = self._dedupe_record_paths(
+            list(self._pending_archive_records.get(caller_id, [])) + list(record_paths)
+        )
         if not deduped_record_paths:
             self._pending_archive_records.pop(caller_id, None)
+            self._pending_call_groups.pop(caller_id, None)
             logger.warning(
                 "Ignoring post-call schedule for %s with no records", caller_id
             )
             return
 
         self._pending_archive_records[caller_id] = deduped_record_paths
+        call_group_id = self._open_call_group(caller_id, deduped_record_paths)
+        if self._call_group_hold_seconds() == 0 and call_group_id:
+            self._close_call_group(caller_id, deduped_record_paths)
 
         if not self.post_call_command:
             self._pending_post_calls.pop(caller_id, None)
@@ -1316,6 +2507,9 @@ class VoiceServer:
         if not self.gptme_server_url or not self.gptme_server_key:
             return
 
+        if metadata.get("transcript_posted_live"):
+            logger.debug("Skipping transcript promotion for %s: posted live", caller_id)
+            return
         call_sid = metadata.get("call_sid")
         if not call_sid:
             logger.warning(
@@ -1364,27 +2558,101 @@ class VoiceServer:
         transcript: list[TranscriptTurn],
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
+        started_at: float | None = None,
     ) -> None:
         if not caller_id:
             return
 
+        async with self._call_end_lock_for(caller_id):
+            await self._on_call_end_locked(
+                caller_id,
+                source,
+                transcript,
+                metadata,
+                tool_bridge=tool_bridge,
+                started_at=started_at,
+            )
+
+    async def _on_call_end_locked(
+        self,
+        caller_id: str,
+        source: str,
+        transcript: list[TranscriptTurn],
+        metadata: dict[str, str],
+        tool_bridge: GptmeToolBridge | None = None,
+        started_at: float | None = None,
+    ) -> None:
         subagent_timings: list[dict[str, object]] = []
+        tool_calls: list[dict[str, object]] = []
         if tool_bridge is not None:
             try:
                 subagent_timings = tool_bridge.get_timings()
             except Exception as exc:  # defensive: never block archival on telemetry
                 logger.warning("Failed to collect subagent timings: %s", exc)
+            try:
+                tool_calls = tool_bridge.get_tool_calls()
+            except Exception as exc:  # defensive: never block archival on telemetry
+                logger.warning("Failed to collect tool calls: %s", exc)
 
+        cleaned_metadata = {k: v for k, v in metadata.items() if v}
+        cleaned_metadata.setdefault("remote_party", caller_id)
+
+        pending_record_paths = list(self._pending_archive_records.get(caller_id, []))
         record = RecentCallRecord(
             caller_id=caller_id,
             source=source,
             ended_at=time.time(),
             transcript=transcript,
-            metadata={k: v for k, v in metadata.items() if v},
+            metadata=cleaned_metadata,
             subagent_timings=subagent_timings,
+            tool_calls=tool_calls,
+            started_at=started_at,
         )
+        call_group_id = self._pending_call_groups.get(caller_id)
+        if call_group_id:
+            existing = self._read_call_group_manifest(call_group_id)
+            if existing and self._call_group_is_closed(existing):
+                call_group_id = None
+                pending_record_paths = []
+                self._pending_call_groups.pop(caller_id, None)
+                self._pending_archive_records.pop(caller_id, None)
+        if call_group_id is None:
+            seed = (
+                pending_record_paths[0]
+                if pending_record_paths
+                else self._call_record_path(record)
+            )
+            call_group_id = self._build_call_group_id(caller_id, seed)
+            self._pending_call_groups[caller_id] = call_group_id
+        record.call_group_id = call_group_id
         record_path = self._save_call_record(record)
-        pending_record_paths = list(self._pending_archive_records.get(caller_id, []))
+        # Answered *outbound* calls reach this same handler with
+        # source="twilio" (source is the transport, not the direction), and
+        # they already own an outbound history row written when they were
+        # placed. Recording them here as inbound would mislabel them and
+        # duplicate that row.
+        if (
+            self.workspace
+            and source in ("twilio", "browser", "local")
+            and cleaned_metadata.get("direction") != "outbound"
+        ):
+            # History is an observability side-write. A read-only workspace,
+            # missing permission, full disk, or fsync failure must not abort
+            # call-end finalization (recent-call persistence, post-call
+            # scheduling, archive finalization, transcript promotion below).
+            try:
+                from .missed_call_context import record_inbound_call
+
+                record_inbound_call(
+                    self.workspace,
+                    caller=caller_id,
+                    sid=cleaned_metadata.get("call_sid"),
+                    session_file=str(record_path),
+                )
+            except Exception as exc:  # noqa: BLE001 - never block teardown
+                logger.warning(
+                    "Failed to record inbound call history for %s: %s", caller_id, exc
+                )
         pending_record_paths.append(record_path)
         deduped_record_paths = self._dedupe_record_paths(pending_record_paths)
         record.archive_record_paths = [str(path) for path in deduped_record_paths]
@@ -1401,13 +2669,13 @@ class VoiceServer:
     def _get_local_caller_id(self, websocket) -> str:
         caller_id = websocket.query_params.get("caller_id")
         if caller_id:
-            return caller_id
+            return str(caller_id)
         return "local"
 
     def _get_local_handoff_id(self, websocket) -> str | None:
         handoff_id = websocket.query_params.get("handoff_id")
         if handoff_id:
-            return handoff_id
+            return str(handoff_id)
         return None
 
     async def health_check(self, request: Request) -> PlainTextResponse:
@@ -1427,10 +2695,17 @@ class VoiceServer:
         Twilio will then open a Media Stream WebSocket to /twilio.
         """
         form_params = dict(await request.form())
-        from_number = form_params.get("From", "")
+        from_number = str(form_params.get("From", "") or "").strip()
+        incoming_call_sid = str(
+            form_params.get("CallSid", "") or form_params.get("call_sid", "") or ""
+        ).strip()
 
         # Validate Twilio webhook signature when auth token is configured.
         # Skip in dev environments where TWILIO_AUTH_TOKEN is absent.
+        # Body-tool grants are fail-closed: they are only minted when this
+        # request was signature-validated. An unsigned /incoming must never
+        # mint a grant from a spoofable From field.
+        signature_validated = False
         auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
         if auth_token:
             from twilio.request_validator import RequestValidator
@@ -1443,6 +2718,7 @@ class VoiceServer:
             ):
                 logger.warning("Rejected request with invalid Twilio signature")
                 return PlainTextResponse("Forbidden", status_code=403)
+            signature_validated = True
 
         # Allowlist: only accept calls from known numbers.
         # Set TWILIO_CALLER_ALLOWLIST to a comma-separated list of E.164 numbers.
@@ -1476,13 +2752,48 @@ class VoiceServer:
         # Fire-and-forget: pre-warm the provider connection so it is ready before
         # Twilio's media-stream WebSocket sends its "start" event.  This eliminates
         # most of the ~1-3s dead air between call answer and first greeting audio.
-        if from_number:
-            asyncio.create_task(self._prewarm_for_inbound(from_number))
+        # A callback or pending plan must retain recent-call evidence until
+        # the authenticated stream chooses its cold bootstrap. A generic
+        # prewarm would consume that evidence but cannot be claimed by it.
+        callback_candidate = False
+        planned_candidate = False
+        if signature_validated and self._twilio_body_caller_allowed(from_number):
+            identity = _lookup_caller_identity(from_number, self.workspace)
+            callback_candidate = bool(
+                identity
+                and identity.is_operator
+                and load_callback_candidate(self.workspace) is not None
+            )
+            planned_candidate = bool(
+                identity
+                and identity.is_operator
+                and load_pending_planned_calls(self.workspace, from_number)
+            )
+        if from_number and not callback_candidate and not planned_candidate:
+            self._register_prewarm_task(from_number)
 
         # Forward caller number to WebSocket handler via TwiML custom parameters.
         custom_params: dict[str, str] = {}
         if from_number:
             custom_params["from_number"] = from_number
+            custom_params["remote_party"] = from_number
+            # Body tools on /twilio must not trust client-supplied from_number.
+            # Mint a call-scoped grant here only after signature validation, and
+            # bind it to CallSid (kept off TwiML so a stolen grant cannot be
+            # replayed onto a different start event).
+            if (
+                signature_validated
+                and incoming_call_sid
+                and self._twilio_body_caller_allowed(from_number)
+            ):
+                grant_token = self._mint_twilio_body_grant(
+                    from_number, incoming_call_sid
+                )
+                if grant_token:
+                    custom_params["body_grant"] = grant_token
+        if auth_token:
+            # Authenticate every parameter the /twilio stream will trust.
+            custom_params = sign_stream_params(custom_params, auth_token)
         twiml = build_connect_stream_twiml(ws_url, custom_params or None)
         return PlainTextResponse(twiml, media_type="text/xml")
 
@@ -1508,6 +2819,9 @@ class VoiceServer:
         metadata: dict[str, str] = {}
         handoff_id: str | None = None
         g711_passthrough = self.openai_g711_passthrough
+        stop_received = False
+        playback: TwilioPlayback | None = None
+        started_at: float | None = None
 
         try:
             async for message in websocket.iter_text():
@@ -1528,21 +2842,58 @@ class VoiceServer:
                         continue
                     if not call_sid:
                         call_sid = stream_sid
+                    if started_at is None:
+                        started_at = time.time()
 
                     # Inject caller context into instructions (phone + name lookup)
-                    custom_params = start.get("customParameters", {})
+                    custom_params = start.get("customParameters") or {}
+                    # /twilio is public: only trust parameters from TwiML we
+                    # issued. Fail closed whenever Twilio auth is configured.
+                    stream_auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
+                    if stream_auth_token and not (
+                        isinstance(custom_params, dict)
+                        and verify_stream_params(
+                            custom_params,
+                            stream_auth_token,
+                            # Reconnects resend the first start's parameters,
+                            # so a long call may outlive the token TTL.
+                            ttl_seconds=(
+                                None
+                                if call_sid in self._authenticated_stream_calls
+                                else STREAM_TOKEN_TTL_SECONDS
+                            ),
+                        )
+                    ):
+                        logger.warning(
+                            "Rejected Twilio media stream %s: missing or invalid stream token",
+                            call_sid,
+                        )
+                        call_sid = None
+                        await websocket.close(code=1008)
+                        return
                     from_number = custom_params.get("from_number", "")
+                    remote_party = custom_params.get("remote_party") or from_number
                     handoff_id = custom_params.get("handoff_id") or None
                     standup_brief = custom_params.get("standup_brief") or None
-                    caller_id = from_number or call_sid or stream_sid
+                    caller_id = remote_party or call_sid or stream_sid
+                    # Twilio marks outbound legs via the TwiML custom parameters
+                    # set by outbound_identity_params; every other Twilio stream
+                    # is an inbound call. Unsigned, this is a label only; once
+                    # verify_stream_params has accepted the HMAC over these
+                    # parameters it also authorizes the outbound caller below.
+                    call_direction = custom_params.get("direction") or "inbound"
                     metadata = {
                         "from_number": from_number,
+                        "remote_party": remote_party,
                         "call_sid": call_sid,
                         "stream_sid": stream_sid,
                         "provider": self.provider,
+                        "direction": call_direction,
                     }
                     if handoff_id:
                         metadata["handoff_id"] = handoff_id
+
+                    playback = TwilioPlayback(websocket, stream_sid)
 
                     # Callbacks — closures capture stream_sid and transcript from this scope.
                     # Use a factory to bind stream_sid by value so the async coroutine
@@ -1554,7 +2905,12 @@ class VoiceServer:
                                 if g711_passthrough
                                 else audio_converter.openai_to_twilio(audio)
                             )
-                            await self._send_to_twilio(websocket, _stream_sid, payload)
+                            assert playback is not None
+                            async with playback.send_lock:
+                                playback.audio_sent()
+                                await self._send_to_twilio(
+                                    websocket, _stream_sid, payload
+                                )
 
                         return _on_audio
 
@@ -1564,9 +2920,18 @@ class VoiceServer:
                                 "Caller speech detected; clearing Twilio playback buffer for %s",
                                 _stream_sid,
                             )
+                            assert playback is not None
+                            playback.cancel_hangup()
                             await self._send_twilio_clear(websocket, _stream_sid)
 
                         return _on_speech_started
+
+                    pending_plans: list[dict] = []
+
+                    def _owed_skip_question() -> str | None:
+                        return unasked_skip_question(
+                            self.workspace or "", pending_plans, transcript
+                        )
 
                     on_audio = _make_on_audio(stream_sid)
                     on_speech_started = _make_on_speech_started(stream_sid)
@@ -1576,15 +2941,112 @@ class VoiceServer:
                             websocket=websocket,
                             source="twilio",
                             call_sid=call_sid,
+                            playback=playback,
+                            pending_hangup_question=_owed_skip_question,
                         )
                     )
 
+                    # Body-tool authorization is the signed-webhook grant, not
+                    # customParameters.from_number (attacker-controlled on /twilio).
+                    grant = self._consume_twilio_body_grant(
+                        custom_params.get("body_grant") or None
+                    )
+                    granted_from: str | None = None
+                    if grant is not None:
+                        grant_from, grant_sid = grant
+                        if grant_from != from_number:
+                            logger.warning(
+                                "Twilio body grant From mismatch: grant=%s start=%s",
+                                grant_from,
+                                from_number,
+                            )
+                        elif not grant_sid or grant_sid != call_sid:
+                            logger.warning(
+                                "Twilio body grant CallSid mismatch: grant=%s start=%s",
+                                grant_sid,
+                                call_sid,
+                            )
+                        else:
+                            granted_from = grant_from
+                    if (
+                        granted_from is None
+                        and stream_auth_token
+                        and call_direction == "outbound"
+                        and remote_party
+                    ):
+                        # Outbound legs are placed by us: there is no signed
+                        # /incoming webhook to mint a body grant, and the
+                        # CallSid does not exist until after the TwiML (with
+                        # its parameters) has been handed to Twilio. The HMAC
+                        # over these parameters (verified above, with the
+                        # TTL) is the authority instead; the allowlist check
+                        # still applies to the dialed party. Without a Twilio
+                        # auth token nothing is verified and nothing is granted.
+                        granted_from = remote_party
+                    body_adapter = self._body_adapter_for_websocket(
+                        websocket,
+                        transport="twilio",
+                        caller_id=granted_from,
+                    )
+                    rag_for_ws = self._rag_for_websocket(
+                        websocket,
+                        transport="twilio",
+                        caller_id=granted_from,
+                    )
+
+                    # Only the signed, CallSid-bound grant may unlock the local
+                    # standup plan. Number-only prewarms never contain this data.
+                    callback_brief = None
+                    if granted_from and not handoff_id and not standup_brief:
+                        identity = _lookup_caller_identity(granted_from, self.workspace)
+                        if identity and identity.is_operator:
+                            if call_direction == "inbound":
+                                pending_plans = load_pending_planned_calls(
+                                    self.workspace, granted_from
+                                )
+                                if pending_plans:
+                                    metadata["offered_plan_ids"] = json.dumps(
+                                        [p["plan_id"] for p in pending_plans]
+                                    )
+                            recent = self._load_recent_call(granted_from)
+                            callback_brief = await load_callback_brief(
+                                self.workspace,
+                                granted_from,
+                                account_sid=_get_config_env("TWILIO_ACCOUNT_SID"),
+                                auth_token=_get_config_env("TWILIO_AUTH_TOKEN"),
+                                last_call_ended_at=recent.ended_at if recent else None,
+                            )
+
                     # Try to claim a pre-warmed session (no handoff/standup for inbound fresh calls)
                     prewarm_eligible = (
-                        from_number and not handoff_id and not standup_brief
+                        from_number
+                        and not handoff_id
+                        and not standup_brief
+                        and not callback_brief
+                        and not pending_plans
                     )
+                    # A spoofed start event must not steal a body- or rag-capable
+                    # prewarm: the prewarmed session's tool schema was built from
+                    # from_number at the signed /incoming webhook, so if this
+                    # start event's grant doesn't check out, claiming it would
+                    # hand the caller a session that already advertised
+                    # body_* / workspace_search tools with no authorized adapter
+                    # or rag instance behind them (tool_bridge below is wired
+                    # using granted_from, which is None here).
+                    if (
+                        prewarm_eligible
+                        and self._twilio_body_caller_allowed(from_number)
+                        and granted_from is None
+                        and (
+                            self.body_adapter is not None
+                            or (self._rag is not None and self._rag.enabled)
+                        )
+                    ):
+                        prewarm_eligible = False
                     prewarm_client = (
-                        self._claim_prewarm(from_number) if prewarm_eligible else None
+                        await self._claim_prewarm(from_number)
+                        if prewarm_eligible
+                        else None
                     )
 
                     if prewarm_client is not None:
@@ -1593,15 +3055,55 @@ class VoiceServer:
                         realtime_client.on_ai_transcript = on_ai_transcript
                         realtime_client.on_user_transcript = on_user_transcript
                         realtime_client.on_speech_started = on_speech_started
+                        realtime_client.on_response_start = playback.response_started
+                        realtime_client.on_response_end = playback.response_finished
                     else:
-                        # Cold path: build session from scratch
-                        bootstrap = await self._build_session_bootstrap(
-                            caller_id=caller_id,
-                            from_number=from_number,
-                            handoff_id=handoff_id,
-                            standup_brief=standup_brief,
-                        )
+                        # Cold path: build session from scratch. Callback guidance
+                        # offers the brief instead of using the outbound opener.
+                        if callback_brief:
+                            # Callback sessions get the call history index too —
+                            # without this, only non-callback operator calls see it.
+                            callback_history = load_callback_history_index(
+                                self.workspace
+                            )
+                            callback_parts = [
+                                CALLBACK_GUIDANCE,
+                                "\n\n",
+                                callback_brief,
+                                "\n\n",
+                            ]
+                            if callback_history:
+                                callback_parts.append(callback_history + "\n\n")
+                            callback_parts.append(
+                                _build_caller_instructions(
+                                    self._instructions, from_number, self.workspace
+                                )
+                            )
+                            bootstrap = SessionBootstrap(
+                                instructions="".join(callback_parts),
+                                should_greet_first=True,
+                                initial_response_instructions=_build_callback_greeting_instructions(
+                                    self.workspace, self._agent_name
+                                ),
+                            )
+                        else:
+                            bootstrap = await self._build_session_bootstrap(
+                                caller_id=caller_id,
+                                from_number=from_number,
+                                handoff_id=handoff_id,
+                                standup_brief=standup_brief,
+                                anonymous_is_operator=False,
+                            )
                         instructions = bootstrap.instructions
+                        if pending_plans:
+                            instructions = (
+                                planned_call_guidance(
+                                    pending_plans,
+                                    defer_live_feedback=not bool(callback_brief),
+                                )
+                                + "\n\n"
+                                + instructions
+                            )
                         initial_response_instructions = (
                             bootstrap.initial_response_instructions
                             if bootstrap.should_greet_first
@@ -1610,25 +3112,79 @@ class VoiceServer:
                         session_cfg = self._build_session_config(
                             instructions=instructions,
                             initial_response_instructions=initial_response_instructions,
+                            include_body_tools=body_adapter is not None,
+                            include_rag_tools=rag_for_ws is not None,
                         )
+                        if pending_plans:
+                            session_cfg.extra_tools.append(fulfillment_tool_schema())
                         realtime_client = self._make_client(
                             session_cfg,
                             on_audio=on_audio,
                             on_ai_transcript=on_ai_transcript,
                             on_user_transcript=on_user_transcript,
                             on_speech_started=on_speech_started,
+                            on_response_start=playback.response_started,
+                            on_response_end=playback.response_finished,
                         )
 
                     # Wire tool bridge BEFORE connect/activate so on_function_call
                     # is set when the initial greeting response fires.
+                    def _make_twilio_cue_callback(_ws, _sid: str, _mulaw: bytes):
+                        async def _cb() -> None:
+                            assert playback is not None
+                            async with playback.send_lock:
+                                playback.audio_sent()
+                                await self._send_to_twilio(_ws, _sid, _mulaw)
+
+                        return _cb
+
                     tool_bridge = GptmeToolBridge(
                         workspace=self.workspace,
                         on_result=realtime_client.inject_message,
+                        on_dispatch=_make_twilio_cue_callback(
+                            websocket, stream_sid, DISPATCH_CUE_MULAW
+                        ),
+                        on_timeout=_make_twilio_cue_callback(
+                            websocket, stream_sid, TIMEOUT_CUE_MULAW
+                        ),
+                        on_cancel=_make_twilio_cue_callback(
+                            websocket, stream_sid, CANCEL_CUE_MULAW
+                        ),
+                        on_activity=_make_twilio_cue_callback(
+                            websocket, stream_sid, READ_CUE_MULAW
+                        ),
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
+                        on_fulfill_planned_call=(
+                            lambda arguments: fulfill_planned_call(
+                                self.workspace or "",
+                                offered_plans=pending_plans,
+                                caller=granted_from or "",
+                                call_sid=call_sid,
+                                transcript=transcript,
+                                plan_id=arguments.get("plan_id", ""),
+                                caller_confirmation=arguments.get(
+                                    "caller_confirmation", ""
+                                ),
+                                summary=arguments.get("summary", ""),
+                            )
+                        )
+                        if pending_plans
+                        else None,
+                        pending_hangup_question=(
+                            _owed_skip_question if pending_plans else None
+                        ),
+                        body_adapter=body_adapter,
+                        rag=rag_for_ws,
                     )
+                    self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
                     realtime_client.on_function_call = tool_bridge.handle_function_call
+                    # A rejected session.update must end the call instead of leaving
+                    # the caller with an unconfigured (or silent) provider session.
+                    realtime_client.on_session_failed = _hangup_on_session_failure(
+                        _twilio_hangup
+                    )
 
                     if prewarm_client is not None:
                         await realtime_client.activate_session()
@@ -1636,6 +3192,14 @@ class VoiceServer:
                         await realtime_client.connect()
 
                     self._connections[call_sid] = (websocket, realtime_client)
+                    # A reconnect arrived inside the idle window — keep grants and auth.
+                    self._cancel_twilio_body_grant_idle_revoke(call_sid)
+                    self._cancel_stream_auth_idle_discard(call_sid)
+                    # Only mark authenticated after the session is actually established.
+                    # Adding before connect() would let a failed-setup CallSid bypass
+                    # the TTL check for 90 s via _schedule_stream_auth_idle_discard.
+                    if stream_auth_token:
+                        self._authenticated_stream_calls.add(call_sid)
 
                 elif event == "media":
                     # Audio chunk from Twilio
@@ -1654,8 +3218,20 @@ class VoiceServer:
                                 pcm_data = audio_converter.twilio_to_openai(mulaw_data)
                                 await realtime_client.send_audio(pcm_data)
 
+                elif event == "mark":
+                    if playback is not None:
+                        playback.acknowledge(data.get("mark", {}).get("name", ""))
+
                 elif event == "stop":
-                    # Call ended
+                    # Real call end — revoke so a reconnect after hangup cannot
+                    # re-attach motion tools with the stolen start parameters.
+                    # Do not revoke in ``finally``: websocket drop is a reconnect.
+                    # Idle-revoke in ``finally`` covers the drop-without-stop path.
+                    stop_received = True
+                    self._revoke_twilio_body_grants_for_call(call_sid)
+                    if call_sid:
+                        self._authenticated_stream_calls.discard(call_sid)
+                        self._cancel_stream_auth_idle_discard(call_sid)
                     break
 
         except WebSocketDisconnect:
@@ -1670,16 +3246,38 @@ class VoiceServer:
         except Exception as e:
             logger.exception("Error handling Twilio connection: %s", e)
         finally:
+            if playback is not None:
+                playback.stopped = True
+                if not stop_received:
+                    # Websocket drop, not a real call end: the hangup task may
+                    # be mid-drain, and its cancellation must still complete
+                    # the call at the platform level.
+                    playback.disconnected = True
+                playback.cancel_hangup()
+                if playback.hangup_task is not None:
+                    # Stop/disconnect also cancels an in-flight REST wait.
+                    playback.hangup_task.cancel()
+                    await asyncio.gather(playback.hangup_task, return_exceptions=True)
             if realtime_client:
                 await self._disconnect_realtime_client(realtime_client)
             if call_sid and call_sid in self._connections:
                 del self._connections[call_sid]
+            # Websocket drop ≠ call end. If this CallSid does not reconnect
+            # inside the idle window, drop the pinned grant so an abrupt
+            # hangup that skipped ``stop`` cannot leave a live bearer token.
+            self._schedule_twilio_body_grant_idle_revoke(call_sid)
+            # Same logic for the stream-auth TTL bypass: if no reconnect within
+            # the idle window, evict so a captured token cannot be replayed
+            # indefinitely.  On a clean ``stop`` the discard already ran above.
+            if not stop_received:
+                self._schedule_stream_auth_idle_discard(call_sid)
             await self._on_call_end(
                 caller_id,
                 "twilio",
                 transcript,
                 metadata,
                 tool_bridge=tool_bridge,
+                started_at=started_at,
             )
 
     async def _send_to_twilio(self, websocket, stream_sid: str, audio_data: bytes):
@@ -1704,6 +3302,10 @@ class VoiceServer:
         self,
         instructions: str,
         initial_response_instructions: str = "",
+        *,
+        include_body_tools: bool = True,
+        include_vision_tools: bool = False,
+        include_rag_tools: bool = True,
     ) -> SessionConfig:
         """Build a SessionConfig with optional runtime overrides."""
         kwargs: dict = dict(
@@ -1721,6 +3323,16 @@ class VoiceServer:
             kwargs["output_speed"] = self.output_speed
         if self.openai_g711_passthrough:
             kwargs["g711_passthrough"] = True
+        extra_tools: list[dict] = []
+        if include_body_tools and self.body_adapter is not None:
+            extra_tools.extend(body_tool_schemas(self.body_adapter))
+        if include_vision_tools:
+            extra_tools.append(vision_tool_schema())
+        if include_rag_tools and self._rag.enabled:
+            extra_tools.append(rag_tool_schema())
+            kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
+        if extra_tools:
+            kwargs["extra_tools"] = extra_tools
         return SessionConfig(**kwargs)
 
     def _make_client(
@@ -1730,17 +3342,22 @@ class VoiceServer:
         **kwargs,
     ) -> OpenAIRealtimeClient:
         """Instantiate the realtime client for the configured provider."""
+        latency_trace = kwargs.pop("latency_trace", None)
+        if latency_trace is None:
+            latency_trace = latency_trace_from_env(_get_config_env)
         if self.provider == _PROVIDER_GROK:
             return XAIRealtimeClient(
                 api_key=self._api_key,
                 session_config=session_config,
                 hold_initial_response=hold_initial_response,
+                latency_trace=latency_trace,
                 **kwargs,
             )
         return OpenAIRealtimeClient(
             api_key=self._api_key,
             session_config=session_config,
             hold_initial_response=hold_initial_response,
+            latency_trace=latency_trace,
             **kwargs,
         )
 
@@ -1751,11 +3368,38 @@ class VoiceServer:
         websocket,
         source: str,
         call_sid: str | None,
+        playback: TwilioPlayback | None = None,
+        pending_hangup_question: Callable[[], str | None] | None = None,
     ):
         hangup_task: asyncio.Task[None] | None = None
+        # The hangup tool asks an owed question; do not tear down under it.
+        defer_fallback = DeferOnce(pending_hangup_question)
+        deferred_fallback: asyncio.Task[None] | None = None
+
+        async def _hang_up_unless_asked(reason: str) -> None:
+            turns = sum(turn.role == "user" for turn in transcript)
+            await asyncio.sleep(_OWED_QUESTION_GRACE_SECONDS)
+            # No longer owed means the tool asked it; a new turn means the caller
+            # is talking. Otherwise nobody acted, so end the call as announced.
+            if turns != sum(turn.role == "user" for turn in transcript):
+                return
+            try:
+                asked = not (pending_hangup_question and pending_hangup_question())
+            except Exception:
+                # Unknown is not "asked": leaving the line open is the worse error.
+                logger.exception("Owed-question recheck failed; ending the call")
+                asked = False
+            if not asked:
+                _request_hangup("transcript-fallback", reason)
 
         def _request_hangup(trigger: str, reason: str | None) -> None:
             nonlocal hangup_task
+            # The provider still emits the transcript and tool-call events of
+            # a response the caller spoke over; neither may re-arm hangup.
+            if playback is not None and (
+                playback.interrupted or playback.terminating or playback.stopped
+            ):
+                return
             if hangup_task is not None and not hangup_task.done():
                 logger.info(
                     "Ignoring duplicate hangup request: source=%s trigger=%s call_sid=%s",
@@ -1770,28 +3414,53 @@ class VoiceServer:
                     source=f"{source}:{trigger}",
                     reason=reason,
                     call_sid=call_sid,
+                    playback=playback,
                 )
             )
+            if playback is not None:
+                playback.hangup_task = hangup_task
 
         async def _on_hangup(reason: str | None) -> None:
             _request_hangup("tool", reason)
 
         async def _on_ai_transcript(text: str) -> None:
-            _append_transcript_turn(transcript, "assistant", text)
+            _append_transcript_turn(
+                transcript, "assistant", text, allow_continuation=False
+            )
             if _should_trigger_hangup_transcript_fallback(transcript, text):
                 logger.warning(
                     "Assistant committed to hanging up without tool; scheduling transcript fallback: %s",
                     text,
                 )
-                _request_hangup(
-                    "transcript-fallback",
-                    f"assistant said: {text[:120]}",
-                )
+                nonlocal deferred_fallback
+                reason = f"assistant said: {text[:120]}"
+                if defer_fallback():
+                    deferred_fallback = asyncio.create_task(
+                        _hang_up_unless_asked(reason)
+                    )
+                else:
+                    _request_hangup("transcript-fallback", reason)
 
-        def _on_user_transcript(text: str) -> None:
-            _append_transcript_turn(transcript, "user", text)
+        def _on_user_transcript(text: str, item_id: str | None = None) -> None:
+            _append_transcript_turn(transcript, "user", text, item_id=item_id)
 
         return _on_ai_transcript, _on_user_transcript, _on_hangup
+
+    @staticmethod
+    def _make_sound_cue_callback(websocket, cue: str):
+        async def _send_cue() -> None:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "sound_cue",
+                        "cue": cue,
+                        "sample_rate": SAMPLE_RATE,
+                        "audio": base64.b64encode(PCM_CUES[cue]).decode("ascii"),
+                    }
+                )
+            )
+
+        return _send_cue
 
     async def handle_local_websocket(self, websocket):
         """
@@ -1800,12 +3469,29 @@ class VoiceServer:
         Allows testing without Twilio by connecting directly from a browser
         or test client.
         """
-        await websocket.accept()
+        peer_host = _websocket_peer_host(websocket)
+        if not _is_loopback_host(peer_host):
+            logger.warning(
+                "Rejecting unauthenticated /local client %s",
+                peer_host or "unknown",
+            )
+            await websocket.close(code=1008)
+            return
 
-        caller_id = self._get_local_caller_id(websocket)
-        handoff_id = self._get_local_handoff_id(websocket)
+        await websocket.accept()
+        started_at = time.time()
+
+        probe = _is_probe_call(websocket)
+        # A probe gets a caller id of its own, so it never resumes (and thereby
+        # consumes) a real caller's recent-call record or pending follow-up.
+        caller_id = (
+            _probe_caller_id() if probe else self._get_local_caller_id(websocket)
+        )
+        # A probe must not consume a real caller's pending handoff bootstrap.
+        handoff_id = None if probe else self._get_local_handoff_id(websocket)
         realtime_client: OpenAIRealtimeClient | None = None
         tool_bridge: GptmeToolBridge | None = None
+        vision_bridge: VisionSessionBridge | None = None
         transcript: list[TranscriptTurn] = []
 
         try:
@@ -1813,7 +3499,18 @@ class VoiceServer:
                 caller_id=caller_id,
                 handoff_id=handoff_id,
             )
-            session_cfg = self._build_session_config(instructions=instructions)
+            body_adapter = self._body_adapter_for_websocket(
+                websocket, transport="local"
+            )
+            rag_for_ws = self._rag_for_websocket(websocket, transport="local")
+            if _websocket_has_vision(websocket):
+                vision_bridge = VisionSessionBridge(websocket.send_text)
+            session_cfg = self._build_session_config(
+                instructions=instructions,
+                include_body_tools=body_adapter is not None,
+                include_vision_tools=vision_bridge is not None,
+                include_rag_tools=rag_for_ws is not None,
+            )
             on_ai_transcript, on_user_transcript, _local_hangup = (
                 self._make_transcript_callbacks(
                     transcript=transcript,
@@ -1822,6 +3519,11 @@ class VoiceServer:
                     call_sid=None,
                 )
             )
+            wrap_result = None
+            if probe:
+                on_ai_transcript, on_user_transcript, wrap_result = _probe_reporting(
+                    websocket, on_ai_transcript, on_user_transcript
+                )
             realtime_client = self._make_client(
                 session_cfg,
                 on_audio=lambda audio: self._send_local_audio(websocket, audio),
@@ -1832,18 +3534,39 @@ class VoiceServer:
 
             tool_bridge = GptmeToolBridge(
                 workspace=self.workspace,
-                on_result=realtime_client.inject_message,
+                on_result=(
+                    wrap_result(realtime_client.inject_message)
+                    if wrap_result
+                    else realtime_client.inject_message
+                ),
+                on_dispatch=self._make_sound_cue_callback(websocket, "dispatch"),
+                on_timeout=self._make_sound_cue_callback(websocket, "timeout"),
+                on_activity=self._make_sound_cue_callback(websocket, "read"),
+                on_cancel=self._make_sound_cue_callback(websocket, "cancel"),
                 on_hangup=_local_hangup,
                 on_handoff=self._make_handoff_callback([caller_id], transcript),
                 transcript_provider=lambda: transcript,
+                body_adapter=body_adapter,
+                vision_bridge=vision_bridge,
+                rag=rag_for_ws,
             )
+            self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
             realtime_client.on_function_call = tool_bridge.handle_function_call
+            # A rejected session.update must end the call instead of leaving
+            # the caller with an unconfigured (or silent) provider session.
+            realtime_client.on_session_failed = _hangup_on_session_failure(
+                _local_hangup
+            )
 
             await realtime_client.connect()
 
             async for message in websocket.iter_text():
                 data = json.loads(message)
 
+                if vision_bridge is not None and await vision_bridge.handle_message(
+                    data
+                ):
+                    continue
                 if data.get("type") == "audio":
                     # Audio chunk from client (PCM 24kHz)
                     audio_b64 = data.get("audio", "")
@@ -1853,6 +3576,28 @@ class VoiceServer:
 
                 elif data.get("type") == "commit":
                     await realtime_client.commit_audio()
+
+                elif data.get("type") == "text":
+                    # Headless text turn: drive a full conversation turn
+                    # (including tool calls) without sending audio.
+                    text = data.get("text", "")
+                    if isinstance(text, str) and text.strip():
+                        try:
+                            await realtime_client.send_text_message(text)
+                        except RuntimeError as exc:
+                            logger.warning("Text turn failed: %s", exc)
+                            continue
+                        _append_transcript_turn(
+                            transcript,
+                            "user",
+                            text,
+                            allow_continuation=False,
+                        )
+                        if probe:
+                            await self._send_probe_event(
+                                websocket,
+                                {"type": "transcript", "role": "user", "text": text},
+                            )
 
         except WebSocketDisconnect:
             pass  # Normal path when _schedule_hangup closes the WebSocket
@@ -1866,127 +3611,29 @@ class VoiceServer:
         except Exception as e:
             logger.exception("Error handling local connection: %s", e)
         finally:
+            if vision_bridge is not None:
+                vision_bridge.close()
             if realtime_client:
                 await self._disconnect_realtime_client(realtime_client)
-            await self._on_call_end(
-                caller_id,
-                "local",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": self.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                },
-                tool_bridge=tool_bridge,
-            )
-
-    async def handle_browser_websocket(self, websocket):
-        """
-        Handle WebSocket connection for browser voice transport.
-
-        Accepts raw binary PCM16 audio frames at 16kHz from the browser side.
-        Control messages remain JSON text frames.
-        """
-        await websocket.accept()
-
-        caller_id = self._get_local_caller_id(websocket)
-        handoff_id = self._get_local_handoff_id(websocket)
-        realtime_client: OpenAIRealtimeClient | None = None
-        tool_bridge: GptmeToolBridge | None = None
-        transcript: list[TranscriptTurn] = []
-        audio_converter = AudioConverter()
-
-        try:
-            instructions = await self._build_session_instructions(
-                caller_id=caller_id,
-                handoff_id=handoff_id,
-            )
-            session_cfg = self._build_session_config(instructions=instructions)
-            on_ai_transcript, on_user_transcript, _browser_hangup = (
-                self._make_transcript_callbacks(
-                    transcript=transcript,
-                    websocket=websocket,
-                    source="browser",
-                    call_sid=None,
+            if probe:
+                # No `return` here: inside `finally` it would discard an error
+                # or cancellation already in flight.
+                logger.info(
+                    "Probe call ended (%d turns); no call record", len(transcript)
                 )
-            )
-            realtime_client = self._make_client(
-                session_cfg,
-                on_audio=lambda audio: self._send_browser_audio(websocket, audio),
-                on_audio_end=lambda: self._send_browser_audio_end(websocket),
-                on_ai_transcript=on_ai_transcript,
-                on_user_transcript=on_user_transcript,
-            )
-
-            tool_bridge = GptmeToolBridge(
-                workspace=self.workspace,
-                on_result=realtime_client.inject_message,
-                on_hangup=_browser_hangup,
-                on_handoff=self._make_handoff_callback([caller_id], transcript),
-                transcript_provider=lambda: transcript,
-            )
-            realtime_client.on_function_call = tool_bridge.handle_function_call
-
-            await realtime_client.connect()
-            await websocket.send_text(
-                json.dumps(
+            else:
+                await self._on_call_end(
+                    caller_id,
+                    "local",
+                    transcript,
                     {
-                        "type": "ready",
-                        "input_sample_rate": AudioConverter.BROWSER_RATE,
-                        "output_sample_rate": AudioConverter.OPENAI_RATE,
-                    }
+                        "caller_id": caller_id,
+                        "provider": self.provider,
+                        **({"handoff_id": handoff_id} if handoff_id else {}),
+                    },
+                    tool_bridge=tool_bridge,
+                    started_at=started_at,
                 )
-            )
-
-            while True:
-                message = await websocket.receive()
-                message_type = message.get("type")
-                if message_type == "websocket.disconnect":
-                    break
-
-                audio_data = message.get("bytes")
-                if isinstance(audio_data, bytes):
-                    await realtime_client.send_audio(
-                        audio_converter.browser_to_openai(audio_data)
-                    )
-                    continue
-
-                text = message.get("text")
-                if not isinstance(text, str):
-                    continue
-
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError:
-                    logger.warning(
-                        "Browser websocket: ignoring malformed JSON text frame"
-                    )
-                    continue
-                if data.get("type") == "commit":
-                    await realtime_client.commit_audio()
-
-        except WebSocketDisconnect:
-            pass
-        except RuntimeError as exc:
-            if "not connected" not in str(exc).lower():
-                raise
-            logger.debug("Browser websocket already closed before receive: %s", exc)
-        except Exception as e:
-            logger.exception("Error handling browser connection: %s", e)
-        finally:
-            if realtime_client:
-                await self._disconnect_realtime_client(realtime_client)
-            await self._on_call_end(
-                caller_id,
-                "browser",
-                transcript,
-                {
-                    "caller_id": caller_id,
-                    "provider": self.provider,
-                    **({"handoff_id": handoff_id} if handoff_id else {}),
-                },
-                tool_bridge=tool_bridge,
-            )
 
     async def _schedule_hangup(
         self,
@@ -1995,11 +3642,13 @@ class VoiceServer:
         source: str,
         reason: str | None,
         call_sid: str | None,
+        playback: TwilioPlayback | None = None,
     ) -> None:
-        """Close the call-side WebSocket after a short delay.
+        """Terminate after response generation and transport playback complete.
 
-        Runs from a background task spawned by the tool bridge. The delay lets
-        the model finish its farewell utterance before the socket drops. When
+        Runs from a background task registered by the tool bridge or transcript
+        fallback. Twilio marks acknowledge playback; local/browser clients use
+        the legacy short delay because they have no acknowledgement. When
         the socket closes, the ``handle_*_websocket`` loop exits its
         ``async for`` and falls through to the ``finally`` block, which runs
         the normal ``_on_call_end`` teardown (post-call hook, transcript
@@ -2016,11 +3665,69 @@ class VoiceServer:
             call_sid,
             reason or "<none>",
         )
+        if playback is not None:
+            try:
+                await playback.wait_until_played()
+            except asyncio.CancelledError:
+                # Caller speech cancels the hangup before the drain completes.
+                # A dropped transport cannot confirm playback, but it must not
+                # skip the authoritative kill: closing the WebSocket does not
+                # end the call at the platform level.
+                if not playback.disconnected:
+                    raise
+                logger.info(
+                    "Farewell playback unconfirmed on disconnect; "
+                    "completing call anyway: stream=%s",
+                    playback.stream_sid,
+                )
+            except Exception as exc:
+                # A transport error while draining (for example a closed
+                # WebSocket raised from ``send_text``/mark wait) must not skip
+                # the authoritative REST kill either. Swallowing it here is
+                # safe: the terminal teardown below closes the socket anyway.
+                logger.warning(
+                    "Farewell playback drain failed; completing call anyway: "
+                    "stream=%s error=%s",
+                    playback.stream_sid,
+                    exc,
+                )
+            playback.terminating = True
+        else:
+            await asyncio.sleep(_HANGUP_FAREWELL_DELAY_SECONDS)
 
-        # Fire-and-forget Twilio REST API call termination (authoritative kill).
-        # Do this BEFORE the farewell delay so the call stops accepting audio
-        # from the caller immediately — the farewell utterance was already sent
-        # by the model before it called the hangup tool.
+        # The terminal kill runs in its own task: the websocket handler cancels
+        # this task from its ``finally`` block on disconnect, and that second
+        # cancellation must not abort the REST completion.
+        termination = asyncio.ensure_future(
+            self._terminate_call(websocket, source=source, call_sid=call_sid)
+        )
+        while not termination.done():
+            try:
+                await asyncio.shield(termination)
+            except asyncio.CancelledError:
+                continue
+        if termination.exception() is not None:
+            logger.warning(
+                "Hangup termination failed for call %s: %s",
+                call_sid,
+                termination.exception(),
+            )
+
+    async def _terminate_call(
+        self, websocket, *, source: str, call_sid: str | None
+    ) -> None:
+        """Revoke grants, complete the Twilio call, and close the media stream."""
+        # Hangup is a real call end even if Twilio never sends ``stop``.
+        if "twilio" in source:
+            self._revoke_twilio_body_grants_for_call(call_sid)
+            # Revoke the stream-auth TTL bypass immediately on hangup so a captured
+            # token cannot be replayed for the 90 s idle window after the call ends.
+            if call_sid:
+                self._authenticated_stream_calls.discard(call_sid)
+                self._cancel_stream_auth_idle_discard(call_sid)
+
+        # Only now perform the authoritative kill. Generated/sent audio is not
+        # evidence that Twilio has played it to the caller.
         twilio_account_sid = _get_config_env("TWILIO_ACCOUNT_SID")
         twilio_auth_token = _get_config_env("TWILIO_AUTH_TOKEN")
         if call_sid and twilio_account_sid and twilio_auth_token and "twilio" in source:
@@ -2029,22 +3736,19 @@ class VoiceServer:
 
                 client = TwilioClient(twilio_account_sid, twilio_auth_token)
                 loop = asyncio.get_event_loop()
-                await loop.run_in_executor(
-                    None, lambda: client.calls(call_sid).update(status="completed")
+                await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None, lambda: client.calls(call_sid).update(status="completed")
+                    ),
+                    timeout=_TWILIO_REST_TIMEOUT_SECONDS,
                 )
                 logger.info("Twilio call %s terminated via REST API", call_sid)
             except Exception as exc:
                 logger.warning(
-                    "Failed to terminate Twilio call %s via REST API: %s",
+                    "Failed to terminate Twilio call %s via REST API: %r",
                     call_sid,
                     exc,
                 )
-
-        # Brief delay so any buffered farewell audio still plays.
-        try:
-            await asyncio.sleep(_HANGUP_FAREWELL_DELAY_SECONDS)
-        except asyncio.CancelledError:
-            raise
 
         # Close the WebSocket to stop the media stream.
         try:
@@ -2080,9 +3784,22 @@ class VoiceServer:
         await websocket.send_bytes(audio_data)
 
     async def _send_browser_audio_end(self, websocket):
-        """Signal to the browser transport that playback is complete."""
+        """Signal that the provider finished streaming this reply's audio.
+
+        The browser keeps playing what it has buffered; this is not a stop.
+        """
         message = {"type": "audio_end"}
         await websocket.send_text(json.dumps(message))
+
+    async def handle_browser_websocket(self, websocket):
+        """Browser call on ``/voice`` (see :mod:`.browser_call`)."""
+        await browser_call.handle_browser_websocket(self, websocket)
+
+    async def _send_probe_event(self, websocket, event: dict) -> None:
+        await browser_call.send_probe_event(websocket, event)
+
+    async def _send_browser_clear(self, websocket) -> None:
+        await browser_call.send_browser_clear(websocket)
 
     def run(self):
         """Run the server."""

@@ -2,30 +2,28 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
+import math
+import os
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 import click
-
-# fcntl is POSIX-only; on Windows we skip locking.
-try:
-    import fcntl as _fcntl
-
-    _has_fcntl = True
-except ImportError:
-    _has_fcntl = False
 
 from .discovery import (
     discover_cc_sessions,
     discover_codex_sessions,
     discover_copilot_sessions,
     discover_gptme_sessions,
+    discover_agy_sessions,
+    discover_pi_sessions,
+    extract_cc_cwd,
     extract_cc_model,
     extract_project,
     extract_session_name,
@@ -33,15 +31,38 @@ from .discovery import (
     session_date_from_path,
     session_datetime_from_path,
 )
-from .post_session import VALID_AB_GROUPS, VALID_CONTEXT_TIERS, post_session
+from . import attribution
+from .index_cli import index_commands
+from .post_session import (
+    VALID_AB_GROUPS,
+    VALID_CONTEXT_TIERS,
+    VALID_REASONING_PROFILES,
+    check_reasoning_effort,
+    post_session,
+)
 from .replay import (
     ToolResultsMode,
     render_replay,
     resolve_replay_target,
     resolve_session_record_prefix,
 )
-from .record import SessionRecord, normalize_run_type
+from .record import (
+    ANNOTATABLE_FIELDS,
+    ATTEMPT_KINDS,
+    DISPATCH_KINDS,
+    SessionRecord,
+    normalize_run_type,
+    trajectory_revision_for,
+)
+from .pi import PI_EXTRACTION_SCHEMA_VERSION, PiSessionFormatError
+from .session_rows import class_share, load_session_rows_all
 from .signals import extract_from_path
+from .trajectory_identity import TrajectoryIdentityError, validate_claude_trajectory
+from .accepted_yield import (
+    compute_accepted_yield,
+    format_accepted_yield,
+    read_outcome_files,
+)
 from .store import (
     SessionStore,
     compute_run_analytics,
@@ -52,10 +73,16 @@ from .store import (
 logger = logging.getLogger(__name__)
 
 HARNESS_CHOICES = ["gptme", "claude-code", "codex", "copilot-cli"]
+# Pi can already be recorded from an explicitly supplied native trajectory.
+# Automatic Pi discovery remains a separate retention slice.
+POST_SESSION_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
 
 # Maps usage dict keys (from extract_from_path) to SessionRecord field names.
 _USAGE_FIELD_MAP: dict[str, str] = {
     "model": "model",
+    "provider": "provider",
+    "cost": "cost_usd",
+    "stop_reason": "stop_reason",
     "total_tokens": "token_count",
     "input_tokens": "input_tokens",
     "output_tokens": "output_tokens",
@@ -68,7 +95,54 @@ _USAGE_FIELD_MAP: dict[str, str] = {
     "first_turn_bytes": "first_turn_bytes",
     "context_peak_bytes": "context_peak_bytes",
     "session_total_bytes": "session_total_bytes",
+    "reasoning_effort": "reasoning_effort",
+    "reasoning_tokens": "reasoning_tokens",
+    "served_model": "served_model",
+    "served_models": "served_models",
 }
+
+# Fields whose absence should trigger ``sync --signals`` re-extraction.
+# Missing fields that a harness never emits must not keep backfill true forever.
+_COPILOT_BACKFILL_FIELDS: tuple[str, ...] = (
+    "model",
+    "sys_prompt_bytes",
+    "first_turn_bytes",
+    "context_peak_bytes",
+    "session_total_bytes",
+)
+
+_DEFAULT_BACKFILL_FIELDS: tuple[str, ...] = (
+    "token_count",
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_tokens",
+    "cache_read_tokens",
+    "sys_prompt_tokens",
+    "context_peak_tokens",
+    "context_window",
+    "sys_prompt_bytes",
+    "first_turn_bytes",
+    "context_peak_bytes",
+    "session_total_bytes",
+)
+
+
+def _usage_backfill_fields(harness: str | None) -> tuple[str, ...]:
+    """Record fields that ``sync --signals`` should backfill for ``harness``.
+
+    Copilot trajectories never contain token-count fields — only byte metrics
+    and model name are extractable. Pi and agy use ``trajectory_revision`` as their
+    enrichment marker because several valid route/context fields can be absent;
+    missing-field checks would reparse unchanged history forever. Grok Build
+    end records carry a terminal ``stopReason`` that older records omitted.
+    """
+    if harness == "copilot-cli":
+        return _COPILOT_BACKFILL_FIELDS
+    if harness in {"pi", "agy"}:
+        return ()
+    if harness == "grok-build":
+        return (*_DEFAULT_BACKFILL_FIELDS, "stop_reason")
+    return _DEFAULT_BACKFILL_FIELDS
 
 
 def _assign_if_missing(record: SessionRecord, field: str, value: object) -> bool:
@@ -76,10 +150,16 @@ def _assign_if_missing(record: SessionRecord, field: str, value: object) -> bool
     if value is None:
         return False
     current = getattr(record, field)
+    # Zero is an observed cost, especially for local/subscription providers.
+    # It must not be treated as an empty value and replaced during a later sync.
+    if field == "cost_usd" and current is not None:
+        return False
     if isinstance(current, list):
         if current:
             return False
         if isinstance(value, list):
+            if not value:
+                return False
             setattr(record, field, value)
             return True
         return False
@@ -91,28 +171,164 @@ def _assign_if_missing(record: SessionRecord, field: str, value: object) -> bool
     return True
 
 
+def _assign_extracted_if_missing(record: SessionRecord, field: str, value: object) -> bool:
+    """Backfill an extracted value unless an operator explicitly overrode it."""
+    # Deliverables are additive evidence. ``annotate --add-deliverable`` must
+    # coexist with later source discoveries rather than freezing the list.
+    if field not in {"deliverables", "deliverable_details"} and field in record.annotated_fields:
+        return False
+    return _assign_if_missing(record, field, value)
+
+
 def _apply_extract_result_to_record(record: SessionRecord, result: dict) -> bool:
     """Backfill missing fields on an existing record from ``extract_from_path`` output."""
     changed = False
 
-    if record.outcome == "unknown":
+    if record.outcome == "unknown" and "outcome" not in record.annotated_fields:
         record.outcome = "productive" if result.get("productive") else "noop"
         changed = True
-    changed |= _assign_if_missing(
+    changed |= _assign_extracted_if_missing(
         record, "duration_seconds", int(result.get("session_duration_s") or 0)
     )
-    changed |= _assign_if_missing(record, "deliverables", result.get("deliverables", []))
-    changed |= _assign_if_missing(
+    changed |= _assign_extracted_if_missing(record, "deliverables", result.get("deliverables", []))
+    changed |= _assign_extracted_if_missing(
         record, "deliverable_details", result.get("deliverable_details", [])
     )
-    changed |= _assign_if_missing(record, "category", result.get("inferred_category"))
+    changed |= _assign_extracted_if_missing(record, "category", result.get("inferred_category"))
+    _subagent_summary = result.get("subagent_summary")
+    if isinstance(_subagent_summary, dict):
+        # A re-extraction of the same trajectory is authoritative: replace a
+        # stale summary (e.g. a resumed Pi session whose subagent counters
+        # grew) instead of backfill-missing. Only an explicit operator
+        # annotation freezes it.
+        if "subagent_summary" not in record.annotated_fields and (
+            record.subagent_summary != _subagent_summary
+        ):
+            record.subagent_summary = _subagent_summary
+            changed = True
+    _wake_summary = result.get("wake_summary")
+    if isinstance(_wake_summary, dict) and record.wake_summary != _wake_summary:
+        record.wake_summary = _wake_summary
+        changed = True
 
     usage = result.get("usage")
     if isinstance(usage, dict):
         for usage_key, record_key in _USAGE_FIELD_MAP.items():
-            changed |= _assign_if_missing(record, record_key, usage.get(usage_key))
+            changed |= _assign_extracted_if_missing(record, record_key, usage.get(usage_key))
 
     return changed
+
+
+def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bool:
+    """Monotonically refresh source-derived fields on a resumed Pi/agy session.
+
+    A file whose latest assistant turn stopped normally can be resumed later.
+    Preserve caller/manual annotations, while promoting trajectory outcomes,
+    counters, and discovered deliverables as the append-only history grows.
+    """
+    changed = _apply_extract_result_to_record(record, result)
+
+    usage = result.get("usage")
+    # Older extraction semantics coerced absent cost to 0.0. If the current
+    # extractor has no cost key, that zero has no source evidence and must not
+    # become permanent when we stamp the new extraction schema version.
+    if (
+        record.cost_usd == 0.0
+        and "cost_usd" not in record.annotated_fields
+        and (not isinstance(usage, dict) or "cost" not in usage)
+    ):
+        record.cost_usd = None
+        changed = True
+
+    if (
+        "outcome" not in record.annotated_fields
+        and result.get("productive")
+        and record.outcome in ("unknown", "noop")
+    ):
+        if record.outcome != "productive":
+            record.outcome = "productive"
+            changed = True
+
+    duration = int(result.get("session_duration_s") or 0)
+    if "duration_seconds" not in record.annotated_fields and duration > record.duration_seconds:
+        record.duration_seconds = duration
+        changed = True
+
+    for field in ("deliverables", "deliverable_details"):
+        values = result.get(field)
+        if not isinstance(values, list):
+            continue
+        current = getattr(record, field)
+        merged = list(current)
+        for value in values:
+            if value not in merged:
+                merged.append(value)
+        if merged != current:
+            setattr(record, field, merged)
+            changed = True
+
+    if not isinstance(usage, dict):
+        return changed
+
+    latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
+    for usage_key, record_key in _USAGE_FIELD_MAP.items():
+        if record_key in record.annotated_fields:
+            continue
+        value = usage.get(usage_key)
+        if value is None:
+            continue
+        current = getattr(record, record_key)
+        if record_key in latest_fields:
+            if current != value:
+                setattr(record, record_key, value)
+                changed = True
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            if current is None or value > current:
+                setattr(record, record_key, value)
+                changed = True
+
+    return changed
+
+
+def _merge_concurrent_record_updates(
+    records: list[SessionRecord],
+    latest_records: list[SessionRecord],
+    original_records: dict[str, dict[str, object]],
+) -> None:
+    """Three-way merge updates that landed after sync's initial store read.
+
+    Sync intentionally extracts outside the store lock because trajectory
+    parsing can be slow. Before rewriting, compare the final locked re-read
+    with the original snapshot: fields changed by another writer win, while
+    fields untouched on disk retain sync's extracted values.
+    """
+    latest_by_id = {record.session_id: record for record in latest_records}
+    for record in records:
+        latest = latest_by_id.get(record.session_id)
+        original = original_records.get(record.session_id)
+        if latest is None or original is None:
+            continue
+
+        latest_values = latest.to_dict()
+        original_annotations = original.get("annotated_fields")
+        if not isinstance(original_annotations, list):
+            original_annotations = []
+        concurrently_annotated = set(latest.annotated_fields) - set(original_annotations)
+        for field, latest_value in latest_values.items():
+            if field == "session_id":
+                continue
+            if original.get(field) == latest_value and field not in concurrently_annotated:
+                continue
+            if field in {"deliverables", "deliverable_details"} and isinstance(latest_value, list):
+                current_value = getattr(record, field)
+                for item in latest_value:
+                    if item not in current_value:
+                        current_value.append(item)
+                continue
+            if hasattr(record, field):
+                setattr(record, field, latest_value)
+            else:
+                record._legacy_fields[field] = latest_value
 
 
 def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
@@ -123,6 +339,11 @@ def _apply_extract_result_to_kwargs(record_kwargs: dict, result: dict) -> None:
     record_kwargs["deliverable_details"] = result.get("deliverable_details", [])
     if result.get("inferred_category"):
         record_kwargs["category"] = result["inferred_category"]
+    _subagent_summary = result.get("subagent_summary")
+    if isinstance(_subagent_summary, dict):
+        record_kwargs["subagent_summary"] = _subagent_summary
+    if isinstance(result.get("wake_summary"), dict):
+        record_kwargs["wake_summary"] = result["wake_summary"]
 
     usage = result.get("usage")
     if not isinstance(usage, dict):
@@ -154,8 +375,14 @@ def _judge_fields(
     return fields
 
 
+# Keep discovery's wider harness set separate from the post-session choices.
+# This also lets the route-metadata slice add Pi post-session support without
+# making the otherwise independent follow-up branches conflict at this block.
+DISCOVERY_HARNESS_CHOICES = [*HARNESS_CHOICES, "pi", "agy"]
+
+
 def _discover_all(
-    since_days: int = 30,
+    since_days: float = 30,
     harness_filter: str | None = None,
 ) -> list[dict]:
     """Collect discovered sessions across all harnesses, sorted chronologically.
@@ -163,14 +390,16 @@ def _discover_all(
     Returns a list of dicts with keys ``harness``, ``path``, and
     ``session_date`` (a :class:`datetime.date` or ``None``).
     Dicts for ``gptme`` and ``claude-code`` harnesses also include ``model``
-    (may be ``None`` if extraction fails); ``codex`` and ``copilot`` entries
-    do not include ``model``.  Callers should use ``.get("model")`` accordingly.
+    (may be ``None`` if extraction fails); ``codex``, ``copilot``, and ``pi``
+    entries do not include ``model``. Callers should use ``.get("model")``
+    accordingly.
     Results are sorted oldest-first across all harnesses so callers get a
     unified chronological view rather than harness-grouped output.
     Used for fallback display and the ``sync`` command.
     """
     today = date.today()
-    start = today - timedelta(days=since_days)
+    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
+    start = today - timedelta(days=math.ceil(since_days))
     discovered: list[dict] = []
 
     if harness_filter in (None, "gptme"):
@@ -223,10 +452,93 @@ def _discover_all(
                     "project": extract_project("copilot", p),
                 }
             )
+    if harness_filter in (None, "pi"):
+        for p in discover_pi_sessions(start, today):
+            try:
+                session_name = extract_session_name("pi", p)
+                project = extract_project("pi", p)
+            except PiSessionFormatError as exc:
+                logger.warning(
+                    "Skipping Pi session changed during metadata extraction %s: %s", p, exc
+                )
+                continue
+            if session_name is None:
+                logger.warning(
+                    "Skipping Pi session no longer readable during metadata extraction: %s", p
+                )
+                continue
+            discovered.append(
+                {
+                    "harness": "pi",
+                    "path": p,
+                    "session_date": session_date_from_path("pi", p),
+                    "session_name": session_name,
+                    "project": project,
+                }
+            )
+    if harness_filter in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": p,
+                    "session_date": session_date_from_path("agy", p),
+                    "session_name": extract_session_name("agy", p),
+                    "project": None,
+                }
+            )
 
     # Sort chronologically across harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
     return discovered
+
+
+def _normalize_project(project: str | Path) -> str:
+    """Absolute, user-expanded path without a trailing slash."""
+    return os.path.abspath(os.path.expanduser(str(project))).rstrip("/") or "/"
+
+
+def _project_key(project: str | Path) -> str:
+    """Lossy key matching Claude Code's project-dir naming.
+
+    Claude Code names project dirs by replacing every non-alphanumeric
+    character with ``-``, and decoding that back is lossy (``/a/b-c`` and
+    ``/a/b/c`` both decode to ``/a/b/c``). Only use this for claude-code
+    entries; other harnesses keep the exact path.
+
+    The input is encoded as given, not normalized: a decoded Claude Code
+    path like ``/home/u//repo`` (from ``/home/u/.repo``) must keep its
+    doubled separator, which ``abspath()`` would collapse, and a trailing
+    one (``/home/u/repo-`` decodes to ``/home/u/repo/``). Callers
+    normalize user-supplied paths before passing them here.
+    """
+    return re.sub(r"[^A-Za-z0-9]", "-", str(project) or "/")
+
+
+def _project_matches(entry: dict, wanted: set[str]) -> bool:
+    """Whether a discovered entry's project is one of the normalized ``wanted`` paths.
+
+    Claude Code entries are first matched on the lossy dir-name key. Since
+    sibling workspaces like ``/a/my-ws`` and ``/a/my/ws`` share that key, a
+    key match is then confirmed against the ``cwd`` recorded in the session's
+    JSONL (``entry["path"]``) when it has one consistent with the dir name.
+    Trajectories without a usable ``cwd`` fall back to the key match.
+    """
+    project = entry.get("project")
+    if not project:
+        return False
+    if entry.get("harness") != "claude-code":
+        return _normalize_project(project) in wanted
+    key = _project_key(project)
+    if key not in {_project_key(w) for w in wanted}:
+        return False
+    path = entry.get("path")
+    cwd = extract_cc_cwd(Path(path)) if path else None
+    # A cwd that doesn't encode to the dir name (e.g. the session later moved
+    # elsewhere) says nothing about which workspace the dir belongs to.
+    if cwd and _project_key(_normalize_project(cwd)) == key:
+        return _normalize_project(cwd) in wanted
+    return True
 
 
 def _count_unsynced(
@@ -249,10 +561,34 @@ def _count_unsynced(
         return 0
     if records is None:
         records = store.load_all()
-    existing_paths = {r.journal_path for r in records if r.journal_path} | {
-        r.trajectory_path for r in records if r.trajectory_path
-    }
-    return sum(1 for e in discovered if str(e["path"]) not in existing_paths)
+    existing_paths = _existing_session_paths(records)
+    return sum(
+        1 for entry in discovered if _normalize_session_path(entry["path"]) not in existing_paths
+    )
+
+
+def _normalize_session_path(path: str | Path) -> str:
+    """Return a stable absolute spelling for trajectory-path comparisons."""
+    candidate = Path(path).expanduser()
+    try:
+        return str(candidate.resolve())
+    except (OSError, RuntimeError):
+        return str(candidate.absolute())
+
+
+def _trajectory_revision(path: Path) -> str | None:
+    """Compatibility alias for :func:`trajectory_revision_for`."""
+    return trajectory_revision_for(path)
+
+
+def _existing_session_paths(records: list[SessionRecord]) -> set[str]:
+    """Return normalized legacy and current trajectory references in *records*."""
+    paths: set[str] = set()
+    for record in records:
+        for path in (record.journal_path, record.trajectory_path):
+            if path:
+                paths.add(_normalize_session_path(path))
+    return paths
 
 
 def _show_discovery_fallback(since_days: int = 30) -> None:
@@ -264,7 +600,7 @@ def _show_discovery_fallback(since_days: int = 30) -> None:
     click.echo("No session records found in store.")
     if not discovered:
         click.echo(
-            f"No sessions discovered in the last {since_days} day(s) either.\n"
+            f"No sessions discovered in the last {_fmt_since(since_days)} either.\n"
             "To record sessions, run 'gptme-sessions post-session' after each agent run."
         )
         return
@@ -274,7 +610,7 @@ def _show_discovery_fallback(since_days: int = 30) -> None:
     for e in discovered:
         counts[e["harness"]] = counts.get(e["harness"], 0) + 1
 
-    click.echo(f"Discovered {len(discovered)} session(s) in the last {since_days} day(s):\n")
+    click.echo(f"Discovered {len(discovered)} session(s) in the last {_fmt_since(since_days)}:\n")
     for harness, n in sorted(counts.items()):
         click.echo(f"  {harness:14s}  {n} session(s)")
 
@@ -284,28 +620,77 @@ def _show_discovery_fallback(since_days: int = 30) -> None:
     )
 
 
-def _parse_since(since: str | None) -> int | None:
-    """Parse a --since value like '7d', '1h', '30', or 'all' into days (None = no filter).
+# Units accepted by --since, expressed as a fraction of a day. Sub-day units are
+# preserved as fractions so timestamp filters (query/runs) get hour/minute
+# precision instead of silently rounding up to a whole day.
+_SINCE_UNIT_DAYS: dict[str, float] = {
+    "s": 1 / 86400, "sec": 1 / 86400, "secs": 1 / 86400, "second": 1 / 86400, "seconds": 1 / 86400,
+    "m": 1 / 1440, "min": 1 / 1440, "mins": 1 / 1440, "minute": 1 / 1440, "minutes": 1 / 1440,
+    "h": 1 / 24, "hr": 1 / 24, "hrs": 1 / 24, "hour": 1 / 24, "hours": 1 / 24,
+    "d": 1.0, "day": 1.0, "days": 1.0,
+    "w": 7.0, "wk": 7.0, "wks": 7.0, "week": 7.0, "weeks": 7.0,
+}  # fmt: skip
 
-    Hours are converted to days (minimum 1 day for store queries).
+_SINCE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]*)")
+
+
+def _parse_since(since: str | None) -> float | None:
+    """Parse a --since value into a number of days (float; None = no filter).
+
+    Accepts compact forms (``90s``, ``30m``, ``2h``, ``7d``, ``2w``), a bare
+    number (interpreted as days for backward compatibility — ``30`` == ``30d``),
+    natural phrases (``"2 hours ago"``, ``"30 minutes"``, ``"1 week ago"``), and
+    ``all`` (no filter). Sub-day windows are returned as fractions of a day, so
+    timestamp filters (``query``, ``runs``) get hour/minute precision rather than
+    rounding up to a whole day. The unit ``m`` means *minutes*.
     """
     if not since:
         return None
-    if since.lower() == "all":
+    s = since.strip().lower()
+    if s == "all":
         return None
-    try:
-        if since.endswith("d"):
-            return int(since[:-1])
-        if since.endswith("h"):
-            import math
 
-            return max(1, math.ceil(int(since[:-1]) / 24))
-        return int(since)
-    except ValueError:
-        raise click.BadParameter(
-            f"invalid value {since!r} (expected e.g. 1h, 7d, 30d, or 'all')",
-            param_hint="'--since'",
-        )
+    # Try direct match first
+    match = _SINCE_RE.fullmatch(s)
+    if not match and s.endswith("ago"):
+        # Try after stripping trailing "ago" (handles "2 hours ago", "1d ago")
+        stripped = s[:-3].strip()
+        match = _SINCE_RE.fullmatch(stripped)
+
+    if match:
+        value = float(match.group(1))
+        unit = match.group(2)
+        if unit == "":
+            return value  # bare number == days (back-compat)
+        if unit in _SINCE_UNIT_DAYS:
+            return value * _SINCE_UNIT_DAYS[unit]
+    raise click.BadParameter(
+        f"invalid value {since!r} (expected e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
+        param_hint="'--since'",
+    )
+
+
+def _fmt_since(since_days: float | None) -> str:
+    """Format a *since_days* value (float days) for user-facing messages.
+
+    Converts raw floats like ``0.08333`` into ``"2 hours"`` so that sub-day
+    windows display readably.
+    """
+    if since_days is None:
+        return "all time"
+
+    seconds = since_days * 86400
+    if seconds < 120:  # less than 2 minutes
+        return f"{int(round(seconds))} seconds"
+    if seconds < 3600:  # less than 1 hour → minutes
+        return f"{int(round(seconds / 60))} minutes"
+    if seconds < 86400:  # less than 1 day → hours
+        return f"{int(round(seconds / 3600))} hours"
+
+    # Days — show as integer when whole, otherwise one decimal
+    if since_days == int(since_days):
+        return f"{int(since_days)} days"
+    return f"{since_days:.1f} days"
 
 
 def _record_timestamp_sort_key(record: SessionRecord) -> tuple[int, float | str]:
@@ -408,6 +793,7 @@ _RICHNESS_FIELDS: tuple[str, ...] = (
     "context_peak_tokens",
     "harm_category",
     "span_aggregates",
+    "subagent_summary",
 )
 
 # Values that count as "empty" for richness/merge purposes.
@@ -590,7 +976,7 @@ def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
         _unsync_window = 14  # days to scan for unsynced sessions
         _default_since = 30  # default stats window
         store = SessionStore(sessions_dir=sessions_dir)
-        records = store.load_all()
+        records = store.load_all(include_archives=True)
 
         # Default to last 30 days for top-level stats
         recent = store.query(since_days=_default_since)
@@ -619,11 +1005,11 @@ def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
                 click.echo("\nTip: Run 'gptme-sessions sync' to keep the store up to date.")
 
 
-# -- Shared filter options for query/stats -----------------------------------
+# -- Shared filter options for query/stats/export ----------------------------
 
 
-def _filter_options(func):  # type: ignore[no-untyped-def,unused-ignore]
-    """Decorator adding common filter options to a command."""
+def _query_filter_options(func):  # type: ignore[no-untyped-def,unused-ignore]
+    """Decorator adding shared query filters (no output format)."""
     for option in reversed(
         [
             click.option("--model", default=None, help="Filter by model (e.g. opus, sonnet)"),
@@ -637,13 +1023,18 @@ def _filter_options(func):  # type: ignore[no-untyped-def,unused-ignore]
             click.option(
                 "--since",
                 default=None,
-                help="Filter by recency (e.g. 7d, 30d, or 'all')",
+                help="Filter by recency (e.g. 90s, 30m, 2h, 7d, 2w, '2 hours ago', or 'all')",
             ),
-            click.option("--json", "as_json", is_flag=True, help="Output as JSON"),
         ]
     ):
         func = option(func)
     return func
+
+
+def _filter_options(func):  # type: ignore[no-untyped-def,unused-ignore]
+    """Decorator adding common filter options including JSON output."""
+    func = click.option("--json", "as_json", is_flag=True, help="Output as JSON")(func)
+    return _query_filter_options(func)
 
 
 # -- query -------------------------------------------------------------------
@@ -717,6 +1108,123 @@ def query(
         click.echo(f"\n{len(records)} records")
 
 
+# -- export ------------------------------------------------------------------
+
+
+def _export_record_dict(record: SessionRecord) -> dict[str, Any]:
+    """Serialize a record for export, including the computed model alias."""
+    row = record.to_dict()
+    row["model_normalized"] = record.model_normalized
+    return row
+
+
+def _csv_cell(value: object) -> str:
+    """Render a record field as a CSV cell.
+
+    Nested lists/dicts stay JSON so a spreadsheet round-trip keeps structure.
+    ``None`` becomes empty (not the string ``"None"``).
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    # OWASP's trigger set includes these controls and full-width variants, but not space.
+    if isinstance(value, str) and value.startswith(
+        ("=", "+", "-", "@", "\t", "\r", "\n", "＝", "＋", "－", "＠")
+    ):
+        return "'" + value
+    return str(value)
+
+
+def _csv_fieldnames(rows: list[dict[str, Any]]) -> list[str]:
+    """Stable CSV header: dataclass field order + model_normalized, then extras."""
+    names = [name for name in SessionRecord.__dataclass_fields__ if not name.startswith("_")]
+    if "model" in names:
+        names.insert(names.index("model") + 1, "model_normalized")
+    else:
+        names.append("model_normalized")
+    extras = sorted({key for row in rows for key in row} - set(names))
+    return names + extras
+
+
+def _write_export(records: list[SessionRecord], fmt: str, dest: TextIO) -> None:
+    """Write session records to *dest* as JSON or CSV."""
+    rows = [_export_record_dict(record) for record in records]
+    if fmt == "json":
+        dest.write(json.dumps(rows, indent=2) + "\n")
+        return
+    if fmt == "csv":
+        fieldnames = _csv_fieldnames(rows)
+        writer = csv.DictWriter(
+            dest,
+            fieldnames=fieldnames,
+            extrasaction="ignore",
+            lineterminator="\n",
+            quoting=csv.QUOTE_ALL,
+        )
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: _csv_cell(row.get(key)) for key in fieldnames})
+        return
+    raise ValueError(f"unsupported export format: {fmt}")
+
+
+@cli.command()
+@_query_filter_options
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["json", "csv"], case_sensitive=False),
+    default="json",
+    show_default=True,
+    help="Export format",
+)
+@click.option(
+    "-o",
+    "--output",
+    type=click.File("w", encoding="utf-8"),
+    default="-",
+    help="Output path (default: stdout)",
+)
+@click.pass_context
+def export(
+    ctx: click.Context,
+    model: str | None,
+    run_type: str | None,
+    category: str | None,
+    harness: str | None,
+    outcome: str | None,
+    project: str | None,
+    since: str | None,
+    fmt: str,
+    output: TextIO,
+) -> None:
+    """Export session records as JSON or CSV.
+
+    Structured export for backups, audit trails, and data-portability requests.
+    Defaults to all records; pass --since 7d (and the shared --category /
+    --model filters) to narrow the set.
+
+    \b
+        gptme sessions export --format json --since 7d
+        gptme sessions export --format csv --category code --model opus
+        gptme sessions export --format json -o sessions.json
+    """
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    records = store.query(
+        model=model,
+        run_type=run_type,
+        category=category,
+        harness=harness,
+        outcome=outcome,
+        since_days=_parse_since(since),
+        project=project,
+    )
+    _write_export(records, fmt.lower(), output)
+
+
 # -- show --------------------------------------------------------------------
 
 
@@ -733,7 +1241,7 @@ def show(ctx: click.Context, session_id: str, as_json: bool) -> None:
         raise click.UsageError("Session ID must not be empty.")
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     try:
-        record = resolve_session_record_prefix(store.load_all(), session_id)
+        record = resolve_session_record_prefix(store.load_all(include_archives=True), session_id)
     except ValueError as exc:
         raise click.ClickException(str(exc))
 
@@ -822,23 +1330,24 @@ def stats(
         has_filters = any([model, run_type, category, harness, outcome, project, since])
         if has_filters:
             click.echo("No records match your filters.")
-        elif store.load_all():
+        elif store.load_all(include_archives=True):
             # Records exist but all fall outside the implicit 30-day window
             click.echo(
-                f"No records in the last {since_days} days. Use --since all for all-time data."
+                f"No records in the last {_fmt_since(since_days)}. Use --since all for all-time data."
             )
         else:
             _show_discovery_fallback(since_days=30)
             showed_fallback = True
     else:
         if not since:
-            click.echo(f"Last {since_days} days (use --since all for all-time):\n")
+            click.echo(f"Last {_fmt_since(since_days)} (use --since all for all-time):\n")
         format_stats(s)
     if not as_json and not showed_fallback:
         # Check for unsynced sessions regardless of whether stats matched anything —
         # hint is useful even when results exist (import may add more context).
         # Skip when _show_discovery_fallback already printed a sync recommendation.
-        hint_window = since_days if since_days else 30
+        # Discovery is day-granular; round a sub-day window up to whole days.
+        hint_window = math.ceil(since_days) if since_days else 30
         unsynced = _count_unsynced(store, since_days=hint_window)
         if unsynced > 0:
             click.echo(
@@ -851,15 +1360,32 @@ def stats(
 
 
 @cli.command()
-@click.option("--since", default="14d", help="Time window (e.g. 7d, 30d)")
+@click.option("--since", default="14d", help="Time window (e.g. 2h, 7d, 2w, or 'all')")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.option(
+    "--non-worthwhile-class",
+    "non_worthwhile",
+    multiple=True,
+    help="outcome_class value the host counts as non-worthwhile (repeatable); "
+    "adds a class-based share over monitoring-deduplicated rows",
+)
 @click.pass_context
-def runs(ctx: click.Context, since: str, as_json: bool) -> None:
+def runs(ctx: click.Context, since: str, as_json: bool, non_worthwhile: tuple[str, ...]) -> None:
     """Run analytics (duration, NOOP rate, trends)."""
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     since_days = _parse_since(since)
     records = store.query(since_days=since_days)
     analytics = compute_run_analytics(records)
+    if non_worthwhile and records:
+        ids = {r.session_id for r in records}
+        # query() defaults to include_archives=True, so read the rotated archives
+        # too (oldest first) or the class share would silently cover only the
+        # unrotated tail while the header counts the whole window. Filter to the
+        # window before pair collapsing: a worker inside the window whose
+        # controller started earlier would otherwise be dropped here and its
+        # kept controller filtered out, silently omitting the session.
+        rows = load_session_rows_all([*store.archive_paths(), store.path], session_ids=ids)
+        analytics["class_share"] = class_share(rows, non_worthwhile)
     if as_json:
         click.echo(json.dumps(analytics, indent=2))
     elif analytics.get("total", 0) == 0:
@@ -867,11 +1393,236 @@ def runs(ctx: click.Context, since: str, as_json: bool) -> None:
         # fallback when the store itself is empty, not when the time window
         # simply has no runs.
         if store.query():
-            click.echo(f"No runs found in the last {since_days or 14} day(s).")
+            click.echo(f"No runs found in the last {_fmt_since(since_days or 14)}.")
         else:
-            _show_discovery_fallback(since_days=since_days or 14)
+            _show_discovery_fallback(since_days=math.ceil(since_days or 14))
     else:
         format_run_analytics(analytics)
+
+
+# -- yield -------------------------------------------------------------------
+
+
+@cli.command("yield")
+@click.option("--since", default="7d", help="Time window (e.g. 2h, 7d, 2w, or 'all')")
+@click.option(
+    "--outcomes",
+    "outcome_files",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help=(
+        'JSONL of {"item": KEY, "outcome": LABEL} rows from the host (repeatable; '
+        "last row per item wins). Items with no row are pending."
+    ),
+)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.pass_context
+def yield_(ctx: click.Context, since: str, outcome_files: tuple[Path, ...], as_json: bool) -> None:
+    """Accepted-outcome yield per dispatch source.
+
+    Items are task:<id> / pr:<owner/repo#n> keys taken from each session's
+    dispatch_cause or PR deliverables. Outcome labels: accepted, durable,
+    zero, harmful, closed (decided), unverified, pending.
+    """
+    try:
+        outcomes = read_outcome_files(outcome_files)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    since_days = _parse_since(since)
+    report = compute_accepted_yield(store.query(since_days=since_days), outcomes)
+    window = "all time" if since_days is None else f"last {_fmt_since(since_days)}"
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+    elif not report:
+        click.echo(f"No sessions found ({window}).")
+    else:
+        click.echo(format_accepted_yield(report, window))
+
+
+# -- threads -----------------------------------------------------------------
+
+
+def _thread_forest(
+    ctx: click.Context,
+    since: str,
+    agent: str,
+    journal_root: Path | None,
+    no_journals: bool,
+    min_weight: float,
+    coherence: float,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    from .thread_inputs import build_forest, from_records, read_journal_text
+
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    records = store.query(since_days=_parse_since(since))
+    nodes = from_records(
+        records,
+        agent=agent,
+        journal_root=journal_root,
+        read_journal=None if no_journals else read_journal_text,
+    )
+    return build_forest(nodes, min_weight=min_weight, coherence=coherence)
+
+
+def _thread_options(func):  # type: ignore[no-untyped-def,unused-ignore]
+    for option in reversed(
+        [
+            click.option("--since", default="14d", help="Time window (e.g. 2h, 7d, 2w, or 'all')"),
+            click.option(
+                "--agent", default="self", help="Agent id to assign these records (default: self)"
+            ),
+            click.option(
+                "--journal-root",
+                type=click.Path(path_type=Path, file_okay=False),  # type: ignore[type-var]
+                default=None,
+                help="Base for relative journal paths (default: each record's project dir)",
+            ),
+            click.option(
+                "--no-journals", is_flag=True, help="Skip journal digests (record fields only)"
+            ),
+            click.option(
+                "--min-weight",
+                type=float,
+                default=0.5,
+                show_default=True,
+                help="Weakest link kept as a predecessor",
+            ),
+            click.option(
+                "--coherence",
+                type=click.FloatRange(0, 1),
+                default=1.0,
+                show_default=True,
+                help="Topic-coherence penalty for off-topic parent/mention/commit/chain links",
+            ),
+            click.option("--json", "as_json", is_flag=True, help="Output as JSON"),
+        ]
+    ):
+        func = option(func)
+    return func
+
+
+def _fmt_ts(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def _fmt_link(row: dict[str, Any]) -> str:
+    if row["predecessor"] is None:
+        return "(root)"
+    key = f" {row['key']}" if row.get("key") else ""
+    return f"<- {str(row['predecessor'])[:8]} {row['kind']} {row['weight']:.2f}{key}"
+
+
+@cli.command()
+@_thread_options
+@click.pass_context
+def threads(
+    ctx: click.Context,
+    since: str,
+    agent: str,
+    journal_root: Path | None,
+    no_journals: bool,
+    min_weight: float,
+    coherence: float,
+    as_json: bool,
+) -> None:
+    """Thread sessions: each session's best predecessor and its thread.
+
+    Mines evidence links between sessions (parent ids, journal mentions, cited
+    commits, shared tasks/PRs) and keeps each session's single strongest link to
+    an earlier one. Each resulting tree is a thread of work.
+    """
+    rows, summary = _thread_forest(
+        ctx, since, agent, journal_root, no_journals, min_weight, coherence
+    )
+    if as_json:
+        click.echo(json.dumps({"sessions": rows, "stats": summary}, indent=2))
+        return
+    for row in rows:
+        title = f"  {row['title']}" if row.get("title") else ""
+        text = (
+            f"{_fmt_ts(row['start'])}  {str(row['id'])[:8]}  "
+            f"thread={str(row['thread'])[:8]}  {_fmt_link(row)}{title}"
+        )
+        # Record fields and journal titles are untrusted terminal content.
+        click.echo(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", text))
+    pct = 100 * summary["linked"] / summary["sessions"] if summary["sessions"] else 0.0
+    click.echo(
+        f"\n{summary['sessions']} sessions, {summary['linked']} linked ({pct:.0f}%), "
+        f"{summary['threads']} threads"
+    )
+
+
+@cli.command()
+@click.argument("session_id")
+@_thread_options
+@click.pass_context
+def thread(
+    ctx: click.Context,
+    session_id: str,
+    since: str,
+    agent: str,
+    journal_root: Path | None,
+    no_journals: bool,
+    min_weight: float,
+    coherence: float,
+    as_json: bool,
+) -> None:
+    """Show one session's ancestry and descendants (id or unique prefix)."""
+    rows, _ = _thread_forest(ctx, since, agent, journal_root, no_journals, min_weight, coherence)
+    by_id = {str(r["id"]): r for r in rows}
+    matches = [k for k in by_id if k == session_id] or [
+        k for k in by_id if k.startswith(session_id)
+    ]
+    if len(matches) != 1:
+        problem = "not found" if not matches else f"ambiguous ({len(matches)} matches)"
+        raise click.ClickException(f"session {session_id!r} {problem} in --since {since}")
+    target = by_id[matches[0]]
+
+    ancestry: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = target
+    while cur is not None:
+        ancestry.append(cur)
+        pid = cur["predecessor"]
+        cur = by_id.get(str(pid)) if pid is not None else None
+    ancestry.reverse()
+
+    children: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        if r["predecessor"] is not None:
+            children.setdefault(str(r["predecessor"]), []).append(r)
+    descendants: list[tuple[int, dict[str, Any]]] = []
+    stack = [(1, c) for c in reversed(children.get(str(target["id"]), []))]
+    while stack:
+        depth, r = stack.pop()
+        descendants.append((depth, r))
+        stack.extend((depth + 1, c) for c in reversed(children.get(str(r["id"]), [])))
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "session": target,
+                    "ancestry": ancestry[:-1],
+                    "descendants": [dict(r, depth=d) for d, r in descendants],
+                },
+                indent=2,
+            )
+        )
+        return
+
+    def line(r: dict[str, Any], indent: int) -> str:
+        mark = "*" if r is target else " "
+        title = f"  {r['title']}" if r.get("title") else ""
+        return (
+            f"{mark} {'  ' * indent}{_fmt_ts(r['start'])}  {str(r['id'])[:8]}  "
+            f"{_fmt_link(r)}{title}"
+        )
+
+    for r in ancestry:
+        click.echo(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", line(r, 0)))
+    for depth, r in descendants:
+        click.echo(re.sub(r"[\x00-\x1f\x7f-\x9f]", "", line(r, depth)))
 
 
 # -- append ------------------------------------------------------------------
@@ -938,7 +1689,7 @@ def append(
 @click.option(
     "--outcome",
     default=None,
-    type=click.Choice(["productive", "noop", "failed", "unknown"]),
+    type=click.Choice(["productive", "noop", "failed", "unknown", "violated_policy"]),
     help="Override outcome",
 )
 @click.option(
@@ -967,6 +1718,16 @@ def append(
     default=None,
     help="Override recommended category (from Thompson sampling / CASCADE)",
 )
+@click.option(
+    "--subagent-summary",
+    default=None,
+    help=(
+        "Override subagent summary fields as a JSON object merged into the "
+        "extracted summary (e.g. '{\"subagents_total\": 3}' corrects just "
+        "that counter). Annotated summaries are frozen against re-extraction "
+        "on sync/regrade."
+    ),
+)
 @click.option("--add-deliverable", multiple=True, help="Add deliverable(s) to existing list")
 @click.option(
     "--json", "as_json", is_flag=True, help="Output updated record as JSON after applying changes"
@@ -986,6 +1747,7 @@ def annotate(
     trigger: str | None,
     token_count: int | None,
     recommended_category: str | None,
+    subagent_summary: str | None,
     add_deliverable: tuple[str, ...],
     as_json: bool,
 ) -> None:
@@ -1018,6 +1780,7 @@ def annotate(
         and trigger is None
         and token_count is None
         and recommended_category is None
+        and subagent_summary is None
         and not add_deliverable
     )
     if nothing_supplied:
@@ -1029,81 +1792,97 @@ def annotate(
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     store.sessions_dir.mkdir(parents=True, exist_ok=True)
 
-    # Hold an exclusive lock to serialise concurrent annotate calls during the
-    # load → mutate → rewrite cycle (prevents annotate-vs-annotate clobber).
-    # Note: sync/post-session use store.append(), which does not acquire this
-    # lock. Fully protecting against annotate+sync races would require locking
-    # inside SessionStore itself — that is a future improvement.
+    # Hold the store's exclusive lock across the whole load → mutate → rewrite
+    # cycle so a concurrent writer cannot land between the load and the
+    # rewrite and have its update clobbered by our stale in-memory copy.
+    # SessionStore.lock() is reentrant, so the rewrite() below nests safely.
+    with store.lock():
+        records = store.load_all()
 
-    # The lock file is a permanent sentinel — never deleted. This ensures all
-    # concurrent annotate calls operate on the same inode, so the flock queue
-    # works correctly. Deleting the file would allow a newly arriving process
-    # to acquire LOCK_EX on a fresh inode while a blocked waiter holds
-    # LOCK_EX on the old inode, breaking mutual exclusion.
-    lock_path = store.path.with_name(store.path.name + ".lock")
-    with open(lock_path, "a", encoding="utf-8") as lock_file:
-        if _has_fcntl:
-            _fcntl.flock(lock_file, _fcntl.LOCK_EX)
-        try:
-            records = store.load_all()
+        if not records:
+            raise click.ClickException("No session records found in store.")
 
-            if not records:
-                raise click.ClickException("No session records found in store.")
+        # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
+        matches = [r for r in records if r.session_id.startswith(session_id)]
+        if not matches:
+            raise click.ClickException(
+                f"No session found with ID prefix {session_id!r}. "
+                "Run 'gptme-sessions query' to list available session IDs."
+            )
+        if len(matches) > 1:
+            ids = ", ".join(r.session_id for r in matches)
+            raise click.ClickException(
+                f"Ambiguous prefix {session_id!r} matches {len(matches)} sessions: {ids}"
+            )
 
-            # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
-            matches = [r for r in records if r.session_id.startswith(session_id)]
-            if not matches:
-                raise click.ClickException(
-                    f"No session found with ID prefix {session_id!r}. "
-                    "Run 'gptme-sessions query' to list available session IDs."
+        record = matches[0]
+
+        def set_annotated(field: str, value: object) -> None:
+            """Apply an explicit override and retain its operator provenance."""
+            if field not in ANNOTATABLE_FIELDS:
+                raise ValueError(f"unsupported annotation field: {field}")
+            setattr(record, field, value)
+            if field not in record.annotated_fields:
+                record.annotated_fields.append(field)
+
+        # Apply only the fields that were explicitly provided
+        if model is not None:
+            set_annotated("model", model)
+        if harness is not None:
+            set_annotated("harness", harness)
+        if run_type is not None:
+            set_annotated("run_type", normalize_run_type(run_type))
+        if category is not None:
+            set_annotated("category", category)
+        if outcome is not None:
+            set_annotated("outcome", outcome)
+        if duration is not None:
+            set_annotated("duration_seconds", duration)
+        if journal_path is not None:
+            set_annotated("journal_path", journal_path)
+        if selector_mode is not None:
+            set_annotated("selector_mode", selector_mode)
+        if trigger is not None:
+            set_annotated("trigger", trigger)
+        if token_count is not None:
+            set_annotated("token_count", token_count)
+        if recommended_category is not None:
+            set_annotated("recommended_category", recommended_category)
+        if subagent_summary is not None:
+
+            def _reject_constant(name: str) -> None:
+                raise ValueError(f"non-finite JSON constant {name!r} is not allowed")
+
+            try:
+                parsed_summary = json.loads(subagent_summary, parse_constant=_reject_constant)
+            except ValueError as e:
+                raise click.BadParameter(
+                    f"--subagent-summary must be a valid JSON object: {e}",
+                    param_hint="--subagent-summary",
+                ) from e
+            if not isinstance(parsed_summary, dict):
+                raise click.BadParameter(
+                    "--subagent-summary must be a JSON object (e.g. '{\"subagents_total\": 3}')",
+                    param_hint="--subagent-summary",
                 )
-            if len(matches) > 1:
-                ids = ", ".join(r.session_id for r in matches)
-                raise click.ClickException(
-                    f"Ambiguous prefix {session_id!r} matches {len(matches)} sessions: {ids}"
-                )
+            # Merge into the extracted summary so a partial correction does
+            # not silently drop the other extracted counters.
+            merged_summary: dict[str, Any] = dict(record.subagent_summary or {})
+            merged_summary.update(parsed_summary)
+            set_annotated("subagent_summary", merged_summary)
+        if add_deliverable:
+            existing = list(record.deliverables or [])
+            for d in add_deliverable:
+                if d not in existing:
+                    existing.append(d)
+            record.deliverables = existing
 
-            record = matches[0]
+        store.rewrite(records)
 
-            # Apply only the fields that were explicitly provided
-            if model is not None:
-                record.model = model
-            if harness is not None:
-                record.harness = harness
-            if run_type is not None:
-                record.run_type = normalize_run_type(run_type)
-            if category is not None:
-                record.category = category
-            if outcome is not None:
-                record.outcome = outcome
-            if duration is not None:
-                record.duration_seconds = duration
-            if journal_path is not None:
-                record.journal_path = journal_path
-            if selector_mode is not None:
-                record.selector_mode = selector_mode
-            if trigger is not None:
-                record.trigger = trigger
-            if token_count is not None:
-                record.token_count = token_count
-            if recommended_category is not None:
-                record.recommended_category = recommended_category
-            if add_deliverable:
-                existing = list(record.deliverables or [])
-                for d in add_deliverable:
-                    if d not in existing:
-                        existing.append(d)
-                record.deliverables = existing
-
-            store.rewrite(records)
-
-            if as_json:
-                click.echo(json.dumps(record.to_dict(), indent=2, default=str))
-            else:
-                click.echo(f"Updated session {record.session_id}.")
-        finally:
-            if _has_fcntl:
-                _fcntl.flock(lock_file, _fcntl.LOCK_UN)
+    if as_json:
+        click.echo(json.dumps(record.to_dict(), indent=2, default=str))
+    else:
+        click.echo(f"Updated session {record.session_id}.")
 
 
 # -- auto-tag ----------------------------------------------------------------
@@ -1355,7 +2134,7 @@ def dedup(
 @cli.command()
 @click.option(
     "--harness",
-    type=click.Choice(HARNESS_CHOICES),
+    type=click.Choice(DISCOVERY_HARNESS_CHOICES),
     default=None,
     help="Limit to a specific harness (default: all)",
 )
@@ -1374,7 +2153,7 @@ def discover(
     unsynced: bool,
     as_json: bool,
 ) -> None:
-    """Discover trajectory files from gptme, Claude Code, Codex, and Copilot harnesses.
+    """Discover trajectories from gptme, Claude Code, Codex, Copilot, and Pi.
 
     Shows a sync-status indicator for each session:
     [S] already imported into the store, [ ] not yet synced.
@@ -1382,7 +2161,8 @@ def discover(
     """
     since_days = _parse_since(since) or 7
     today = date.today()
-    start = today - timedelta(days=since_days)
+    # Discovery scans whole-day session dirs; round sub-day windows up to a day.
+    start = today - timedelta(days=math.ceil(since_days))
 
     discovered: list[dict] = []
 
@@ -1428,6 +2208,26 @@ def discover(
                 }
             )
 
+    if harness in (None, "pi"):
+        for p in discover_pi_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "pi",
+                    "path": str(p),
+                    "session_date": session_date_from_path("pi", p),
+                }
+            )
+
+    if harness in (None, "agy"):
+        for p in discover_agy_sessions(start, today):
+            discovered.append(
+                {
+                    "harness": "agy",
+                    "path": str(p),
+                    "session_date": session_date_from_path("agy", p),
+                }
+            )
+
     # Sort chronologically across all harnesses; entries without a date sort last.
     discovered.sort(key=lambda e: e.get("session_date") or date.max)
 
@@ -1435,9 +2235,9 @@ def discover(
     # Normalize paths so symlinks/relative paths don't cause false mismatches.
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     records = store.load_all()
-    existing_paths = {str(Path(r.journal_path).resolve()) for r in records if r.journal_path}
+    existing_paths = _existing_session_paths(records)
     for entry in discovered:
-        entry["synced"] = str(Path(entry["path"]).resolve()) in existing_paths
+        entry["synced"] = _normalize_session_path(entry["path"]) in existing_paths
 
     total_discovered = len(discovered)
 
@@ -1476,10 +2276,10 @@ def discover(
         if not discovered:
             if unsynced and total_discovered > 0:
                 click.echo(
-                    f"All {total_discovered} session(s) in the last {since_days} day(s) are already synced."
+                    f"All {total_discovered} session(s) in the last {_fmt_since(since_days)} are already synced."
                 )
             else:
-                click.echo(f"No sessions found in the last {since_days} day(s).")
+                click.echo(f"No sessions found in the last {_fmt_since(since_days)}.")
             return
         harness_width = max(len(e["harness"]) for e in discovered)
         for entry in discovered:
@@ -1542,7 +2342,8 @@ def discover(
     default=None,
     help="Judge model ID. Anthropic IDs (claude-*, anthropic/*) use the anthropic SDK; "
     "other provider-prefixed IDs (openrouter/..., openai-subscription/..., lmstudio/...) "
-    "route via gptme.llm.reply.",
+    "route via gptme.llm.reply. Default: GPTME_SESSIONS_JUDGE_MODEL environment override "
+    "or claude-haiku-4-5-20251001.",
 )
 def signals(
     path: Path,
@@ -1607,10 +2408,10 @@ def signals(
         if u:
             if u.get("total_tokens", 0) > 0:
                 click.echo(
-                    f"input={u['input_tokens']} "
-                    f"output={u['output_tokens']} "
-                    f"cache_read={u['cache_read_tokens']} "
-                    f"cache_create={u['cache_creation_tokens']} "
+                    f"input={u.get('input_tokens', 0)} "
+                    f"output={u.get('output_tokens', 0)} "
+                    f"cache_read={u.get('cache_read_tokens', 0)} "
+                    f"cache_create={u.get('cache_creation_tokens', 0)} "
                     f"total={u['total_tokens']}"
                 )
             elif u.get("rate_limit_primary_pct") is not None:
@@ -1643,7 +2444,9 @@ def signals(
     click.echo(f"File writes: {write_str}")
     click.echo(f"Errors: {result['error_count']}")
     click.echo(f"Retries: {result['retry_count']}")
-    click.echo(f"Duration: {result['session_duration_s']}s")
+    duration_s = result.get("session_duration_s")
+    # None means the trajectory carries too few timestamps to measure (agy, grok).
+    click.echo(f"Duration: {duration_s}s" if duration_s is not None else "Duration: unknown")
     click.echo(f"Productive: {result['productive']}")
     click.echo(f"Grade: {result['grade']:.4f}")
     if result.get("usage"):
@@ -1651,9 +2454,9 @@ def signals(
         if "total_tokens" in u:
             click.echo(
                 f"Tokens: {u['total_tokens']:,} total "
-                f"(in={u['input_tokens']:,} out={u['output_tokens']:,} "
-                f"cache_create={u['cache_creation_tokens']:,} "
-                f"cache_read={u['cache_read_tokens']:,})"
+                f"(in={u.get('input_tokens', 0):,} out={u.get('output_tokens', 0):,} "
+                f"cache_create={u.get('cache_creation_tokens', 0):,} "
+                f"cache_read={u.get('cache_read_tokens', 0):,})"
             )
         elif u.get("rate_limit_primary_pct") is not None:
             primary = u["rate_limit_primary_pct"]
@@ -1731,6 +2534,8 @@ def transcript(path: Path, as_json: bool, messages_only: bool) -> None:
         click.echo(f"Started at:   {t.started_at}")
     if t.last_activity:
         click.echo(f"Last activity: {t.last_activity}")
+    if t.file_modified_at:
+        click.echo(f"File modified: {t.file_modified_at} (no message timestamps)")
     click.echo(f"Messages:     {len(t.messages)}")
     click.echo(f"Capabilities: {', '.join(t.capabilities) or 'none'}")
     click.echo(f"Schema:       v{t.schema_version}")
@@ -1791,12 +2596,14 @@ def replay(
     """
     try:
         transcript = resolve_replay_target(target, sessions_dir=ctx.obj["sessions_dir"])
+    except UnicodeDecodeError:
+        # Must precede ValueError: UnicodeDecodeError is a subclass. Preserve
+        # the path-naming message the signals/transcript commands give.
+        raise click.ClickException(f"{target} contains non-UTF-8 content")
     except (FileNotFoundError, ValueError) as exc:
         raise click.ClickException(str(exc))
     except PermissionError:
         raise click.ClickException(f"cannot read {target}: permission denied")
-    except UnicodeDecodeError:
-        raise click.ClickException(f"{target} contains non-UTF-8 content")
 
     tool_results_mode = cast(ToolResultsMode, tool_results)
     click.echo(
@@ -1817,7 +2624,7 @@ def replay(
 @cli.command()
 @click.option(
     "--harness",
-    type=click.Choice(HARNESS_CHOICES),
+    type=click.Choice(DISCOVERY_HARNESS_CHOICES),
     default=None,
     help="Limit to a specific harness (default: all)",
 )
@@ -1830,6 +2637,17 @@ def replay(
 )
 @click.option("--dry-run", is_flag=True, help="Show what would be imported without writing")
 @click.option(
+    "--project",
+    "projects",
+    multiple=True,
+    help=(
+        "Only import sessions whose project is this path (repeatable). Without it, "
+        "sync imports sessions from every project, including headless calls run "
+        "from other directories. With --fix-timestamps, only fixes records whose "
+        "stored project matches."
+    ),
+)
+@click.option(
     "--fix-timestamps",
     is_flag=True,
     help="Backfill correct timestamps for existing records from their trajectory paths",
@@ -1841,13 +2659,15 @@ def sync(
     since: str,
     with_signals: bool,
     dry_run: bool,
+    projects: tuple[str, ...],
     fix_timestamps: bool,
 ) -> None:
     """Discover trajectory files and import them into the session store.
 
-    Scans known trajectory directories for gptme, Claude Code, Codex, and
-    Copilot sessions and appends a :class:`~gptme_sessions.record.SessionRecord`
-    for each one not already in the store.
+    Scans known trajectory directories for gptme, Claude Code, Codex, Copilot,
+    and Pi sessions and appends a
+    :class:`~gptme_sessions.record.SessionRecord` for each one not already in
+    the store.
 
     Use ``--signals`` to extract productivity signals (outcome, duration,
     deliverables) from each trajectory.  This is slower but produces richer
@@ -1856,6 +2676,10 @@ def sync(
     Re-running ``sync`` is safe: sessions already in the store (matched by
     trajectory path) are skipped.  With ``--signals``, existing records that
     have ``outcome=unknown`` (no signals yet) will be updated in-place.
+
+    Source trajectories are never copied, moved, rewritten, or deleted. Pi
+    native sessions are historical artifacts; retain or back up the source
+    tree so the stored ``trajectory_path`` remains readable.
     """
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
 
@@ -1866,8 +2690,25 @@ def sync(
         if not existing_records:
             click.echo("No records in store to fix.")
             return
+        # --project scopes which records get fixed by their stored project;
+        # the store is still rewritten as a whole.
+        candidates = existing_records
+        if projects:
+            wanted = {_normalize_project(p) for p in projects}
+            candidates = [
+                rec
+                for rec in existing_records
+                if _project_matches(
+                    {
+                        "harness": rec.harness,
+                        "project": rec.project,
+                        "path": rec.trajectory_path,
+                    },
+                    wanted,
+                )
+            ]
         fixed = 0
-        for rec in existing_records:
+        for rec in candidates:
             if not rec.trajectory_path:
                 continue
             h = rec.harness or "unknown"
@@ -1905,55 +2746,89 @@ def sync(
                 fixed += 1
         if not dry_run and fixed:
             store.rewrite(existing_records)
+        scope = " matching --project" if projects else ""
         click.echo(
             f"{'Would fix' if dry_run else 'Fixed'} {fixed} timestamp(s) "
-            f"out of {len(existing_records)} record(s)."
+            f"out of {len(candidates)} record(s){scope}."
         )
         return
 
     since_days = _parse_since(since)  # None means "all time"
     since_days_effective = since_days if since_days is not None else 36500  # ~100 years
     discovered = _discover_all(since_days=since_days_effective, harness_filter=harness)
+    if projects:
+        wanted = {_normalize_project(p) for p in projects}
+        discovered = [e for e in discovered if _project_matches(e, wanted)]
 
     if not discovered:
-        window_desc = (
-            f"last {since_days_effective} day(s)" if since_days is not None else "all time"
-        )
+        window_desc = f"last {_fmt_since(since_days)}"
         click.echo(f"No sessions found in the {window_desc}.")
         return
 
     # Build lookup structures for deduplication and in-place updates.
     existing_records = store.load_all()
-    existing_by_path = {r.trajectory_path: r for r in existing_records if r.trajectory_path}
+    original_records = {record.session_id: record.to_dict() for record in existing_records}
+    existing_by_path: dict[str, SessionRecord] = {}
+    for record in existing_records:
+        # ``journal_path`` held trajectories in records written before the
+        # dedicated trajectory_path field existed. Keep both source keys for
+        # backward-compatible deduplication, but compare canonical spellings so
+        # relative paths and symlink aliases cannot import the same session twice.
+        for stored_path in (record.journal_path, record.trajectory_path):
+            if stored_path:
+                existing_by_path[_normalize_session_path(stored_path)] = record
 
     new_records: list[SessionRecord] = []
     updated_paths: set[str] = set()
     imported = 0
     updated = 0
     skipped = 0
+    duplicates = 0
+    signal_failures = 0
 
     # Warn when a large number of new sessions would be imported.
     # This catches accidental wide-window syncs (e.g. --since 90d) that inflate stats.
-    new_count_estimate = sum(1 for e in discovered if str(e["path"]) not in existing_by_path)
+    discovered_paths = {_normalize_session_path(entry["path"]) for entry in discovered}
+    new_count_estimate = len(discovered_paths - existing_by_path.keys())
     if not dry_run and new_count_estimate > 100:
-        window_warn = f"{since_days}d" if since_days is not None else "all time"
+        window_warn = _fmt_since(since_days)
         click.echo(
             f"Warning: {new_count_estimate} new session(s) would be imported "
             f"(window: {window_warn}). Use --dry-run to preview. Proceeding...",
             err=True,
         )
 
+    seen_discovered_paths: set[str] = set()
     for entry in discovered:
-        path_str = str(entry["path"])
-        traj_path = entry["path"]
+        path_str = _normalize_session_path(entry["path"])
+        traj_path = Path(path_str)
+
+        # Discovery normally canonicalizes aliases, but retain this import-side
+        # guard for alternative discovery providers and files that race through
+        # different spellings within one batch.
+        if path_str in seen_discovered_paths:
+            duplicates += 1
+            continue
+        seen_discovered_paths.add(path_str)
 
         if path_str in existing_by_path:
             existing = existing_by_path[path_str]
+            if existing.harness == "claude-code" and traj_path.is_file():
+                try:
+                    validate_claude_trajectory(traj_path, existing.cc_session_uuid)
+                except TrajectoryIdentityError as exc:
+                    click.echo(f"  skipping {existing.session_id}: {exc}", err=True)
+                    continue
             needs_update = False
+            signal_extraction_failed = False
 
             # Update model if it was previously unknown and we now know it.
             entry_model = entry.get("model")
-            if entry_model and (not existing.model or existing.model == "unknown"):
+            if (
+                entry_model
+                and "model" not in existing.annotated_fields
+                and (not existing.model or existing.model == "unknown")
+            ):
                 existing.model = entry_model
                 needs_update = True
 
@@ -1965,52 +2840,77 @@ def sync(
                 existing.project = entry["project"]
                 needs_update = True
 
-            # Copilot trajectories never contain token-count fields — only byte
-            # metrics and model name are extractable. Checking token fields for
-            # copilot-cli sessions would keep usage_backfill_needed=True forever.
-            if existing.harness == "copilot-cli":
-                _backfill_fields: tuple[str, ...] = (
-                    "model",
-                    "sys_prompt_bytes",
-                    "first_turn_bytes",
-                    "context_peak_bytes",
-                    "session_total_bytes",
-                )
-            else:
-                _backfill_fields = (
-                    "token_count",
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_creation_tokens",
-                    "cache_read_tokens",
-                    "sys_prompt_tokens",
-                    "context_peak_tokens",
-                    "context_window",
-                    "sys_prompt_bytes",
-                    "first_turn_bytes",
-                    "context_peak_bytes",
-                    "session_total_bytes",
-                )
             usage_backfill_needed = any(
-                getattr(existing, field) is None for field in _backfill_fields
+                getattr(existing, field) is None
+                for field in _usage_backfill_fields(existing.harness)
+            )
+            # Pre-wake_summary CC records have a known outcome and full usage, so
+            # no other trigger would ever re-extract them.
+            wake_backfill_needed = (
+                existing.harness == "claude-code" and existing.wake_summary is None
+            )
+            source_revision = _trajectory_revision(traj_path) if traj_path.is_file() else None
+            # Cheap backfill for non-resumable harnesses: stamp revision once
+            # the source file is still readable. Pi and agy keep
+            # revision as an extract-success marker so a failed extract can
+            # retry instead of looking "up to date".
+            if (
+                existing.harness not in {"pi", "agy"}
+                and source_revision is not None
+                and existing.trajectory_revision is None
+                and "trajectory_revision" not in existing.annotated_fields
+            ):
+                existing.trajectory_revision = source_revision
+                needs_update = True
+            resumable_source_changed = (
+                existing.harness in {"pi", "agy"}
+                and source_revision is not None
+                and (
+                    source_revision != existing.trajectory_revision
+                    or (
+                        existing.harness == "pi"
+                        and existing.trajectory_extract_version != PI_EXTRACTION_SCHEMA_VERSION
+                    )
+                )
             )
 
             if (
                 with_signals
                 and traj_path.is_file()
-                and (existing.outcome == "unknown" or usage_backfill_needed)
+                and (
+                    existing.outcome == "unknown"
+                    or usage_backfill_needed
+                    or wake_backfill_needed
+                    or resumable_source_changed
+                )
             ):
                 if not dry_run:
                     try:
                         result = extract_from_path(traj_path)
-                        needs_update |= _apply_extract_result_to_record(existing, result)
+                        if existing.harness in {"pi", "agy"}:
+                            needs_update |= _refresh_resumable_extract_result(existing, result)
+                            # Persist the revision captured before extraction.
+                            # If the source appends concurrently, the next sync sees a
+                            # different revision and re-extracts the unseen tail.
+                            if existing.trajectory_revision != source_revision:
+                                existing.trajectory_revision = source_revision
+                                needs_update = True
+                            if (
+                                existing.harness == "pi"
+                                and existing.trajectory_extract_version
+                                != PI_EXTRACTION_SCHEMA_VERSION
+                            ):
+                                existing.trajectory_extract_version = PI_EXTRACTION_SCHEMA_VERSION
+                                needs_update = True
+                        else:
+                            needs_update |= _apply_extract_result_to_record(existing, result)
                     except Exception as exc:
+                        signal_failures += 1
+                        signal_extraction_failed = True
                         click.echo(
                             f"  warning: signals extraction failed for {path_str}: {exc}",
                             err=True,
                         )
-                        if not needs_update:  # don't double-count if model was already updated
-                            skipped += 1
                 else:
                     needs_update = True  # mark for dry-run reporting
             elif (
@@ -2022,10 +2922,6 @@ def sync(
                     f"  warning: trajectory not found, cannot backfill signals for {path_str}",
                     err=True,
                 )
-                if not needs_update:
-                    skipped += 1
-            elif not needs_update:
-                skipped += 1
 
             if needs_update:
                 if dry_run:
@@ -2034,6 +2930,8 @@ def sync(
                 else:
                     updated_paths.add(path_str)
                     updated += 1
+            elif not signal_extraction_failed:
+                skipped += 1
             continue
 
         # Build the record with correct timestamp from the trajectory's first
@@ -2072,9 +2970,15 @@ def sync(
 
         if with_signals and traj_path.is_file() and not dry_run:
             try:
+                source_revision = _trajectory_revision(traj_path)
                 result = extract_from_path(traj_path)
                 _apply_extract_result_to_kwargs(record_kwargs, result)
+                if source_revision is not None:
+                    record_kwargs["trajectory_revision"] = source_revision
+                if entry["harness"] == "pi":
+                    record_kwargs["trajectory_extract_version"] = PI_EXTRACTION_SCHEMA_VERSION
             except Exception as exc:
+                signal_failures += 1
                 click.echo(
                     f"  warning: signals extraction failed for {path_str}: {exc}",
                     err=True,
@@ -2089,28 +2993,217 @@ def sync(
     if not dry_run:
         if updated_paths:
             # Rewrite the store to persist in-place mutations on existing_records.
-            # NOTE: existing_records was loaded once at the start of sync; any records
-            # appended to the store by a concurrent process after that load may be lost
-            # here.  See store.rewrite() docstring for details on this known trade-off.
-            store.rewrite(existing_records + new_records)
+            # Extraction happens outside the lock; three-way merge a final
+            # locked re-read so no concurrent record mutation is lost.
+            with store.lock():
+                _merge_concurrent_record_updates(
+                    existing_records, store.load_all(), original_records
+                )
+                store.rewrite(existing_records + new_records)
         else:
             for rec in new_records:
                 store.append(rec)
 
     if dry_run:
         n_would_update = len(updated_paths)
-        n_would_import = len(discovered) - skipped - n_would_update
+        unique_found = len(seen_discovered_paths)
+        n_would_import = unique_found - skipped - n_would_update
         click.echo(
-            f"\n{len(discovered)} found, {skipped} unchanged, "
+            f"\n{unique_found} found, {skipped} unchanged, "
             f"{n_would_import} would be imported"
             + (f", {n_would_update} would be updated" if n_would_update else "")
+            + (f", {duplicates} duplicate aliases" if duplicates else "")
         )
     else:
         parts = [f"Imported {imported} session(s)"]
         if updated:
             parts.append(f"updated {updated}")
         parts.append(f"{skipped} unchanged.")
+        if duplicates:
+            parts.append(f"{duplicates} duplicate aliases.")
+        if signal_failures:
+            suffix = "" if signal_failures == 1 else "s"
+            parts.append(f"{signal_failures} signal extraction failure{suffix}.")
         click.echo(", ".join(parts))
+
+
+# Process-level outcomes that trajectory extraction cannot reconstruct.
+# post_session() sets these from exit_code / policy checks, which outrank
+# the extractor's binary productive/noop mapping.
+_PROCESS_OUTCOMES = frozenset({"failed", "violated_policy"})
+
+
+def _regrade_outcome(
+    current: str,
+    productive: bool,
+    *,
+    annotated: bool = False,
+) -> str:
+    """Map extractor productivity onto a stored outcome without erasing failures.
+
+    ``extract_from_path`` only reports productive vs not. ``failed`` and
+    ``violated_policy`` come from process exit / policy and must be preserved
+    — a nonproductive trajectory must not collapse them to ``noop``.
+    Operator-annotated outcomes are frozen the same way: the helper itself
+    returns ``current``, so a caller cannot overwrite them by forgetting a
+    separate guard.
+    """
+    if annotated or current in _PROCESS_OUTCOMES:
+        return current
+    return "productive" if productive else "noop"
+
+
+@cli.command("regrade")
+@click.option("--harness", default=None, help="Restrict to a specific harness (e.g. codex)")
+@click.option(
+    "--outcome",
+    default="noop",
+    type=click.Choice(["productive", "noop", "failed", "unknown", "violated_policy", "all"]),
+    show_default=True,
+    help="Only regrade records whose current outcome matches this value ('all' = no filter)",
+)
+@click.option(
+    "--since",
+    default=None,
+    help="Only regrade records newer than this window (e.g. 10d, 2026-08-24)",
+)
+@click.option("--dry-run", is_flag=True, help="Show what would change without rewriting the store")
+@click.pass_context
+def regrade(
+    ctx: click.Context,
+    harness: str | None,
+    outcome: str,
+    since: str | None,
+    dry_run: bool,
+) -> None:
+    """Re-extract trajectory signals for existing session records.
+
+    Useful after a signal-extractor bug fix to backfill sessions that were
+    incorrectly graded (e.g., productive runs classified as noop because the
+    extractor missed a new tool-call shape).
+
+    Unlike ``sync --signals``, this command forces re-extraction even when
+    ``outcome`` is already set (not just ``unknown``), as long as the field
+    has not been manually annotated.  Annotated fields are preserved.
+
+    Process-level outcomes (``failed``, ``violated_policy``) are never
+    overwritten — the extractor cannot reconstruct them from a trajectory.
+
+    After running this command, the store is updated in place.  Bandit
+    posteriors are caller-side; recompute them separately from the corrected
+    records (e.g. ``gptme-sessions export --harness codex --since 10d``).
+
+    Example — fix false-noops from the Codex wait-continuation bug (#1567):
+
+        gptme-sessions regrade --harness codex --since 10d --dry-run
+        gptme-sessions regrade --harness codex --since 10d
+    """
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    since_days = _parse_since(since) if since else None
+    effective_outcome = None if outcome == "all" else outcome
+
+    candidates = store.query(
+        harness=harness,
+        outcome=effective_outcome,
+        since_days=since_days,
+        include_archives=False,
+    )
+
+    if not candidates:
+        click.echo("No matching records found.")
+        return
+
+    # Snapshot before mutation so a locked three-way merge can keep concurrent
+    # field updates. Extraction is slow, so it stays outside the store lock
+    # (same pattern as sync).
+    original_records = {rec.session_id: rec.to_dict() for rec in candidates}
+    mutated: list[SessionRecord] = []
+
+    regraded = 0
+    no_trajectory = 0
+    unchanged = 0
+    errors = 0
+
+    for rec in candidates:
+        traj = Path(rec.trajectory_path) if rec.trajectory_path else None
+        if traj is None or not traj.is_file():
+            if rec.outcome in _PROCESS_OUTCOMES or "outcome" in rec.annotated_fields:
+                unchanged += 1
+                continue
+            no_trajectory += 1
+            if dry_run:
+                click.echo(
+                    f"  no-trajectory: {rec.session_id}  "
+                    f"outcome={rec.outcome}  (would reset to unknown)"
+                )
+            else:
+                rec.outcome = "unknown"
+                mutated.append(rec)
+            regraded += 1
+            continue
+
+        try:
+            if rec.harness == "claude-code":
+                validate_claude_trajectory(traj, rec.cc_session_uuid)
+            result = extract_from_path(traj)
+        except Exception as exc:
+            click.echo(
+                f"  error: extraction failed for {rec.session_id}: {exc}",
+                err=True,
+            )
+            errors += 1
+            continue
+
+        new_outcome = _regrade_outcome(
+            rec.outcome,
+            bool(result.get("productive")),
+            annotated="outcome" in rec.annotated_fields,
+        )
+        record_changed = False
+
+        if rec.outcome != new_outcome:
+            if dry_run:
+                click.echo(
+                    f"  would regrade: {rec.session_id}  "
+                    f"{rec.outcome} → {new_outcome}  "
+                    f"commits={len(result.get('git_commits', []))}  "
+                    f"files={len(result.get('file_writes', []))}"
+                )
+            else:
+                rec.outcome = new_outcome
+                record_changed = True
+            regraded += 1
+        else:
+            unchanged += 1
+
+        if not dry_run:
+            # Backfill deliverables/duration that the old extractor missed.
+            # _apply_extract_result_to_record skips outcome when != "unknown",
+            # so it is safe to call after we've already set the new outcome.
+            if _apply_extract_result_to_record(rec, result):
+                record_changed = True
+            if record_changed:
+                mutated.append(rec)
+
+    if not dry_run and mutated:
+        # Extraction happens outside the lock; three-way merge a final
+        # locked re-read so no concurrent record mutation is lost.
+        # rewrite() has upsert semantics: only mutated candidates are
+        # supplied, so untouched records are not rewritten from a stale copy.
+        with store.lock():
+            _merge_concurrent_record_updates(mutated, store.load_all(), original_records)
+            store.rewrite(mutated)
+
+    parts = []
+    verb = "Would regrade" if dry_run else "Regraded"
+    parts.append(f"{verb} {regraded} record(s)")
+    if no_trajectory:
+        parts.append(f"{no_trajectory} missing trajectory (reset to unknown)")
+    if unchanged:
+        parts.append(f"{unchanged} already correct")
+    if errors:
+        parts.append(f"{errors} extraction error(s)")
+    click.echo(", ".join(parts) + ".")
 
 
 @cli.command("repair-grades")
@@ -2158,16 +3251,53 @@ def repair_grades(ctx: click.Context, dry_run: bool) -> None:
 # -- post-session ------------------------------------------------------------
 
 
+def _load_commit_trailers(path: Path | None) -> dict[str, list[str]] | None:
+    """Read a ``{sha: [trailer, ...]}`` JSON file for ``post-session --commit-trailers``."""
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise click.BadParameter(
+            f"cannot read JSON from {path}: {e}", param_hint="--commit-trailers"
+        )
+    if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
+        raise click.BadParameter(
+            "expected a JSON object mapping SHA to a list of trailer values",
+            param_hint="--commit-trailers",
+        )
+    return {str(k): [str(x) for x in v] for k, v in raw.items()}
+
+
 @cli.command("post-session")
 @click.option(
     "--harness",
     required=True,
-    type=click.Choice(HARNESS_CHOICES),
-    help="Harness name (claude-code, gptme, codex, copilot)",
+    type=click.Choice(POST_SESSION_HARNESS_CHOICES),
+    help="Harness name (claude-code, gptme, codex, copilot, pi)",
 )
 @click.option("--model", default="unknown", help="Model name")
 @click.option("--run-type", default="unknown", help="Run type (autonomous, etc.)")
 @click.option("--trigger", default=None, help="Session trigger: timer, dispatch, manual, spawn")
+@click.option(
+    "--parent-session-id",
+    default=None,
+    help=(
+        "session_id of the session that spawned this one "
+        "(default: $AGENT_PARENT_SESSION_ID, $BOB_PARENT_SESSION_ID)"
+    ),
+)
+@click.option(
+    "--dispatch-kind",
+    default=None,
+    type=click.Choice(sorted(DISPATCH_KINDS)),
+    help=("How this session was spawned (default: $AGENT_DISPATCH_KIND, $BOB_DISPATCH_KIND)"),
+)
+@click.option(
+    "--dispatch-id",
+    default=None,
+    help="Run-id of the dispatcher (e.g. PM slot unit name; default: $PM_DISPATCH_ID)",
+)
 @click.option("--category", default=None, help="Work category (code, triage, ...)")
 @click.option(
     "--recommended-category",
@@ -2200,6 +3330,17 @@ def repair_grades(ctx: click.Context, dry_run: bool) -> None:
     multiple=True,
     help="Explicit deliverables (commit SHAs, PR URLs). Omit to extract from trajectory.",
 )
+@click.option(
+    "--commit-trailers",
+    "commit_trailers_path",
+    type=click.Path(path_type=Path, exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "JSON file mapping commit SHA -> list of Git-Session-Id trailer values. "
+        "Lets --deliverables SHAs that carry this session's id survive when the "
+        "trajectory extractor missed the commit (e.g. output piped through tail)."
+    ),
+)
 @click.option("--journal-path", default=None, help="Path to journal entry for this session")
 @click.option("--session-id", default=None, help="Override auto-generated session ID")
 @click.option(
@@ -2215,6 +3356,21 @@ def repair_grades(ctx: click.Context, dry_run: bool) -> None:
     help="A/B experiment group (control or treatment)",
 )
 @click.option("--tier-version", default=None, help="Context tier config version for this session")
+@click.option(
+    "--reasoning-profile",
+    default=None,
+    type=click.Choice(sorted(VALID_REASONING_PROFILES)),
+    help="Semantic reasoning profile requested for this session (routine, default, deep)",
+)
+@click.option(
+    "--reasoning-effort",
+    default=None,
+    help=(
+        "Backend-native reasoning effort the harness ran with (e.g. low, medium, high, "
+        "xhigh, max, ultra). Free-form, stored lowercase; unknown values warn but are "
+        "accepted. Omit to fill from the trajectory."
+    ),
+)
 @click.option("--json", "as_json", is_flag=True, help="Output result as JSON")
 @click.pass_context
 def post_session_cmd(
@@ -2223,6 +3379,9 @@ def post_session_cmd(
     model: str,
     run_type: str,
     trigger: str | None,
+    parent_session_id: str | None,
+    dispatch_kind: str | None,
+    dispatch_id: str | None,
     category: str | None,
     recommended_category: str | None,
     selector_mode: str | None,
@@ -2232,22 +3391,34 @@ def post_session_cmd(
     start_commit: str | None,
     end_commit: str | None,
     deliverables_raw: tuple[str, ...],
+    commit_trailers_path: Path | None,
     journal_path: str | None,
     session_id: str | None,
     context_tier: str | None,
     ab_group: str | None,
     tier_version: str | None,
+    reasoning_profile: str | None,
+    reasoning_effort: str | None,
     as_json: bool,
 ) -> None:
     """Record a completed session: extract signals, determine outcome, append record."""
     store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
     deliverables = list(deliverables_raw) if deliverables_raw else None
+    commit_trailers = _load_commit_trailers(commit_trailers_path)
+    if reasoning_effort is not None:
+        reasoning_effort = reasoning_effort.strip().lower() or None
+        _effort_warning = check_reasoning_effort(harness, reasoning_effort)
+        if _effort_warning:
+            click.echo(f"warning: {_effort_warning}", err=True)
     ps = post_session(
         store=store,
         harness=harness,
         model=model,
         run_type=run_type,
         trigger=trigger,
+        parent_session_id=parent_session_id,
+        dispatch_kind=dispatch_kind,
+        dispatch_id=dispatch_id,
         category=category,
         recommended_category=recommended_category,
         selector_mode=selector_mode,
@@ -2257,11 +3428,14 @@ def post_session_cmd(
         start_commit=start_commit,
         end_commit=end_commit,
         deliverables=deliverables,
+        commit_trailers=commit_trailers,
         journal_path=journal_path,
         session_id=session_id,
         context_tier=context_tier,
         ab_group=ab_group,
         tier_version=tier_version,
+        reasoning_profile=reasoning_profile,
+        reasoning_effort=reasoning_effort,
     )
     if as_json:
         click.echo(
@@ -2270,7 +3444,14 @@ def post_session_cmd(
                     "session_id": ps.record.session_id,
                     "outcome": ps.record.outcome,
                     "grade": ps.grade,
+                    "provider": ps.provider,
+                    "model": ps.record.model,
+                    "stop_reason": ps.stop_reason,
+                    "cost_usd": ps.cost_usd,
                     "token_count": ps.token_count,
+                    "reasoning_effort": ps.reasoning_effort,
+                    "reasoning_profile": ps.reasoning_profile,
+                    "reasoning_tokens": ps.reasoning_tokens,
                 }
             )
         )
@@ -2301,7 +3482,8 @@ def post_session_cmd(
     default=None,
     help="Judge model ID. Anthropic IDs (claude-*, anthropic/*) use the anthropic SDK; "
     "other provider-prefixed IDs (openrouter/..., openai-subscription/..., lmstudio/...) "
-    "route via gptme.llm.reply. Default: claude-haiku-4-5-20251001.",
+    "route via gptme.llm.reply. Default: GPTME_SESSIONS_JUDGE_MODEL environment override "
+    "or claude-haiku-4-5-20251001.",
 )
 @click.option(
     "--update-store",
@@ -2376,6 +3558,14 @@ def judge(
     effective_goals = goals or DEFAULT_GOALS
     results: list[dict] = []
 
+    # Preload store to get per-session subagent_summary (needed for delegation annotation).
+    # Loaded once here so --update-store can reuse the same instance below.
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    preloaded_records = store.load_all()
+    record_summary_map: dict[str, Any] = {
+        rec.session_id: rec.subagent_summary for rec in preloaded_records if rec.subagent_summary
+    }
+
     for entry in entries:
         try:
             text = entry.read_text(encoding="utf-8")
@@ -2405,7 +3595,11 @@ def judge(
                 continue
 
             verdict = judge_session(
-                text, category=cat, goals=effective_goals, model=effective_model
+                text,
+                category=cat,
+                goals=effective_goals,
+                model=effective_model,
+                subagent_summary=record_summary_map.get(sid),
             )
             score = verdict["score"] if verdict else None
             reason = verdict["reason"] if verdict else None
@@ -2428,8 +3622,7 @@ def judge(
 
     # Write scores back to store if requested
     if update_store:
-        store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
-        records = store.load_all()
+        records = preloaded_records
         score_map = {r["session_id"]: r for r in results if r.get("llm_judge_score") is not None}
         updated = 0
         for rec in records:
@@ -2806,6 +3999,457 @@ def classify_stats(
             unique = len(set(recent_cats))
             cats_str = ", ".join(f"{c}({recent_cats.count(c)})" for c in dict.fromkeys(recent_cats))
             click.echo(f"  ✅ Good diversity: {unique}/{diversity_window} categories — {cats_str}")
+
+
+@cli.command()
+@click.option("--days", default=7, show_default=True, help="Include sessions from last N days")
+@click.option("--daily", is_flag=True, help="Show day-by-day cost breakdown")
+@click.option("--by-model", "by_model", is_flag=True, help="Show per-model cost breakdown")
+@click.option("--last-7d", "last_7d", is_flag=True, help="Shorthand for --days 7")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON instead of formatted text")
+@click.pass_context
+def cost(
+    ctx: click.Context,
+    days: int,
+    daily: bool,
+    by_model: bool,
+    last_7d: bool,
+    as_json: bool,
+) -> None:
+    """Show reported and estimated session costs.
+
+    Harness-reported costs work without optional dependencies. Install
+    ``gptme-sessions[cost]`` to estimate records that only contain token usage.
+    """
+    from .cost import analyze_costs, format_cost_summary
+
+    if last_7d:
+        days = 7
+
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    records = store.query()
+    summary = analyze_costs(records, days=days)
+
+    if as_json:
+        click.echo(
+            json.dumps(
+                {
+                    "session_count": summary.session_count,
+                    "priced_count": summary.priced_count,
+                    "total_cost": summary.total_cost,
+                    "avg_cost": summary.avg_cost,
+                    "by_model": {
+                        m: {
+                            "count": s.count,
+                            "total_cost": s.total_cost,
+                            "avg_cost": s.avg_cost,
+                        }
+                        for m, s in summary.by_model.items()
+                    },
+                    "by_day": {
+                        d: {
+                            "count": s.count,
+                            "total_cost": s.total_cost,
+                        }
+                        for d, s in summary.by_day.items()
+                    },
+                },
+                indent=2,
+            )
+        )
+    else:
+        click.echo(format_cost_summary(summary, daily=daily, by_model=by_model))
+
+
+@cli.command()
+@click.argument("query")
+@click.option(
+    "--days",
+    type=int,
+    default=None,
+    help="Only sessions from the last N days (default: all with an index, 30 without)",
+)
+@click.option(
+    "--harness",
+    type=click.Choice(["gptme", "claude-code", "codex", "copilot", "pi", "agy"]),
+    default=None,
+    help="Limit to a specific harness",
+)
+@click.option("--max-results", default=10, show_default=True, help="Max sessions to return")
+@click.option("--case-sensitive", is_flag=True, help="Case-sensitive search (implies --scan)")
+@click.option("--no-snippets", is_flag=True, help="Show only session IDs, no text excerpts")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON instead of formatted text")
+@click.option(
+    "--file", "file_path", default=None, help="Only show sessions that touched this file path"
+)
+@click.option(
+    "--role",
+    type=click.Choice(["user", "assistant", "system", "tool_result"]),
+    default=None,
+    help="Only match turns with this role (needs the index)",
+)
+@click.option("--scan", is_flag=True, help="Ignore the index and scan transcripts for a substring")
+def search(
+    query: str,
+    days: int | None,
+    harness: str | None,
+    max_results: int,
+    case_sensitive: bool,
+    no_snippets: bool,
+    as_json: bool,
+    file_path: str | None,
+    role: str | None,
+    scan: bool,
+) -> None:
+    """Search session transcripts for a query string.
+
+    With an index (see 'gptme-sessions index') this is ranked full-text search
+    over all indexed sessions: every word must occur in the same turn, and
+    "quoted phrases" match in order. Each excerpt carries a citation
+    (<session_id>:<seq>) that 'gptme-sessions read' accepts.
+
+    Without one, or with --scan or --case-sensitive, it is a substring scan of
+    the last 30 days, ranked by recency then hit count.
+
+    Use --file to narrow results to sessions that touched a specific file:
+
+        gptme-sessions search "module not found" --days 30
+        gptme-sessions search "refactor" --file src/mymodule.py
+    """
+    from .search import search_sessions, strip_controls
+    from .session_index import IndexMissing, search_index
+
+    results = None
+    if not (scan or case_sensitive):
+        try:
+            found = search_index(
+                query,
+                harness=harness,
+                days=days,
+                max_results=max_results,
+                role=role,
+                file_path=file_path,
+            )
+        except IndexMissing as exc:
+            if role:
+                raise click.ClickException(str(exc))
+            click.echo(f"{exc} (scanning instead)", err=True)
+        else:
+            results = found.results
+            click.echo(
+                f"Searched the index for {query!r} (updated {found.updated_at or 'never'})",
+                err=True,
+            )
+            if found.partial:
+                click.echo("No turn has every term; showing partial matches.", err=True)
+    elif role:
+        raise click.UsageError("--role needs the index; drop --scan/--case-sensitive")
+
+    if results is None:
+        days = 30 if days is None else days
+        msg = f"Searching {days}-day window for: {query!r}"
+        if file_path:
+            msg += f" (filtered to sessions touching {file_path!r})"
+        click.echo(msg, err=True)
+        results = search_sessions(
+            query=query,
+            harness=harness,
+            days=days,
+            max_results=max_results,
+            case_sensitive=case_sensitive,
+            file_path=file_path,
+        )
+
+    if as_json:
+        import dataclasses
+
+        click.echo(
+            json.dumps(
+                [
+                    {
+                        "session_id": r.session_id,
+                        "harness": r.harness,
+                        "path": r.path,
+                        "hit_count": r.hit_count,
+                        "started_at": r.started_at.isoformat() if r.started_at else None,
+                        "summary": r.summary,
+                        "snippets": [dataclasses.asdict(s) for s in r.snippets],
+                    }
+                    for r in results
+                ],
+                indent=2,
+            )
+        )
+        return
+
+    if not results:
+        click.echo("No sessions found.")
+        return
+
+    click.echo(f"\nFound {len(results)} session(s):\n")
+    for r in results:
+        harness_label = f"[{r.harness}]"
+        header = f"  {r.display_date}  {harness_label}  {r.session_id}  ({r.hit_count} hit(s))"
+        click.echo(strip_controls(header))
+        if r.summary:
+            # Strip terminal control characters to prevent ANSI injection from
+            # untrusted session file content (e.g. crafted escape sequences).
+            # Summary is shown regardless of --no-snippets; it is a concise
+            # session description, not a text excerpt around the search match.
+            click.echo(f"    {strip_controls(r.summary)}")
+        if not no_snippets:
+            for s in r.snippets:
+                role_label = s.role.upper()[:4]
+                cite = f"{s.citation}  " if s.citation else ""
+                click.echo(strip_controls(f"    {cite}[{role_label}] {s.text}"))
+        click.echo()
+
+
+@cli.command()
+@click.argument("path_or_ref")
+@click.option("--line", type=int, default=None, help="Blame a single line (file path only)")
+@click.option(
+    "--limit", type=int, default=10, show_default=True, help="Max commits (whole-file mode)"
+)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+@click.option(
+    "--records",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Path to session-records.jsonl (default: auto-detected from git root)",
+)
+def blame(
+    path_or_ref: str,
+    line: int | None,
+    limit: int,
+    as_json: bool,
+    records: Path | None,
+) -> None:
+    """Attribute a file path or GitHub ref (owner/repo#N) to its authoring session(s).
+
+    PATH_OR_REF is either a repo-relative (or absolute) file path, or a GitHub
+    PR/issue ref in the form ``owner/repo#123``.
+
+    Examples:
+
+    \b
+        gptme-sessions blame scripts/watchdog.py
+        gptme-sessions blame scripts/watchdog.py --line 42
+        gptme-sessions blame gptme/gptme-contrib#1252
+    """
+    from .blame import BlameResult, blame as _blame, render_json, render_text
+
+    try:
+        result: BlameResult = _blame(path_or_ref, line=line, limit=limit, records=records)
+    except (ValueError, RuntimeError) as exc:
+        raise click.UsageError(str(exc)) from exc
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(render_json(result) if as_json else render_text(result))
+
+
+def _parse_iso_date(_ctx: click.Context, _param: click.Parameter, value: str | None) -> date | None:
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise click.BadParameter("expected YYYY-MM-DD") from exc
+
+
+@cli.command("cost-attribution")
+@click.option(
+    "--records",
+    "records_path",
+    type=click.Path(path_type=Path),  # type: ignore[type-var]
+    default=attribution.DEFAULT_RECORDS,
+    show_default=True,
+    help="session-records JSONL path.",
+)
+@click.option(
+    "--tenant-map",
+    "tenant_map_path",
+    type=click.Path(path_type=Path),  # type: ignore[type-var]
+    default=attribution.DEFAULT_TENANT_MAP,
+    show_default=True,
+    help="tenant/project attribution rules YAML path.",
+)
+@click.option("--since", callback=_parse_iso_date, help="Inclusive YYYY-MM-DD date window start.")
+@click.option("--until", callback=_parse_iso_date, help="Inclusive YYYY-MM-DD date window end.")
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["markdown", "jsonl"]),
+    default="markdown",
+    show_default=True,
+    help="Stdout format.",
+)
+@click.option(
+    "--output-jsonl",
+    type=click.Path(path_type=Path),  # type: ignore[type-var]
+    help="Write derived attribution records as JSONL.",
+)
+@click.option(
+    "--output-markdown",
+    type=click.Path(path_type=Path),  # type: ignore[type-var]
+    help="Write Markdown summary report.",
+)
+def cost_attribution(
+    records_path: Path,
+    tenant_map_path: Path,
+    since: date | None,
+    until: date | None,
+    output_format: str,
+    output_jsonl: Path | None,
+    output_markdown: Path | None,
+) -> None:
+    """Derive tenant/billing-aware cost attribution records.
+
+    This is the importable package CLI for the same coverage-aware attribution
+    primitive Bob uses in local cost-governance reports. Unknown tenant,
+    pricing, and billable-policy coverage remains explicit in the output.
+    """
+    if since and until and since > until:
+        raise click.UsageError("--since must be on or before --until")
+    try:
+        report = attribution.build_report(
+            records_path=records_path,
+            tenant_map_path=tenant_map_path,
+            since=since,
+            until=until,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    if report.malformed_rows:
+        click.echo(
+            f"warning: skipped {report.malformed_rows} malformed JSONL row(s)",
+            err=True,
+        )
+    if output_jsonl:
+        attribution.write_jsonl(output_jsonl, report.records)
+    if output_markdown:
+        attribution.write_markdown(output_markdown, report)
+
+    if output_format == "jsonl":
+        click.echo(attribution.render_jsonl(report.records), nl=False)
+    else:
+        click.echo(attribution.render_markdown(report), nl=False)
+
+
+@cli.command("stamp-attempt-kind")
+@click.argument("session_id")
+@click.argument("attempt_kind", type=click.Choice(sorted(ATTEMPT_KINDS)))
+@click.pass_context
+def stamp_attempt_kind(ctx: click.Context, session_id: str, attempt_kind: str) -> None:
+    """Record the eval attempt classification on an existing session record.
+
+    Called by the session runner after its infra-failure guards have run —
+    those guards need the final exit code, tokens and failure_reason, so the
+    verdict is only known after post_session() appended the record.
+
+    \b
+        gptme-sessions stamp-attempt-kind a1b2 infra_retry
+    """
+    if not session_id:
+        raise click.UsageError("SESSION_ID must not be empty.")
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    records = store.load_all()
+    # Deduplicate by unique session_id before checking for ambiguity — the
+    # store may hold duplicate rows for the same session_id (e.g. if
+    # post_session() ran twice), and stamp_attempt_kind is designed to stamp
+    # all of them; resolve_session_record_prefix would falsely raise on those.
+    matches = [r for r in records if r.session_id.startswith(session_id)]
+    unique_ids = list(dict.fromkeys(r.session_id for r in matches))
+    if not unique_ids:
+        raise click.ClickException(
+            f"No session found matching {session_id!r}. "
+            "Run 'gptme-sessions query' to list available session IDs."
+        )
+    if len(unique_ids) > 1:
+        raise click.ClickException(
+            f"Ambiguous prefix {session_id!r} matches {len(unique_ids)} sessions: "
+            + ", ".join(unique_ids)
+            + ". Run 'gptme-sessions query' to list available session IDs."
+        )
+    full_id = unique_ids[0]
+    if store.stamp_attempt_kind(full_id, attempt_kind):
+        click.echo(f"stamped attempt_kind={attempt_kind} on session {full_id}")
+    else:
+        raise click.ClickException(f"no session record found for session_id={full_id!r}")
+
+
+@cli.command("rotate")
+@click.option(
+    "--keep-days",
+    type=int,
+    default=30,
+    show_default=True,
+    help="Keep records newer than this many days in the active file.",
+)
+@click.option("--dry-run", is_flag=True, help="Report what would move; change nothing.")
+@click.option("--json", "as_json", is_flag=True, help="Emit the counts as JSON.")
+@click.pass_context
+def rotate(ctx: click.Context, keep_days: int, dry_run: bool, as_json: bool) -> None:
+    """Move records older than --keep-days into monthly archive files.
+
+    Every per-session field update rewrites the whole active store, so an
+    unbounded ledger turns a ~2 KB update into a multi-megabyte read+write.
+    Rotation caps that cost. Records are *moved*, never deleted: archives are
+    appended and fsynced before the active file is replaced, and re-running is
+    idempotent.
+
+    History consumers should read active + archives together (``load_all(
+    include_archives=True)``) — check yours before scheduling this.
+
+    \b
+        gptme-sessions rotate --keep-days 30 --dry-run
+    """
+    store = SessionStore(sessions_dir=ctx.obj["sessions_dir"])
+    by_month: dict[str, int] = {}
+    result: dict[str, object]
+    if dry_run:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+        kept = 0
+        if store.path.exists():
+            with open(store.path, encoding="utf-8") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    month = SessionStore._archive_month(raw, cutoff)
+                    if month is None:
+                        kept += 1
+                    else:
+                        by_month[month] = by_month.get(month, 0) + 1
+        result = {
+            "dry_run": True,
+            "archived": sum(by_month.values()),
+            "kept": kept,
+            "by_month": by_month,
+        }
+    else:
+        result = {"dry_run": False, **store.rotate(keep_days=keep_days)}
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        prefix = "would archive" if dry_run else "archived"
+        click.echo(f"{prefix} {result['archived']} record(s); kept {result['kept']} active")
+        if result.get("skipped_duplicate"):
+            click.echo(f"skipped {result['skipped_duplicate']} already-archived record(s)")
+        for month, count in sorted(by_month.items()):
+            click.echo(f"  {month}: {count}")
+
+
+for _command in index_commands:
+    cli.add_command(_command)
+
+
+from .wake_summary import wake_signals_cmd  # noqa: E402
+
+cli.add_command(wake_signals_cmd)
 
 
 def main() -> int:

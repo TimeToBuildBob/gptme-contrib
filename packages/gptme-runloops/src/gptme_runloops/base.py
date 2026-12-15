@@ -16,6 +16,7 @@ from gptme_runloops.utils.logging import (
     log_execution_end,
     log_execution_start,
 )
+from gptme_runloops.utils.state import atomic_write_text
 
 # Backoff schedule for consecutive-failure detection.
 # Each entry: (failure_threshold, skip_n, out_of, description)
@@ -87,6 +88,10 @@ class BaseRunLoop(ABC):
         self._start_time: float | None = None
         self._work_description: str | None = None  # Description of work found
 
+    # Subclasses may override to set a fixed CASCADE category for this run type.
+    # None means category is inferred from trajectory signals (the default).
+    _category: str | None = None
+
     # --- Backoff infrastructure ---
 
     @property
@@ -105,9 +110,13 @@ class BaseRunLoop(ABC):
         return {}
 
     def _save_backoff_state(self, state: dict[str, Any]) -> None:
-        """Save backoff state to disk."""
-        self._backoff_state_file.parent.mkdir(parents=True, exist_ok=True)
-        self._backoff_state_file.write_text(json.dumps(state))
+        """Save backoff state atomically.
+
+        A run-type's :class:`RunLoopLock` serializes read-modify-write access;
+        atomic replacement additionally prevents a killed writer from leaving
+        truncated JSON for the next run.
+        """
+        atomic_write_text(self._backoff_state_file, json.dumps(state))
 
     def _check_backoff(self, work_hash: str) -> bool:
         """Check if this run should be skipped due to consecutive failures.
@@ -204,11 +213,12 @@ class BaseRunLoop(ABC):
         return True
 
     def has_work(self) -> bool:
-        """Check if there is work to do BEFORE acquiring lock.
+        """Check if there is work to do before the run is recorded.
 
         Override in subclasses to check for actionable work.
-        This runs before lock acquisition to avoid creating calendar
-        entries for runs that don't actually do anything.
+        ``run()`` calls this while holding the run lock quietly, so it may
+        commit discovery state; the calendar entry is only written by
+        ``setup()`` once work is found.
 
         If work is found, set self._work_description to describe what was found.
 
@@ -279,12 +289,52 @@ class BaseRunLoop(ABC):
     def post_run(self, result: ExecutionResult) -> None:
         """Perform post-run cleanup and logging.
 
-        Override in subclasses for run-specific cleanup.
+        Records the session to the gptme-sessions store so harness metrics,
+        bandit posteriors, and quality analysis stay accurate. Subclasses that
+        override this method should call super().post_run(result) to preserve
+        recording, or call _record_session(result) explicitly.
 
         Args:
             result: Result from execution
         """
-        pass
+        self._record_session(result)
+        result.cleanup_tmpdir()
+
+    def _record_session(self, result: ExecutionResult) -> None:
+        """Write a session record via gptme-sessions post_session().
+
+        Non-fatal: logs a warning on failure rather than disrupting the run loop.
+        Uses GPTME_SESSIONS_DIR env var (set in .env) for the store path.
+        """
+        try:
+            from gptme_sessions.post_session import post_session
+            from gptme_sessions.store import SessionStore
+        except ImportError:
+            self.logger.debug(
+                "gptme_sessions not available — skipping session recording"
+            )
+            return
+
+        duration = (
+            int(time.time() - self._start_time) if self._start_time is not None else 0
+        )
+        try:
+            post_session(
+                store=SessionStore(),  # uses GPTME_SESSIONS_DIR env var
+                harness=self.executor.name,
+                model=self.model,
+                run_type=self.run_type,
+                exit_code=result.exit_code,
+                duration_seconds=duration,
+                trajectory_path=result.trajectory_path,
+                category=self._category,
+            )
+            self.logger.info(
+                f"Session recorded (harness={self.executor.name}, "
+                f"trajectory={'yes' if result.trajectory_path else 'no'})"
+            )
+        except Exception as e:
+            self.logger.warning(f"Session recording failed (non-fatal): {e}")
 
     def cleanup(self) -> None:
         """Release lock and cleanup resources."""
@@ -307,8 +357,17 @@ class BaseRunLoop(ABC):
             Exit code (0 for success, non-zero for failure)
         """
         try:
-            # Check if there's work to do BEFORE acquiring lock
-            # This prevents noisy calendar entries for check-only runs
+            # Take the run lock BEFORE checking for work: has_work() may commit
+            # discovery state (project monitoring writes "seen" watermarks), so
+            # a run that would lose the lock must not run it (#3055). The lock is
+            # held quietly; setup() records the calendar entry once work is found,
+            # so check-only runs still leave no calendar noise.
+            if not self.lock.acquire(wait=self.lock_wait, record=False):
+                self.logger.warning(
+                    f"Failed to acquire lock (another {self.run_type} session running)"
+                )
+                return 1
+
             self.logger.info(f"Checking if {self.run_type} run has work to do...")
             if not self.has_work():
                 self.logger.info(f"No work found for {self.run_type} run, skipping")

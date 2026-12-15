@@ -2,8 +2,6 @@
 match:
   keywords:
     - "--comments | tail"
-    - "gh issue view --comments"
-    - "gh pr view --comments"
   session_categories: [cross-repo, code]
 status: active
 description: "NEVER truncate GitHub comment output."
@@ -60,5 +58,4 @@ Truncation causes responding to OLD comments while missing NEWER replies that ch
 - **No re-asks**: Maintainers don't need to repeat themselves
 
 ## Related
-- Companion doc: `knowledge/lessons/workflow/read-full-github-context.md`
 - [Read PR Reviews Comprehensively](./read-pr-reviews-comprehensively.md) - PR-specific patterns

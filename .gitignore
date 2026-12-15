@@ -1,6 +1,13 @@
 *.pyc
 __pycache__
 *.egg-info
+.mypy_cache
+.pytest_cache
+.ruff_cache
+
+# Python build artifacts
+build/
+dist/
 
 # Secrets - never commit
 scripts/discord/logs/*
@@ -10,10 +17,18 @@ scripts/*/.tokens.json
 scripts/.env
 *.oauth-state
 *.tokens.json
+# Per-agent identity allowlist written by dotfiles/install.sh. It carries a
+# machine-specific git identity and must never be committed from a checkout
+# whose ~/.config is symlinked into this tree.
+dotfiles/.config/git/allowed-identities.conf
 
 .venv/
 venv/
 .gptme/
+
+# Community plugins index (generated artifact — do not commit snapshots)
+state/community_plugins.json
+docs/community_plugins.json
 
 # Task lock files (runtime state)
 state/locks/
@@ -26,3 +41,5 @@ packages/tasks/
 
 # Dashboard build output
 _site/
+.mypy_coverage_report/
+.mypy_coverage_report.log

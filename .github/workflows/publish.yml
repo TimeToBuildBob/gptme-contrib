@@ -5,10 +5,15 @@ on:
     tags:
       - 'gptodo-v[0-9]*'
       - 'gptmail-v[0-9]*'
+      - 'gptme-rag-v[0-9]*'
+      - 'gptme-redact-v[0-9]*'
+      - 'gptme-wisdom-mcp-v[0-9]*'
+      - 'aw-watcher-agent-v[0-9]*'
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       id-token: write  # Required for PyPI trusted publishing (OIDC)
     environment: pypi
@@ -42,6 +47,9 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v4
+        with:
+          # Release job: never restore a cache into the PyPI publish path.
+          enable-cache: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -50,7 +58,9 @@ jobs:
 
       - name: Build package
         working-directory: packages/${{ steps.parse.outputs.package }}
-        run: uv build
+        # uv's workspace default is the root dist/, not this package's dist/.
+        # Keep artifacts beside the publish step's working directory.
+        run: uv build --out-dir dist
 
       - name: Publish to PyPI
         working-directory: packages/${{ steps.parse.outputs.package }}

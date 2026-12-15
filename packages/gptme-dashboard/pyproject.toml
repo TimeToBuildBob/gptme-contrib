@@ -10,9 +10,11 @@ readme = "README.md"
 requires-python = ">=3.10"
 keywords = ["dashboard", "gptme", "ai-agents", "static-site"]
 dependencies = [
+    "gptme-agent-utils",
     "click>=8.0",
     "jinja2>=3.0",
     "markdown-it-py>=3.0",
+    "nh3>=0.2.18",
     "pygments>=2.0",
     "pyyaml>=6.0",
     "tomli>=1.2; python_version < '3.11'",
@@ -23,12 +25,18 @@ Homepage = "https://github.com/gptme/gptme-contrib"
 Repository = "https://github.com/gptme/gptme-contrib"
 Issues = "https://github.com/gptme/gptme-contrib/issues"
 
+[tool.uv.sources]
+gptme-agent-utils = { workspace = true }
+
 [project.optional-dependencies]
 sessions = [
     "gptme-sessions",
 ]
 tasks = [
     "gptodo",
+]
+deadcode = [
+    "vulture>=2.14",
 ]
 serve = [
     "flask>=3.0",
@@ -42,6 +50,7 @@ test = [
     "pytest>=7.0",
     "gptme-dashboard[serve]",
     "gptme-dashboard[tasks]",
+    "gptme-dashboard[deadcode]",
 ]
 
 [project.scripts]
@@ -64,7 +73,6 @@ line-length = 100
 target-version = "py310"
 
 [tool.mypy]
-python_version = "3.10"
 check_untyped_defs = true
 warn_return_any = true
 warn_unused_configs = true

@@ -51,10 +51,17 @@ For OAuth 2.0 setup:
 4. Add client credentials to .env file
 """
 
+import contextlib
+import fcntl
+import hashlib
+import json
 import os
 import re
 import sys
+import time
 import warnings
+from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -67,18 +74,18 @@ with warnings.catch_warnings():
     import tweepy
 
 from dotenv import load_dotenv
-from gptmail.communication_utils.auth import (  # type: ignore[import-not-found]
+from gptmail.communication_utils.auth import (
     refresh_twitter_token_if_needed,
     run_oauth_callback,
     save_tokens_to_env,
 )
-from gptmail.communication_utils.auth.oauth import (  # type: ignore[import-not-found]
+from gptmail.communication_utils.auth.oauth import (
     OAuthManager,
 )
-from gptmail.communication_utils.auth.tokens import (  # type: ignore[import-not-found]
+from gptmail.communication_utils.auth.tokens import (
     TokenInfo,
 )
-from gptmail.communication_utils.messaging import (  # type: ignore[import-not-found]
+from gptmail.communication_utils.messaging import (
     split_thread,
 )
 from rich.console import Console
@@ -90,6 +97,184 @@ DEFAULT_LIMIT = 10
 # Initialize rich console (stderr=True so status messages don't pollute stdout
 # when callers capture stdout for JSON output, e.g. twitter-dispatch.sh)
 console = Console(stderr=True)
+
+
+# --- Daily billable-read meter -------------------------------------------------
+# X bills per resource returned (post read $0.005, user read $0.010), so a spend
+# cap that only reacts to X's own "cap reached" error acts after the money is
+# gone. Every GET that goes through tweepy is counted here, per UTC day, and
+# once TWITTER_DAILY_READ_LIMIT is reached further reads raise before any HTTP
+# request is made. Counting is always on; blocking only when the limit is set.
+# X bills the same resource once per UTC day, so a post or user id already seen
+# today adds nothing: re-reading the same mentions every cycle used to spend
+# the whole limit by 02:00 UTC while the real bill was about a quarter of it.
+READ_COUNTER_DIR_ENV = "TWITTER_READ_COUNTER_DIR"
+DAILY_READ_LIMIT_ENV = "TWITTER_DAILY_READ_LIMIT"
+_METER_ACTIVE: ContextVar[bool] = ContextVar("twitter_meter_active", default=False)
+_AUTH_IDENTITY_READ: ContextVar[bool] = ContextVar(
+    "twitter_auth_identity_read", default=False
+)
+_READ_BUDGET: ContextVar[tuple[Path, str, int] | None] = ContextVar(
+    "twitter_read_budget", default=None
+)
+
+
+def _bind_read_budget(client) -> None:
+    """Keep a loaded client's budget paired with its credentials."""
+    client._read_budget = (
+        _read_counter_path().parent,
+        current_account(),
+        daily_read_limit(),
+    )
+
+
+class DailyReadLimitReached(tweepy.TweepyException):
+    """Raised instead of sending a read once the local daily budget is used."""
+
+
+def _read_counter_path(day: str | None = None) -> Path:
+    base = Path(
+        os.getenv(READ_COUNTER_DIR_ENV)
+        or Path.home() / ".cache" / "twitter-read-counter"
+    )
+    day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    budget = _READ_BUDGET.get()
+    account = budget[1] if budget is not None else current_account()
+    if budget is not None:
+        base = budget[0]
+    suffix = f"-{account}" if account else ""
+    return base / f"{day}{suffix}.json"
+
+
+def daily_read_limit() -> int:
+    """Configured daily limit in billable reads; 0 means unlimited."""
+    budget = _READ_BUDGET.get()
+    if budget is not None:
+        return budget[2]
+    try:
+        return max(0, int(os.getenv(DAILY_READ_LIMIT_ENV, "0")))
+    except ValueError:
+        return 0
+
+
+def _read_day_state() -> tuple[int, set[str]]:
+    """Today's billable units and the resource keys already charged today."""
+    try:
+        doc = json.loads(_read_counter_path().read_text())
+        seen = doc.get("seen")
+        return int(doc.get("reads", 0)), set(seen) if isinstance(seen, list) else set()
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0, set()
+
+
+def daily_reads_used() -> int:
+    return _read_day_state()[0]
+
+
+def count_billable_reads(payload: object, route: str = "") -> int:
+    """Billable post-equivalent units: posts cost 1, users cost 2.
+
+    User timelines return posts despite having a /users/ route prefix.
+    """
+    return sum(units for _key, units in billable_resources(payload, route))
+
+
+def billable_resources(
+    payload: object, route: str = ""
+) -> list[tuple[str | None, int]]:
+    """``(resource key, units)`` per returned resource; key is None without an id."""
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    items = (
+        data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    )
+    parts = route.strip("/").split("/")
+    post_timeline = (
+        len(parts) == 4
+        and parts[3] in {"tweets", "mentions", "liked_tweets", "bookmarks"}
+    ) or (len(parts) == 5 and parts[3:] == ["timelines", "reverse_chronological"])
+    user_data = (
+        len(parts) >= 2 and parts[1] == "users" and not post_timeline
+    ) or parts[-1] in {"liking_users", "retweeted_by"}
+    kind, units = ("user", 2) if user_data else ("post", 1)
+    out = [(_resource_key(kind, item), units) for item in items]
+    includes = payload.get("includes")
+    if isinstance(includes, dict):
+        out += [(_resource_key("post", t), 1) for t in includes.get("tweets") or []]
+        out += [(_resource_key("user", u), 2) for u in includes.get("users") or []]
+    return out
+
+
+def _resource_key(kind: str, item: object) -> str | None:
+    rid = item.get("id") if isinstance(item, dict) else None
+    return f"{kind}:{rid}" if rid else None
+
+
+def install_read_meter() -> None:
+    """Wrap tweepy's single HTTP entry point (idempotent)."""
+    base = getattr(getattr(tweepy, "client", None), "BaseClient", None)
+    if base is None or getattr(base.request, "_read_meter", False):
+        return
+    original = base.request
+
+    def metered(self, method, route, *args, **kwargs):
+        token = _READ_BUDGET.set(getattr(self, "_read_budget", None))
+        try:
+            return request_metered(self, method, route, *args, **kwargs)
+        finally:
+            _READ_BUDGET.reset(token)
+
+    def request_metered(self, method, route, *args, **kwargs):
+        # Tweepy retries 429s recursively through self.request. Keep one lock
+        # and count only the final response, not each unwinding retry frame.
+        if str(method).upper() != "GET" or _METER_ACTIVE.get():
+            return original(self, method, route, *args, **kwargs)
+        directory = _read_counter_path().parent
+        directory.mkdir(parents=True, exist_ok=True)
+        # One account lock across UTC days: a retry spanning midnight must
+        # serialize with today's reads, not only yesterday's counter writers.
+        budget = _READ_BUDGET.get()
+        account = budget[1] if budget is not None else current_account()
+        lock_path = directory / f".{account or 'default'}.lock"
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            used = daily_reads_used()
+            limit = daily_read_limit()
+            # Identity verification is required to safely permit writes. It
+            # remains metered, but cannot trigger an OAuth reauthentication loop.
+            identity = route == "/2/users/me" and _AUTH_IDENTITY_READ.get()
+            if limit and used >= limit and not identity:
+                raise DailyReadLimitReached(
+                    f"Daily read limit reached ({limit} billable reads, UTC day); "
+                    f"not calling {route}"
+                )
+            token = _METER_ACTIVE.set(True)
+            try:
+                response = original(self, method, route, *args, **kwargs)
+            finally:
+                _METER_ACTIVE.reset(token)
+            if getattr(response, "ok", False):
+                resources = billable_resources(response.json(), route)
+                # Charge the day the response arrived, including after Tweepy
+                # sleeps/retries across midnight. The account lock stays held.
+                path = _read_counter_path()
+                used, seen = _read_day_state()
+                n = 0
+                for key, units in resources:
+                    if key is None or key not in seen:
+                        n += units
+                    if key is not None:
+                        seen.add(key)
+                pending = path.with_suffix(".json.tmp")
+                pending.write_text(
+                    json.dumps({"reads": used + n, "seen": sorted(seen)})
+                )
+                os.replace(pending, path)
+            return response
+
+    metered._read_meter = True  # type: ignore[attr-defined]
+    base.request = metered
 
 
 @lru_cache(maxsize=1)
@@ -112,6 +297,15 @@ def cached_get_me(client, user_auth: bool = False):
         # user_id = cached_get_me(client, user_auth=False).data.id
     """
     return client.get_me(user_auth=user_auth)
+
+
+def _authentication_get_me(client, user_auth: bool):
+    """Allow only the loader's identity check past the read budget."""
+    token = _AUTH_IDENTITY_READ.set(True)
+    try:
+        return cached_get_me(client, user_auth=user_auth)
+    finally:
+        _AUTH_IDENTITY_READ.reset(token)
 
 
 def _get_user_auth(client) -> bool:
@@ -193,6 +387,122 @@ def _abort_on_bad_urls(messages: list[str]) -> None:
     sys.exit(1)
 
 
+# ---------------------------------------------------------------------------
+# Account profiles
+#
+# The default profile is the workspace .env (Bob's @TimeToBuildBob). A named
+# profile (``--account gptmeorg`` / ``TWITTER_ACCOUNT=gptmeorg``) keeps its own
+# OAuth 2.0 user tokens in ``$XDG_CONFIG_HOME/gptwitter/accounts/<name>.env``
+# (same variable names, so gptmail's refresh/persist helpers work unchanged) and
+# is authorized against the SAME X app (TWITTER_CLIENT_ID/SECRET from .env).
+#
+# Safety: when a named profile is active, every user-context credential from
+# the default .env (OAuth 2.0 tokens AND OAuth 1.0a access tokens) is removed
+# from the environment before the profile is loaded, so a profile with missing
+# or expired tokens can never silently post as the default account. The
+# identity guard (TWITTER_EXPECTED_USERNAME, defaulting to the profile name)
+# is the second net.
+# ---------------------------------------------------------------------------
+_USER_CONTEXT_VARS = (
+    "TWITTER_OAUTH2_ACCESS_TOKEN",
+    "TWITTER_OAUTH2_REFRESH_TOKEN",
+    "TWITTER_OAUTH2_EXPIRES_AT",
+    "TWITTER_ACCESS_TOKEN",
+    "TWITTER_ACCESS_SECRET",
+    "TWITTER_EXPECTED_USERNAME",
+)
+
+
+def _oauth_callback_timeout() -> int:
+    """Return the callback-file timeout, falling back on invalid config."""
+    try:
+        timeout = int(os.getenv("TWITTER_OAUTH_CALLBACK_TIMEOUT", "1800"))
+    except ValueError:
+        return 1800
+    return timeout if timeout > 0 else 1800
+
+
+def _wait_for_callback_file(path: Path, timeout: int) -> tuple[str | None, str | None]:
+    """Poll ``path`` for a pasted OAuth redirect URL; returns (code, full_url)."""
+    import time
+    from urllib.parse import parse_qs, urlparse
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            raw = path.read_text().strip()
+        except FileNotFoundError:
+            raw = ""
+        if raw:
+            parsed = urlparse(raw)
+            if (
+                parsed.scheme in {"http", "https"}
+                and parsed.hostname in {"localhost", "127.0.0.1"}
+                and parsed.port == 9876
+                and parsed.path == "/callback"
+            ):
+                # oauthlib enforces https on the redirect URL at parse time
+                # (InsecureTransportError). The URL is never fetched — it only
+                # carries state+code — so upgrading the scheme is safe and
+                # matches the OAUTHLIB_INSECURE_TRANSPORT localhost norm.
+                if parsed.scheme == "http":
+                    raw = "https://" + raw[len("http://") :]
+                code = parse_qs(parsed.query).get("code", [None])[0]
+                if code:
+                    # Unlink deferred to caller after CSRF state validation,
+                    # so a bad paste can be diagnosed without restarting OAuth.
+                    return code, raw
+        time.sleep(2)
+    return None, None
+
+
+def current_account() -> str:
+    """Active account profile name ('' = default workspace .env)."""
+    return os.getenv("TWITTER_ACCOUNT", "").strip()
+
+
+_ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+
+
+def account_env_path(name: str) -> Path:
+    if not _ACCOUNT_NAME_RE.fullmatch(name):
+        raise ValueError(
+            "Invalid Twitter account profile: expected a 1-15 character username "
+            "containing only letters, digits, and underscores"
+        )
+    base = Path(os.getenv("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return base / "gptwitter" / "accounts" / f"{name}.env"
+
+
+def _activate_account_profile(name: str) -> Path:
+    """Load a named profile's env file (creating a template if absent).
+
+    Returns the profile env path — the token persistence target for this run.
+    """
+    path = account_env_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Account profile must be a regular file: {path}")
+        path.chmod(0o600)
+    except PermissionError:
+        raise ValueError(f"Account profile is not writable: {path}")
+    else:
+        with os.fdopen(fd, "w") as profile:
+            profile.write(
+                f"# gptwitter account profile: @{name}\n"
+                f"# OAuth 2.0 user tokens are written here by `twitter.py --account {name} me`\n"
+                f"TWITTER_EXPECTED_USERNAME={name}\n"
+            )
+    for var in _USER_CONTEXT_VARS:
+        os.environ.pop(var, None)
+    load_dotenv(path, override=True)
+    os.environ["TWITTER_EXPECTED_USERNAME"] = name
+    return path
+
+
 def _verify_account_identity(username: str, console) -> None:
     """Safety guard: verify the authenticated account matches the expected identity.
 
@@ -200,7 +510,9 @@ def _verify_account_identity(username: str, console) -> None:
     are present (e.g. a human's personal tokens used by an agent).
     See ErikBjare/bob#479 for the incident that motivated this check.
     """
-    expected = os.getenv("TWITTER_EXPECTED_USERNAME", "TimeToBuildBob")
+    expected = os.getenv("TWITTER_EXPECTED_USERNAME")
+    if expected is None:
+        return  # no expected username configured; identity check skipped
     if username.lower() != expected.lower():
         console.print(
             f"[red]SECURITY: Authenticated as @{username} but expected @{expected}!"
@@ -208,6 +520,18 @@ def _verify_account_identity(username: str, console) -> None:
         console.print("[red]Aborting to prevent posting from the wrong account.")
         console.print("[red]Check TWITTER_ACCESS_TOKEN / TWITTER_ACCESS_SECRET in .env")
         sys.exit(1)
+
+
+def _default_env_path() -> Path | None:
+    """Token store for the default account.
+
+    ``TWITTER_ENV_FILE`` points at a dedicated per-consumer file (e.g.
+    ``~/.config/secrets/twitter.env``) used for BOTH reading and writing
+    tokens, so rotated OAuth 2.0 refresh tokens persist to the same place
+    they are loaded from. Unset: fall back to ``find_dotenv()`` (workspace .env).
+    """
+    configured = os.environ.get("TWITTER_ENV_FILE", "").strip()
+    return Path(configured).expanduser() if configured else None
 
 
 def load_twitter_client(
@@ -228,17 +552,25 @@ def load_twitter_client(
     Twitter's refresh tokens are single-use (RFC 6749 Section 6), so using a
     stale refresh token will result in a 400 Bad Request error.
     """
-    load_dotenv(override=True)
+    install_read_meter()
+    _load_environment()
 
     # Resolve the .env path from THIS script's frame — critical because
     # save_tokens_to_env() calls find_dotenv() from gptmail's installed location
     # (often ~/.cache/uv/...) which can't find our workspace .env file.
     from dotenv import find_dotenv
 
-    _env_path_str = find_dotenv()
-    _env_path = Path(_env_path_str) if _env_path_str else None
+    _env_path = _default_env_path()
+    if _env_path is None:
+        _env_path_str = find_dotenv()
+        _env_path = Path(_env_path_str) if _env_path_str else None
     if not _env_path:
         console.print("[yellow]Warning: could not locate .env file for token storage")
+
+    _account = current_account()
+    if _account:
+        _env_path = account_env_path(_account)
+        console.print(f"[dim]Account profile: @{_account} ({_env_path})")
 
     # Check for bearer token (required for read operations)
     bearer_token = os.getenv("TWITTER_BEARER_TOKEN")
@@ -303,10 +635,11 @@ def load_twitter_client(
 
                     # Create client with current token
                     client = tweepy.Client(saved_token, wait_on_rate_limit=True)
+                    _bind_read_budget(client)
                     client._use_user_auth = False  # OAuth 2.0: use bearer token
 
                     # Test the credentials
-                    test = cached_get_me(client, user_auth=False)
+                    test = _authentication_get_me(client, user_auth=False)
                     if test.data:
                         _verify_account_identity(test.data.username, console)
                         console.print(
@@ -366,16 +699,60 @@ def load_twitter_client(
                         "[yellow]Waiting for authorization (timeout: 5 minutes)..."
                     )
                     try:
-                        response_code, full_url = run_oauth_callback(
-                            port=9876, timeout=300
-                        )
+                        from urllib.parse import parse_qs, urlparse
+
+                        # Capture expected state for CSRF validation below.
+                        _expected_state = parse_qs(urlparse(auth_url).query).get(
+                            "state", [None]
+                        )[0]
+
+                        _cb_file = os.getenv("TWITTER_OAUTH_CALLBACK_FILE")
+                        if _cb_file:
+                            # The authorizing browser is on another machine (an
+                            # operator authorizing a shared account): it cannot
+                            # reach our localhost:9876, so the operator pastes the
+                            # redirected URL into this file instead.
+                            console.print(
+                                f"[yellow]Waiting for the redirected callback URL to be "
+                                f"written to {_cb_file}..."
+                            )
+                            response_code, full_url = _wait_for_callback_file(
+                                Path(_cb_file), timeout=_oauth_callback_timeout()
+                            )
+                        else:
+                            response_code, full_url = run_oauth_callback(
+                                port=9876, timeout=300
+                            )
                         # run_oauth_callback returns (None, None) on timeout
                         # instead of raising — handle this explicitly
                         if not response_code or not full_url:
                             raise TimeoutError(
                                 "No authorization callback received within timeout"
                             )
+                        # Explicit CSRF state check: validate the returned state
+                        # against the one embedded in auth_url, before passing
+                        # the full callback URL to fetch_token.  tweepy's
+                        # OAuth2UserHandler also validates state internally, but
+                        # an early explicit check provides a clear error message
+                        # and rejects the callback before any token exchange.
+                        if _expected_state:
+                            _got_state = parse_qs(urlparse(full_url).query).get(
+                                "state", [None]
+                            )[0]
+                            if _got_state != _expected_state:
+                                raise ValueError(
+                                    "OAuth state mismatch in callback: "
+                                    f"expected {_expected_state!r}, "
+                                    f"got {_got_state!r}. "
+                                    "Possible CSRF attempt or stale callback file."
+                                )
                         console.print("[green]Authorization received!")
+                        # Clean up the callback file now that CSRF state passed.
+                        if _cb_file:
+                            try:
+                                Path(_cb_file).unlink()
+                            except OSError:
+                                pass
                     except TimeoutError as e:
                         console.print("[red]Error: Authorization timeout")
                         console.print(f"[red]Details: {str(e)}")
@@ -455,10 +832,11 @@ def load_twitter_client(
                         ],  # Pass access token directly as first argument
                         wait_on_rate_limit=True,
                     )
+                    _bind_read_budget(client)
                     client._use_user_auth = False  # OAuth 2.0: use bearer token
 
                     # Test the credentials with OAuth 2.0
-                    test = cached_get_me(client, user_auth=False)
+                    test = _authentication_get_me(client, user_auth=False)
                     if test.data:
                         _verify_account_identity(test.data.username, console)
                         console.print(
@@ -532,11 +910,12 @@ def load_twitter_client(
             access_token_secret=access_secret,
             wait_on_rate_limit=True,
         )
+        _bind_read_budget(client)
         client._use_user_auth = True  # OAuth 1.0a: must use user context
 
         # Test the credentials with a simple API call
         console.print("[yellow]Debug: Testing OAuth credentials...")
-        test = cached_get_me(client, user_auth=True)
+        test = _authentication_get_me(client, user_auth=True)
         if test.data:
             _verify_account_identity(test.data.username, console)
             console.print(f"[green]Successfully authenticated as @{test.data.username}")
@@ -560,6 +939,7 @@ def load_twitter_client(
             return_type=tweepy.Response,
             wait_on_rate_limit=True,
         )
+        _bind_read_budget(client)
     return client
 
 
@@ -601,7 +981,7 @@ def format_tweet_time(tweet: tweepy.Tweet) -> str:
     """Format tweet timestamp"""
     if not hasattr(tweet, "created_at"):
         return "N/A"
-    return tweet.created_at.strftime("%Y-%m-%d %H:%M")  # type: ignore
+    return tweet.created_at.strftime("%Y-%m-%d %H:%M")  # type: ignore[no-any-return]
 
 
 def display_tweet(tweet: tweepy.Tweet, author_info: str | None = None) -> None:
@@ -629,10 +1009,49 @@ def display_tweets(tweets: tweepy.Response, username: str) -> None:
         display_tweet(tweet)
 
 
+def _load_environment() -> None:
+    """Shared configuration for API commands and the network-free budget CLI."""
+    requested_account = current_account()
+    account_was_explicit = "TWITTER_ACCOUNT" in os.environ
+    env_path = _default_env_path()
+    if env_path is None:
+        load_dotenv(override=True)
+    else:
+        load_dotenv(env_path, override=True)
+    if account_was_explicit:
+        os.environ["TWITTER_ACCOUNT"] = requested_account
+    if current_account():
+        _activate_account_profile(current_account())
+
+
 @click.group()
-def cli() -> None:
+@click.option(
+    "--account",
+    envvar="TWITTER_ACCOUNT",
+    default="",
+    help=(
+        "Account profile to act as (e.g. gptmeorg). Tokens live in "
+        "~/.config/gptwitter/accounts/<name>.env; default = workspace .env."
+    ),
+)
+def cli(account: str) -> None:
     """Twitter Tool - Simple CLI for Twitter operations"""
-    pass
+    if account:
+        os.environ["TWITTER_ACCOUNT"] = account
+
+
+@cli.command("read-budget")
+def read_budget() -> None:
+    """Print today's billable reads; exit 1 when the daily limit is used up.
+
+    No API call is made. Callers (loops) use the exit code to skip a read cycle
+    before X's own spend cap does.
+    """
+    _load_environment()
+    used, limit = daily_reads_used(), daily_read_limit()
+    click.echo(f"{used}/{limit if limit else 'unlimited'} billable reads (UTC day)")
+    if limit and used >= limit:
+        sys.exit(1)
 
 
 @cli.command()
@@ -676,18 +1095,160 @@ def me(limit: int) -> None:
         sys.exit(1)
 
 
+POST_DEDUP_TTL = 24 * 60 * 60  # 24 hours
+POST_DEDUP_DIR = Path.home() / ".local" / "state" / "gptme" / "twitter-post-dedup"
+POST_DUPLICATE_EXIT_CODE = 3
+
+
+def _post_dedup_key(
+    text: str, reply_to: str | None, quote_id: str | None, account: str
+) -> str:
+    """Key a post by its target, so a second reply to the same tweet is a duplicate.
+
+    Replies and quote-tweets are keyed on the target tweet (any text): concurrent
+    sessions answering the same mention draft different wording, which a text
+    hash would miss. Standalone posts are keyed on their whitespace-normalized
+    text. The account is part of the key so multi-account announcements of the
+    same text stay independent.
+    """
+    if reply_to:
+        target = f"reply:{reply_to}"
+    elif quote_id:
+        target = f"quote:{quote_id}"
+    else:
+        target = "text:" + " ".join(text.split())
+    return hashlib.sha256(f"{account}|{target}".encode()).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def _post_dedup_gate(key: str, force: bool):
+    """Hold an exclusive per-key lock across check -> post -> mark.
+
+    Yields a ``mark_posted`` callback, or ``None`` if an identical post was made
+    within ``POST_DEDUP_TTL`` (and ``force`` is false). The lock serializes
+    concurrent sessions, so the second one sees the first one's marker instead
+    of racing past a check that ran before the first post landed.
+    """
+    POST_DEDUP_DIR.mkdir(parents=True, exist_ok=True)
+    marker = POST_DEDUP_DIR / f"{key}.posted"
+    with open(POST_DEDUP_DIR / f"{key}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            recent = (
+                marker.exists()
+                and time.time() - marker.stat().st_mtime < POST_DEDUP_TTL
+            )
+            if recent and not force:
+                yield None
+            else:
+                yield marker.touch
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 @cli.command()
 @click.argument("text")
 @click.option("--reply-to", help="Tweet ID to reply to")
+@click.option("--quote", "quote_id", help="Tweet ID to quote-tweet")
 @click.option("--thread", is_flag=True, help="Post as thread (split by ---)")
-def post(text: str, reply_to: str | None, thread: bool) -> None:
-    """Post a tweet (requires OAuth authentication)"""
-    client = load_twitter_client(require_auth=True)
+@click.option(
+    "--headless",
+    is_flag=True,
+    help="Never start interactive OAuth; fail if saved credentials cannot authenticate.",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Post even if the same tweet (or a reply/quote to the same target) "
+    "was posted from this account within the last 24h.",
+)
+def post(
+    text: str,
+    reply_to: str | None,
+    thread: bool,
+    quote_id: str | None = None,
+    headless: bool = False,
+    force: bool = False,
+) -> None:
+    """Post a tweet (requires OAuth authentication)
 
-    # Handle thread posting
+    Refuses (exit code 3) to repeat an identical post, or a second reply/quote
+    to the same tweet, within 24h unless --force is given.
+    """
+    if quote_id and thread:
+        console.print("[red]--quote cannot be combined with --thread")
+        sys.exit(1)
+    if quote_id and reply_to:
+        console.print("[red]--quote cannot be combined with --reply-to")
+        sys.exit(1)
+    # Scan before URL validation (which can make network requests) or OAuth.
+    _require_safe_outbound(text)
     if thread:
-        thread_messages = split_thread(text)
-        _abort_on_bad_urls([message.text for message in thread_messages])
+        _abort_on_bad_urls([message.text for message in split_thread(text)])
+    else:
+        _abort_on_bad_urls([text])
+
+    # Load the client outside the dedup lock — OAuth or token-refresh can take
+    # minutes; holding the flock across that would block every concurrent post
+    # to the same key, turning the duplicate guard into a serialisation hazard.
+    # The flock still spans check → post → mark, so the race-free dedup holds.
+    client = load_twitter_client(require_auth=True, headless=headless)
+    key = _post_dedup_key(text, reply_to, quote_id, current_account())
+    with _post_dedup_gate(key, force) as mark_posted:
+        if mark_posted is None:
+            target = (
+                f"a reply to {reply_to}"
+                if reply_to
+                else f"a quote of {quote_id}"
+                if quote_id
+                else "this exact tweet"
+            )
+            console.print(
+                f"[red]Refusing duplicate post: {target} was already posted from "
+                f"this account within the last {POST_DEDUP_TTL // 3600}h. "
+                "Use --force to post anyway."
+            )
+            sys.exit(POST_DUPLICATE_EXIT_CODE)
+        _post_now(client, text, reply_to, thread, quote_id, mark_posted)
+
+
+def _require_safe_outbound(text: str) -> None:
+    """Refuse unscannable/forbidden output without echoing text or exceptions."""
+    try:
+        from gptmail.communication_utils.outbound_redact import guard_outbound
+
+        workspace = Path(
+            os.getenv("AGENT_WORKSPACE") or os.getenv("BOB_WORKSPACE") or Path.cwd()
+        )
+        allowed = guard_outbound(text, "twitter", workspace, require_scanner=True)
+    except Exception:
+        # Scanner/import failures must not become a bypass or disclose exception
+        # payloads (which can contain the original secret).
+        console.print("[red]Outbound secret scan unavailable; refusing to post")
+        sys.exit(1)
+    if not allowed:
+        console.print("[red]Outbound secret gate blocked publication")
+        sys.exit(1)
+
+
+def _post_now(
+    client,
+    text: str,
+    reply_to: str | None,
+    thread: bool,
+    quote_id: str | None,
+    on_posted: Callable[[], None],
+) -> None:
+    # ``on_posted`` runs only once the first tweet is *confirmed created* (the
+    # response carries a tweet id), so a failed first call writes no marker while
+    # a thread that fails part-way still counts as posted and a retry is refused.
+    # Validate every actual segment before the first irreversible API call.
+    # Keep this at the sink too: direct callers need not go through post().
+    thread_messages = split_thread(text) if thread else []
+    _require_safe_outbound(
+        "\n".join(message.text for message in thread_messages) if thread else text
+    )
+    if thread:
         reply_to_id: str | None = None
 
         for message in thread_messages:
@@ -707,17 +1268,25 @@ def post(text: str, reply_to: str | None, thread: bool) -> None:
                 console.print("[red]Error: Unexpected response data format")
                 sys.exit(1)
 
-            reply_to_id = tweet_data.get("id")
-            if not reply_to_id:
+            tweet_id = tweet_data.get("id")
+            if not tweet_id:
                 console.print("[red]Error: Could not get tweet ID from response")
                 sys.exit(1)
+
+            if reply_to_id is None:
+                # First message is confirmed created — mark before continuing so a
+                # thread that fails part-way still counts as posted.
+                on_posted()
+            reply_to_id = tweet_id
 
             console.print(f"[green]Posted tweet: {message.text}")
     else:
         # Single tweet
-        _abort_on_bad_urls([text])
         response = client.create_tweet(
-            text=text, in_reply_to_tweet_id=reply_to, user_auth=_get_user_auth(client)
+            text=text,
+            in_reply_to_tweet_id=reply_to,
+            quote_tweet_id=quote_id,
+            user_auth=_get_user_auth(client),
         )
         if not response.data:
             console.print("[red]Error: No response data from tweet creation")
@@ -732,6 +1301,8 @@ def post(text: str, reply_to: str | None, thread: bool) -> None:
         if not tweet_id:
             console.print("[red]Error: Could not get tweet ID from response")
             sys.exit(1)
+
+        on_posted()
 
         console.print(f"[green]Posted tweet: {text}")
         console.print(f"[blue]Tweet ID: {tweet_id}")

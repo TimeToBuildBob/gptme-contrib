@@ -12,11 +12,21 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
+import tempfile
 import warnings
+
+try:
+    import fcntl as _fcntl
+
+    _HAVE_FLOCK = True
+except ImportError:
+    _HAVE_FLOCK = False
+
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -25,11 +35,15 @@ from typing import (
     List,
     NamedTuple,
     Optional,
+    Set,
     Tuple,
 )
 
 if TYPE_CHECKING:
     from gptodo.frontmatter_compat import Post as fmPost
+from gptodo.gate import parse_gate, validate_gate, validate_value
+
+logger = logging.getLogger(__name__)
 
 # Lazy import compatibility wrapper to avoid broken frontmatter package conflicts
 _frontmatter = None
@@ -63,13 +77,14 @@ class DirectoryConfig:
 # Deprecated state aliases - these map to their canonical state
 # Used by normalize_state() to provide backward compatibility
 #
-# Note: `someday` is intentionally NOT in this list. It is a canonical state
-# that means "deferred indefinitely, not currently actionable" and is excluded
-# from `gptodo next` / `gptodo ready` selection. This preserves the GTD
-# someday/maybe distinction so plateau-pivot decisions stick.
+# Note: `someday` and `draft` are intentionally NOT in this list. Both are
+# canonical states excluded from `gptodo next` / `gptodo ready` selection.
+# `someday` is GTD someday/maybe (deferred indefinitely). `draft` is an
+# in-progress plan that has been filed but not released to the fleet.
+# `paused` is NOT a hold — it normalizes to `backlog` and is claimable.
 DEPRECATED_STATE_ALIASES: dict[str, str] = {
     "new": "backlog",  # new → backlog (untriaged work)
-    "paused": "backlog",  # paused → backlog (intentionally deferred)
+    "paused": "backlog",  # paused → backlog. NOT a guard — selectors will pick it up.
 }
 
 
@@ -110,10 +125,315 @@ def get_canonical_states() -> list[str]:
         "active",
         "ready_for_review",
         "waiting",
+        "draft",
         "someday",
         "done",
         "cancelled",
+        "expired",
     ]
+
+
+# =============================================================================
+# Frontmatter Schema (Gordon 2026-07-01 upstream fix)
+# =============================================================================
+#
+# KNOWN_FRONTMATTER_FIELDS lists every metadata key we intentionally support in
+# task frontmatter. Anything outside this set (and not in DEPRECATED_FRONTMATTER_FIELDS)
+# is almost certainly a hallucination from an autonomous loop or an operator
+# session that mis-remembered the schema. `gptodo lint` and `gptodo check --lint`
+# warn on unknown fields to catch drift at write time.
+#
+# When adding a new field: append it here AND document it in the corresponding
+# CLI command docstring (usually `gptodo edit`) AND cover it with a test.
+# Silent field additions defeat the point of the schema.
+
+KNOWN_FRONTMATTER_FIELDS: set[str] = {
+    # Core identity + workflow
+    "state",
+    "priority",
+    "task_type",
+    "assigned_to",
+    "created",
+    "tags",
+    # Scheduling / recurring / deferral
+    "recur",
+    "wait",
+    # Typed wait gate (gptodo.gate): kind/actor/ref/question/default/deadline
+    "gate",
+    # Auto-expire (Gordon 2026-07-01): stamped by `gptodo expire` when a
+    # long-quiet task auto-transitions to `expired`. `expired_from` records
+    # the state we came from so revival (expired → original state) is a
+    # cheap `gptodo edit --set state <expired_from>`; `expired_at` is the
+    # date the transition fired.
+    "expired_from",
+    "expired_at",
+    # GTD / dependency
+    "next_action",
+    "waiting_for",
+    "waiting_since",
+    # Cumulative waiting history (TASKS.md schema). `waiting_since` is reset on
+    # every re-park, so it cannot answer "how long has this really been stuck?".
+    # `first_waiting_since` is stamped on the first waiting entry and never
+    # overwritten; `waiting_spell_count` counts distinct waiting entries and is
+    # the re-park signal read by task_metadata_hygiene_audit check 16. Both are
+    # written by `gptodo edit --set state waiting` alongside `waiting_since`.
+    "first_waiting_since",
+    "waiting_spell_count",
+    "depends",  # first-class dependency field (requires is an accepted alias)
+    "requires",
+    "blocks",  # deprecated (inverse semantics), still accepted
+    "related",
+    "discovered-from",
+    "parent",
+    "project",  # Grouping/filtering in `gptodo browse --project`.
+    # Progress + outputs
+    "progress",
+    "completed",
+    "output_types",
+    "success_criterion",
+    # Evidence that success_criterion was measured (what, where, value, date).
+    # Required by `gptodo edit --set state done` when a criterion is set.
+    "verified",
+    # Structured blockers (see TASKS.md "Blocked means waiting"):
+    # `wait_kind` classifies WHY a task is waiting (machine|human|external|
+    # hypothesis) so sweepers can auto-release only the mechanically-checkable
+    # ones; `probe` carries the shell command that decides whether a
+    # machine-class blocker has cleared.
+    "wait_kind",
+    "probe",
+    # External tracking
+    "tracking",
+    "tracking_issue",
+    "upstream_coordination_id",
+    # Provenance / grouping for autonomous loops: `follow_on_from` names the
+    # task that spawned this one (narrower than `parent`, which implies a
+    # subtask tree), `coordination_family` groups tasks that must not run
+    # concurrently because they touch the same subsystem.
+    "follow_on_from",
+    "coordination_family",
+    # Work-pool routing (see frontier-pool-routing design)
+    "pool",
+    # Multi-agent coordination
+    "parallelizable",
+    "isolation",
+    "worktree_path",
+    "assigned_at",
+    "lock_timeout_hours",
+    "spawned_from",
+    "spawned_tasks",
+    "coordination_mode",
+    "session_id",
+    # Optional frontmatter identity fields (accepted, not required)
+    "name",
+    "description",
+    "title",
+    "type",
+}
+
+# Fields that gptodo used to accept OR that operators/loops repeatedly try to
+# add and MUST NOT be introduced without an explicit design change. When we
+# see one, emit a WARN pointing at the correct alternative.
+#
+# `modified` is the canonical anti-design-goal example: high-churn field that
+# would have to be wired into every edit path. File mtime and
+# `git log -1 --format=%ai <file>` already answer "when was this touched?"
+# for free.
+DEPRECATED_FRONTMATTER_FIELDS: dict[str, str] = {
+    "modified": (
+        "Anti-design-goal: high-churn field that must be wired into every edit. "
+        "Use `os.path.getmtime(path)` or `git log -1 --format=%ai <file>` instead."
+    ),
+    "last_modified": (
+        "Not part of the schema. Use file mtime or "
+        "`git log -1 --format=%ai <file>` for last-touched time."
+    ),
+    "updated_at": (
+        "Not part of the schema. Use file mtime or "
+        "`git log -1 --format=%ai <file>` for last-touched time."
+    ),
+    "updated": (
+        "Not part of the schema. Use file mtime or "
+        "`git log -1 --format=%ai <file>` for last-touched time."
+    ),
+    "last_completed": (
+        "Not a gptodo field. Recurring tasks track next-fire via `wait:` on "
+        "auto-reset; there is no last_completed stamp."
+    ),
+    "owner": (
+        "Not a task schema field — use `assigned_to` instead. "
+        "`owner` is a common hallucination for the real assignment field."
+    ),
+    "discovered_from": (
+        "Underscore variant of the real field. Use `discovered-from` (hyphen) — "
+        "the underscore spelling is never read by any gptodo code path."
+    ),
+}
+
+
+# =============================================================================
+# Workspace schema extension
+# =============================================================================
+#
+# Agent workspaces grow fields gptodo cannot reasonably own upstream (Bob's
+# `erik_gate_class` names a specific human). Without an extension point those
+# fields lint as "unknown" forever, which trains everyone to ignore the warning
+# — and a warning nobody reads catches no drift.
+#
+# Two sources, both additive on top of KNOWN_FRONTMATTER_FIELDS:
+#   1. GPTODO_EXTRA_FRONTMATTER_FIELDS — comma/whitespace separated (works in
+#      any workspace, including non-Python ones)
+#   2. <repo_root>/pyproject.toml → [tool.gptodo] extra_frontmatter_fields
+
+EXTRA_FRONTMATTER_FIELDS_ENV = "GPTODO_EXTRA_FRONTMATTER_FIELDS"
+
+# tomllib is 3.11+; gptodo supports 3.10. `tomli` is its API-identical backport
+# and is already present in most environments transitively — use it when it is,
+# rather than making 3.10 silently lose a documented config source. Neither
+# available => the env var still works.
+# Assigned rather than aliased with `as _toml`: rebinding the same name across
+# both import arms reads as a redefinition to mypy under one repo's config and
+# as a redundant ignore under the other's.
+_toml: Any = None
+try:
+    import tomllib
+
+    _toml = tomllib
+except ImportError:  # pragma: no cover - Python 3.10
+    try:
+        import tomli
+
+        _toml = tomli
+    except ImportError:
+        pass
+
+HAVE_TOML_PARSER = _toml is not None
+
+
+def _parse_extra_fields_env(raw: str | None) -> set[str]:
+    if not raw:
+        return set()
+    return {part for part in re.split(r"[,\s]+", raw.strip()) if part}
+
+
+def _pyproject_extra_fields(repo_root: Path) -> frozenset[str]:
+    """Read [tool.gptodo] extra_frontmatter_fields from the workspace pyproject.
+
+    Degrades silently: a missing file, no available TOML parser, malformed
+    TOML, or a non-list value all yield an empty set. Schema linting is a soft
+    check — it must never be the reason a command fails.
+    """
+    if _toml is None:  # pragma: no cover - only without tomllib/tomli
+        return frozenset()
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return frozenset()
+    try:
+        with open(pyproject, "rb") as f:
+            data = _toml.load(f)
+    except (OSError, ValueError):
+        return frozenset()
+    tool = data.get("tool", {})
+    if not isinstance(tool, dict):
+        return frozenset()
+    gptodo = tool.get("gptodo", {})
+    if not isinstance(gptodo, dict):
+        return frozenset()
+    raw = gptodo.get("extra_frontmatter_fields")
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(item for item in raw if isinstance(item, str) and item)
+
+
+def resolve_known_frontmatter_fields(repo_root: Path | None = None) -> set[str]:
+    """KNOWN_FRONTMATTER_FIELDS plus any workspace-registered extra fields."""
+    fields = set(KNOWN_FRONTMATTER_FIELDS)
+    fields |= _parse_extra_fields_env(os.environ.get(EXTRA_FRONTMATTER_FIELDS_ENV))
+    if repo_root is not None:
+        fields |= _pyproject_extra_fields(repo_root)
+    return fields
+
+
+def lint_frontmatter_fields(
+    metadata: Dict[str, Any],
+    known_fields: Optional[Set[str]] = None,
+) -> List[Tuple[str, str, str]]:
+    """Return (severity, field, message) tuples for schema violations.
+
+    Args:
+        metadata: task frontmatter to check.
+        known_fields: accepted field names. Defaults to KNOWN_FRONTMATTER_FIELDS;
+            pass ``resolve_known_frontmatter_fields(repo_root)`` to honor
+            workspace-registered extras.
+
+    Severities:
+        "warn-deprecated" — field is on the DEPRECATED_FRONTMATTER_FIELDS list
+        "warn-unknown"    — field is not in the known-field set
+        "warn-waiting"    — waiting task lacks an explicit condition
+        "warn-unread"     — gate sweep does not consume this scheduling field
+
+    This is a soft check: callers should surface these as warnings, not errors.
+    Rejecting unknown fields at read time would break autonomous-loop task
+    creation, which the schema needs to nudge toward — not wall off from —
+    the correct form.
+    """
+    if known_fields is None:
+        known_fields = KNOWN_FRONTMATTER_FIELDS
+    findings: List[Tuple[str, str, str]] = []
+    if metadata.get("state") == "waiting":
+        # Only fields the sweep actually reads count as a condition. A
+        # top-level ``ref``/``deadline`` is not consumed by ``gate sweep`` and
+        # is itself an unknown field, so it must not silence this warning.
+        conditions = (
+            "gate",
+            "probe",
+            "wait",
+            "depends",
+            "requires",
+            "waiting_for",
+        )
+        if not any(metadata.get(field) for field in conditions):
+            findings.append(
+                (
+                    "warn-waiting",
+                    "waiting_for",
+                    "Waiting task has no gate, probe or explicit wait condition "
+                    "(top-level ref/deadline are not read; use gate.ref/gate.deadline).",
+                )
+            )
+        if metadata.get("review_by"):
+            findings.append(
+                (
+                    "warn-unread",
+                    "review_by",
+                    "gate sweep does not read review_by; use gate.deadline with on_timeout "
+                    "or a workspace evaluator that explicitly consumes review_by.",
+                )
+            )
+    for key in metadata.keys():
+        if not isinstance(key, str):
+            continue
+        if key in DEPRECATED_FRONTMATTER_FIELDS:
+            findings.append(
+                (
+                    "warn-deprecated",
+                    key,
+                    DEPRECATED_FRONTMATTER_FIELDS[key],
+                )
+            )
+        elif key not in known_fields:
+            findings.append(
+                (
+                    "warn-unknown",
+                    key,
+                    f"Field '{key}' is not in the known schema. If this is a real, "
+                    "intentional field, add it to KNOWN_FRONTMATTER_FIELDS in "
+                    "gptodo/utils.py — or, if it is workspace-specific, register it "
+                    "under [tool.gptodo] extra_frontmatter_fields in your "
+                    "pyproject.toml. Otherwise, remove it — the autonomous loop "
+                    "tends to invent plausible-sounding fields under load.",
+                )
+            )
+    return findings
 
 
 CONFIGS = {
@@ -125,23 +445,13 @@ CONFIGS = {
         # - active: being actively worked on
         # - ready_for_review: work done, awaiting review/verification (Issue #255)
         # - waiting: blocked on external response
+        # - draft: in-progress plan, filed but not released; NOT eligible for `next`/`ready`
         # - someday: deferred indefinitely, NOT eligible for `next`/`ready` (GTD someday/maybe)
         # - done: completed
         # - cancelled: won't do
-        # Also accepts deprecated aliases: new, paused (with warnings)
-        states=[
-            "backlog",
-            "todo",
-            "active",
-            "ready_for_review",  # Issue #255: review state before done
-            "waiting",
-            "someday",
-            "done",
-            "cancelled",
-            # Deprecated aliases accepted for backward compatibility
-            "new",
-            "paused",
-        ],
+        # Also accepts deprecated aliases: new, paused (with warnings).
+        # `paused` is NOT a hold — it normalizes to backlog and is claimable.
+        states=get_canonical_states() + list(DEPRECATED_STATE_ALIASES),
         special_files=["README.md", "templates", "video-scripts"],
         emoji="📋",
     ),
@@ -159,6 +469,11 @@ CONFIGS = {
     ),
 }
 
+# Directories under a tasks tree that never hold real tasks. Shared by
+# `load_tasks` (recursive glob) and the lazy archive resolver so both agree on
+# which files can resolve a dependency.
+EXCLUDED_TASK_DIRS = {"templates", "video-scripts", "agent-setup-interview"}
+
 PRIORITY_RANK: dict[str | None, int] = {
     "urgent": 4,
     "high": 3,
@@ -175,9 +490,11 @@ STATE_STYLES = {
     "active": ("blue", "active"),
     "ready_for_review": ("bright_yellow", "review"),  # Issue #255
     "waiting": ("magenta", "waiting"),
+    "draft": ("bright_magenta", "draft"),  # in-progress plan; excluded from next/ready
     "someday": ("dim", "someday"),  # canonical: GTD someday/maybe (excluded from next/ready)
     "done": ("green", "done"),
     "cancelled": ("red", "cancelled"),
+    "expired": ("dim red", "expired"),  # auto-reaped stale task
     # Virtual states (computed, not stored in frontmatter)
     "blocked": ("red", "blocked"),
     # Deprecated task states (still accepted, mapped to canonical)
@@ -205,9 +522,11 @@ STATE_EMOJIS = {
     "active": "🏃",
     "ready_for_review": "👀",  # Issue #255: review state
     "waiting": "⏳",
+    "draft": "📝",  # in-progress plan; excluded from next/ready
     "someday": "💭",  # canonical: GTD someday/maybe
     "done": "✅",
     "cancelled": "❌",
+    "expired": "🕰️",  # auto-reaped stale task (Gordon 2026-07-01)
     # Deprecated task states (still accepted)
     "new": "🆕",  # deprecated → backlog
     "paused": "⚪",  # deprecated → backlog
@@ -226,14 +545,29 @@ STATE_EMOJIS = {
 
 
 class SubtaskCount(NamedTuple):
-    """Count of completed and total subtasks."""
+    """Count of completed, total, and intentionally-skipped subtasks.
+
+    ``total`` deliberately includes ``skipped`` so a completion ratio can never
+    be inflated to 100% by marking the remaining work skipped. See
+    :func:`count_subtasks` for the three skipped forms and the denominator rule.
+    """
 
     completed: int
     total: int
+    skipped: int = 0
+
+    @property
+    def pending(self) -> int:
+        """Items that are neither done nor deliberately skipped."""
+        return self.total - self.completed - self.skipped
 
     def __str__(self) -> str:
-        """Return string representation like (4/16)."""
-        return f"({self.completed}/{self.total})" if self.total > 0 else ""
+        """Return string representation like (4/16) or (4/16, 2 skipped)."""
+        if self.total == 0:
+            return ""
+        if self.skipped:
+            return f"({self.completed}/{self.total}, {self.skipped} skipped)"
+        return f"({self.completed}/{self.total})"
 
 
 @dataclass
@@ -252,7 +586,7 @@ class TaskInfo:
         modified: Last modification timestamp
         priority: Task priority (high, medium, low)
         tags: List of tags
-        depends: List of task dependencies (deprecated, use requires instead)
+        depends: List of task dependencies (first-class; requires is an accepted alias)
         requires: List of required task IDs or URLs (canonical for depends)
         related: List of related task IDs or URLs
         parent: Parent task ID or URL (for subtasks)
@@ -269,7 +603,7 @@ class TaskInfo:
     modified: datetime
     priority: str | None
     tags: List[str]
-    depends: List[str]  # Deprecated, use requires instead
+    depends: List[str]  # First-class dependency field; requires is an accepted alias
     requires: List[str]  # Required dependencies (task IDs or URLs)
     related: List[str]  # Related items (informational)
     parent: str | None  # Parent task ID
@@ -288,11 +622,17 @@ class TaskInfo:
     worktree_path: str | None = None  # If using worktree isolation
     assigned_to: str | None = None  # Which agent instance owns this
     assigned_at: datetime | None = None  # When assignment started
-    lock_timeout_hours: int | None = None  # Override default lock timeout
+    lock_timeout_hours: int | None = None  # Legacy metadata; no effect on leases
     spawned_from: str | None = None  # Parent task that spawned this
     spawned_tasks: List[str] = field(default_factory=list)  # Child tasks
     coordination_mode: str | None = None  # sequential, parallel, fan-out-fan-in
     success_criterion: str | None = None  # Verifiable "done" gate (Outcomes-style)
+    pool: str | None = (
+        None  # Work pool: "frontier" for frontier-tier-only; None/"general" for general
+    )
+    # Named task store this task was read from (GPTODO_TASKS_PATH overlay).
+    # None in the single-store case, which keeps its output unchanged.
+    store: str | None = None
 
     @property
     def id(self) -> str:
@@ -348,9 +688,110 @@ class TaskInfo:
 def task_has_waiting_blocker(task: "TaskInfo") -> bool:
     """Return True when a task is explicitly waiting on an external condition."""
     state = normalize_state(task.state or "", warn=False) if task.state else ""
+    waiting_for = str(task.metadata.get("waiting_for") or "").strip()
+    # A machine time-gate that has already expired is not a blocker — the wait has passed.
+    # Guards: task.wait is not None (probe-only tasks with no date stay blocked)
+    #         and no probe field (probe+expired-date tasks still need probe resolution)
+    #         and no waiting_for field (any waiting_for is a human-readable blocker).
+    # recur: + wait: with no waiting_for is the recurrence gate gptodo writes.
+    recur_gate = bool(task.metadata.get("recur"))
+    if (
+        (task.metadata.get("wait_kind") == "machine" or recur_gate)
+        and task.wait is not None
+        and not task_is_waiting_for_date(task)
+        and not task.metadata.get("probe")
+        and not waiting_for
+    ):
+        return False
     if state == "waiting":
         return True
-    return bool(task.metadata.get("waiting_for"))
+    return bool(waiting_for)
+
+
+def task_wait_gate_passed(task: "TaskInfo") -> bool:
+    """Return True when a task is still blocked although its ``wait:`` date has passed.
+
+    ``task_has_waiting_blocker`` treats any human ``waiting_for`` and any
+    ``state: waiting`` as a blocker regardless of ``wait:``; only machine
+    recurrence gates self-release. A ``wait:`` set as a re-check date therefore
+    never re-surfaces the task. This predicate finds those tasks so they can be
+    listed for re-checking (``gptodo ready --overdue``). It does not release
+    them: a human ``waiting_for`` may still be a real, unresolved event gate.
+    """
+    if task.wait is None:
+        return False
+    state = normalize_state(task.state or "", warn=False) if task.state else ""
+    if state in ("done", "cancelled", "expired", "someday", "draft"):
+        return False
+    return task_has_waiting_blocker(task) and not task_is_waiting_for_date(task)
+
+
+def task_gate_deadline_passed(task: "TaskInfo", now: datetime | None = None) -> bool:
+    """Return True when a task is still blocked although its typed ``gate.deadline`` passed.
+
+    Same contract as ``task_wait_gate_passed``, for tasks gated by a typed
+    ``gate:`` block instead of (or as well as) ``wait:``. Listing only: the
+    deadline's ``on_timeout`` action belongs to the wait sweep.
+    """
+    gate = parse_gate(task.metadata)
+    if gate is None or gate.deadline is None:
+        return False
+    state = normalize_state(task.state or "", warn=False) if task.state else ""
+    if state in ("done", "cancelled", "expired", "someday", "draft"):
+        return False
+    deadline = gate.deadline
+    current = now or datetime.now(tz=deadline.tzinfo)
+    if deadline.tzinfo is None:
+        current = current.replace(tzinfo=None)
+    return deadline <= current and task_has_waiting_blocker(task)
+
+
+def task_pool(task: "TaskInfo") -> str:
+    """Return effective pool for a task: 'frontier' or 'general'.
+
+    Mirrors the frontier-detection logic in scripts/claim-cascade-task.py
+    (_task_is_frontier) so CLI pool filtering is consistent with claim-gate
+    enforcement. Recognizes:
+    - pool: frontier  (explicit frontmatter field)
+    - frontier- id prefix  (back-compat naming convention)
+    - frontier tag          (back-compat tag)
+    """
+    # Explicit frontmatter field wins over all implicit signals.
+    if task.pool is not None:
+        return "frontier" if task.pool == "frontier" else "general"
+    # Back-compat implicit signals (no explicit pool field in frontmatter).
+    if (task.name or "").lower().startswith("frontier-"):
+        return "frontier"
+    if "frontier" in (task.tags or []):
+        return "frontier"
+    return "general"
+
+
+def task_matches_pool_filter(
+    task: "TaskInfo",
+    pool: str | None = None,
+    exclude_pool: str | None = None,
+) -> bool:
+    """Return True if the task passes --pool / --exclude-pool filters.
+
+    Special pool value ``"all"`` disables all filtering (shows every pool).
+    Default (pool=None, exclude_pool=None) passes everything; selection
+    commands default to pool="general" to hide non-default pools.
+
+    Args:
+        task: Task to evaluate.
+        pool: If given, only tasks in this pool pass. Use ``"all"`` to
+              bypass all pool filtering.
+        exclude_pool: If given, tasks in this pool are excluded.
+    """
+    if pool == "all":
+        return True
+    effective = task_pool(task)
+    if pool is not None and effective != pool:
+        return False
+    if exclude_pool is not None and effective == exclude_pool:
+        return False
+    return True
 
 
 def find_repo_root(start_path: Path) -> Path:
@@ -414,11 +855,34 @@ def find_repo_root(start_path: Path) -> Path:
 
 
 def format_time_ago(dt: datetime) -> str:
-    """Format a datetime as a human-readable time ago string."""
+    """Format a datetime as a human-readable time ago string.
+
+    Date-only sources (midnight, i.e. no HH:MM:SS — the resolution most task
+    frontmatter offers, e.g. ``created: 2026-07-02``) carry no sub-day
+    precision, so rendering "16h ago" is spuriously precise. For those, report
+    at day resolution (today / yesterday / Nd ago) — the actual resolution the
+    value provides. Timestamps that include a time component keep the finer
+    just-now / Nm / Nh precision.
+    """
     # Convert to naive datetime if timezone-aware
     if dt.tzinfo:
         dt = dt.astimezone().replace(tzinfo=None)
     now = datetime.now()
+
+    # Date-only (midnight) → calendar-day resolution, not fake hour precision.
+    if dt.time() == time(0, 0, 0, 0):
+        days = (now.date() - dt.date()).days
+        if days < 0:
+            return "future"
+        elif days == 0:
+            return "today"
+        elif days == 1:
+            return "yesterday"
+        elif days < 30:
+            return f"{days}d ago"
+        else:
+            return dt.strftime("%Y-%m-%d")
+
     delta = now - dt
 
     if delta < timedelta(minutes=1):
@@ -521,7 +985,9 @@ def is_valid_recur_value(recur: str) -> bool:
     return parse_recur_interval(recur) is not None or is_cron_recur_expression(recur)
 
 
-def advance_wait(current_wait: date | datetime | None, recur: str) -> date | datetime:
+def advance_wait(
+    current_wait: date | datetime | None, recur: str, *, now: datetime | None = None
+) -> date | datetime:
     """Compute the next wait: value after completing a recurring task.
 
     Behaviour depends on the wait type and recur interval:
@@ -535,13 +1001,30 @@ def advance_wait(current_wait: date | datetime | None, recur: str) -> date | dat
 
     if isinstance(current_wait, datetime):
         # Match tz-awareness to avoid TypeError when current_wait is tz-aware
-        now = datetime.now(tz=current_wait.tzinfo)
+        if now is None:
+            now = datetime.now(tz=current_wait.tzinfo)
+        elif current_wait.tzinfo is None:
+            # Naive wait datetimes use local wall-clock time throughout gptodo.
+            # Convert an injected aware instant before dropping tzinfo so a UTC
+            # clock does not shift sub-day recurrence gates on non-UTC hosts.
+            now = now.astimezone().replace(tzinfo=None)
+        elif now.tzinfo is None:
+            now = now.replace(tzinfo=current_wait.tzinfo)
+        else:
+            now = now.astimezone(current_wait.tzinfo)
         base = now if current_wait < now else current_wait
         return (now + timedelta(days=7)) if interval is None else (base + interval)
 
     # Date-only or None path
-    now = datetime.now()
-    today = date.today()
+    if now is None:
+        now = datetime.now()
+        today = date.today()
+    else:
+        # Legacy date-only recurrence uses local naive datetime for sub-day
+        # waits. Preserve that encoding while sharing the supplied instant.
+        if now.tzinfo is not None:
+            now = now.astimezone().replace(tzinfo=None)
+        today = now.date()
     if interval is None:
         return today + timedelta(days=7)
     # Sub-day interval: date arithmetic silently drops hours; return datetime instead
@@ -589,8 +1072,12 @@ def has_new_activity(updated_at: str | None, waiting_since: str | date | None) -
         else:
             return False
 
-        # Parse waiting_since (could be date or datetime string)
-        if isinstance(waiting_since, date) and not isinstance(waiting_since, datetime):
+        # Parse waiting_since. YAML loads an unquoted ISO timestamp as a
+        # datetime and a bare date as a date, so accept both objects as well as
+        # strings.
+        if isinstance(waiting_since, datetime):
+            waiting_dt = waiting_since
+        elif isinstance(waiting_since, date):
             # Convert date to datetime at start of day
             waiting_dt = datetime.combine(waiting_since, datetime.min.time())
         elif isinstance(waiting_since, str):
@@ -650,22 +1137,179 @@ def check_links(content: str, task_path: Path, repo_root: Path) -> List[str]:
     return broken
 
 
-def count_subtasks(content: str) -> SubtaskCount:
-    """Count completed and total subtasks in markdown content.
+# ``-`` stays unanchored (historical behaviour); ``*``/``+`` bullets and ordered
+# markers (``3.``/``3)``) must start their line, so prose such as
+# "version 2. [x]" or "a + [ ] b" never counts.
+_BULLET_OR_NUMBER = r"(?:[-*+]|\d+[.)])"
+_ITEM_MARKER = r"(?:-|(?m:^)[ \t]*(?:>[ \t]*)?(?:[*+]|\d+[.)]))"
+
+
+def _fence_opening(line: str) -> re.Match[str] | None:
+    """Match a fence opener at the start of an unindented, unquoted line.
+
+    Backtick fence info strings cannot contain backticks: a line like
+    ```bash``` is an inline code span, not a fence opener (mirrors
+    :func:`gptodo.lifecycle.untick_checklist`).
+    """
+    opening = re.match(r"(`{3,}|~{3,})", line)
+    if opening and opening.group(1)[0] == "`" and "`" in line[opening.end() :]:
+        return None
+    return opening
+
+
+def count_subtasks(content: str, *, checklist_only: bool = False) -> SubtaskCount:
+    """Count completed, total, and intentionally-skipped subtasks.
 
     Looks for markdown task list items in the format:
     - [ ] Incomplete task
     - [x] Completed task
     - ✅ Completed task
     - 🏃 In-progress task
-    - [SKIP] Skipped task (not counted)
+    1. [ ] Ordered-list item (``3.`` or ``3)`` at line start)
+
+    Three interchangeable forms mean "intentionally skipped, and here is why":
+    - [-] Wire GitHub issue indexing (deferred: cache mutates under you)
+    - [ ] ~~Wire GitHub issue indexing~~ (deferred: spec'd separately)
+    - [x] ~~Wire GitHub issue indexing~~ (decided against: superseded)
+
+    GFM does not render ``- [-]`` as a checkbox, which is why the strikethrough
+    forms exist; all three are treated identically.
+
+    ``- [SKIP]`` is treated as skipped (same denominator rule) even though it
+    is not a recommended form. The docstring previously advertised it as "not
+    counted", which is precisely the laundering semantics rejected below. It is
+    recognised defensively so that old content using it is counted correctly,
+    but the three interchangeable forms above are the documented interface.
+
+    ``checklist_only=True`` restricts counting to list entries outside fenced
+    code examples, ignoring checkbox-like text embedded in prose or item titles.
+
+    THE DENOMINATOR RULE: skipped items stay in ``total``.
+    ``total = completed + pending + skipped``. Simply ignoring the ``[-]``
+    marker would drop the item from *both* numerator and denominator, so a task
+    whose hard criteria were all marked skipped would report 100% complete and
+    sail through :func:`gptodo.checker.check_subtask_completion`. That turns the
+    marker into a laundering mechanism. Skipped is counted separately and never
+    inflates a completion ratio.
+
+    Sibling implementation: Bob's ``metaproductivity.tasks.count_checkboxes``
+    parses the same three forms with the same denominator rule, but anchors at
+    line start (``^- ``) where this one does not, so the two are intentionally
+    not shared. Keep the skipped-form definitions in sync when either changes.
 
     Returns:
-        SubtaskCount with completed and total counts
+        SubtaskCount with completed, total, and skipped counts
     """
-    completed = len(re.findall(r"- (\[x\]|✅)", content))
-    total = len(re.findall(r"- (\[ \]|🏃)", content)) + completed
-    return SubtaskCount(completed, total)
+    if checklist_only:
+        # Completion gates count actual list entries, excluding prose and fenced
+        # examples. Normalize titles so embedded checkbox examples do not count.
+        entries = []
+        fence = ""
+        for line in content.splitlines():
+            line = re.sub(r"^\s*(?:>\s*)?", "", line)
+            if fence:
+                if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
+                    fence = ""
+                continue
+            opening = _fence_opening(line)
+            if opening:
+                fence = opening.group(1)
+                continue
+            item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+            if item:
+                marker, title = item.groups()
+                title = "~~skipped~~" if re.match(r"~~.+?~~", title) else "item"
+                entries.append(f"- {marker} {title}")
+        content = "\n".join(entries)
+
+    # Strip bare-skip and [SKIP] lines before scanning for completed/pending
+    # markers so a title like "- [-] Use - [ ] thing (deferred: X)" does not
+    # produce a spurious pending count from the "- [ ]" inside the title.
+    content_without_skips = re.sub(
+        rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[(?:-|SKIP)\].*$",
+        "",
+        content,
+        flags=re.MULTILINE,
+    )
+    completed = len(re.findall(rf"{_ITEM_MARKER} (\[x\]|✅)", content_without_skips))
+    pending = len(re.findall(rf"{_ITEM_MARKER} (\[ \]|🏃)", content_without_skips))
+    # Strikethrough-form skips are already counted above (they use [x] / [ ]),
+    # so move them out of completed/pending rather than double-counting.
+    struck_done = len(re.findall(rf"{_ITEM_MARKER} \[x\]\s*~~.+?~~", content_without_skips))
+    struck_pending = len(re.findall(rf"{_ITEM_MARKER} \[ \]\s*~~.+?~~", content_without_skips))
+    completed -= struck_done
+    pending -= struck_pending
+    skipped = (
+        len(re.findall(rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[-\]", content, re.MULTILINE))
+        + len(re.findall(rf"^\s*(?:>\s*)?{_BULLET_OR_NUMBER} \[SKIP\]", content, re.MULTILINE))
+        + struck_done
+        + struck_pending
+    )
+    return SubtaskCount(completed, completed + pending + skipped, skipped)
+
+
+# A skipped item drops work from this task, so it must say where that work
+# went: a link to the task or issue that now owns it, or an explicit decision
+# not to do it. Anything else silently disappears when the task closes.
+_FOLLOW_UP_LINK = re.compile(
+    r"(?:\b[\w-]+/[\w.-]+#\d+\b|tasks/[\w./-]+|https?://|\[\[[^\]]+\]\]"
+    r"|(?<!!)\[[^\]]*\]\([^\s()]+\.md(?:#[^\s()]*)?\))"
+)
+_DECLINED = re.compile(r"\b(?:declined|decided against)\s*:\s*[^\s)\]}.,;:!?]", re.IGNORECASE)
+
+
+def skipped_subtask_items(content: str) -> list[tuple[str, bool]]:
+    """Return ``(title, accounted_for)`` for each intentionally-skipped item.
+
+    Recognises the same skipped forms as :func:`count_subtasks` (``[-]``,
+    ``[SKIP]`` and the two strikethrough forms), outside fenced code blocks.
+    ``accounted_for`` is true when the item links the task or issue that owns
+    the dropped work, or records ``declined: <reason>`` (``decided against:``
+    is accepted as the same decision). A wrapped item's indented continuation
+    lines count as part of it; a blank line, a dedent or a nested list item
+    ends it.
+    """
+    items: list[tuple[str, bool]] = []
+    # The skipped item being read: (first-line title, its text so far, indent).
+    current: tuple[str, list[str], int] | None = None
+
+    def finish() -> None:
+        nonlocal current
+        if current is not None:
+            title, parts, _ = current
+            text = "\n".join(parts)
+            accounted = bool(_FOLLOW_UP_LINK.search(text) or _DECLINED.search(text))
+            items.append((title, accounted))
+            current = None
+
+    fence = ""
+    for raw in content.splitlines():
+        unquoted = re.sub(r"^\s*>", "", raw, count=1)
+        indent = len(unquoted) - len(unquoted.lstrip())
+        line = unquoted.strip()
+        if fence:
+            if re.fullmatch(rf"{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
+                fence = ""
+            continue
+        opening = _fence_opening(line)
+        item = re.match(rf"{_BULLET_OR_NUMBER} (\[[ x-]\]|\[SKIP\]|✅|🏃)\s*(.*)", line)
+        list_start = re.match(r"(?:[-+*]|\d+[.)])(?:\s|$)", line)
+        if current is not None and line and not opening and not list_start and indent > current[2]:
+            current[1].append(line)
+            continue
+        finish()
+        if opening:
+            fence = opening.group(1)
+            continue
+        if not item:
+            continue
+        marker, title = item.groups()
+        if marker in ("[-]", "[SKIP]") or (
+            marker in ("[ ]", "[x]") and re.match(r"~~.+?~~", title)
+        ):
+            current = (title.strip(), [title], indent)
+    finish()
+    return items
 
 
 # =============================================================================
@@ -673,7 +1317,7 @@ def count_subtasks(content: str) -> SubtaskCount:
 # =============================================================================
 
 
-def validate_task_file(file: Path, post: fmPost) -> List[str]:
+def validate_task_file(file: Path, post: fmPost, *, type_name: str = "tasks") -> List[str]:
     """Validate a task file's format and required fields.
 
     Args:
@@ -709,9 +1353,15 @@ def validate_task_file(file: Path, post: fmPost) -> List[str]:
     if "state" in metadata:
         state = metadata["state"]
         # Normalize deprecated states before validation
-        normalized_state = normalize_state(state, warn=False)
-        # Use canonical states only (not deprecated ones in CONFIGS)
-        canonical_states = get_canonical_states()
+        normalized_state = (
+            normalize_state(state, warn=False)
+            if isinstance(state, str) and type_name == "tasks"
+            else state
+        )
+        # Task aliases normalize to canonical states; other directory types do not.
+        canonical_states = (
+            get_canonical_states() if type_name == "tasks" else CONFIGS[type_name].states
+        )
         if normalized_state not in canonical_states:
             issues.append(f"Invalid state: {state}")
 
@@ -738,6 +1388,15 @@ def validate_task_file(file: Path, post: fmPost) -> List[str]:
     if "depends" in metadata and not isinstance(metadata["depends"], list):
         issues.append("Dependencies must be a list")
 
+    # Legacy tweet validation shares core fields, not task execution metadata.
+    if type_name != "tasks":
+        return issues
+
+    if "pool" in metadata:
+        pool = metadata["pool"]
+        if pool not in ("general", "frontier", None):
+            issues.append("pool must be 'general', 'frontier', or null")
+
     if "requires" in metadata and not isinstance(metadata["requires"], list):
         issues.append("Requires must be a list")
 
@@ -756,6 +1415,10 @@ def validate_task_file(file: Path, post: fmPost) -> List[str]:
         wait_val = metadata["wait"]
         if parse_wait(wait_val) is None:
             issues.append("wait must be a date (YYYY-MM-DD) or datetime (YYYY-MM-DDTHH:MM)")
+
+    # Validate the typed wait gate (closed kind enum, required decision fields)
+    issues.extend(validate_gate(metadata))
+    issues.extend(validate_value(metadata))
 
     # Validate recur: field (must be a parseable interval if set)
     if "recur" in metadata:
@@ -777,11 +1440,34 @@ def load_task(file: Path) -> Tuple[fmPost, SubtaskCount]:
     return post, subtasks
 
 
+def _as_list(value: Any, dep_field: bool = False) -> list:
+    """Coerce a list-typed frontmatter value so one malformed file can't crash every consumer.
+
+    ``validate_task_file`` already reports non-list values; this keeps the task loadable.
+    Empty-string and whitespace-only values are treated like None.
+
+    When ``dep_field=True`` (depends/requires/blocks), any non-list scalar is also
+    coerced to [] — a scalar like ``depends: 7`` would otherwise create a real
+    phantom dependency named "7" that permanently blocks the task.
+    """
+    if isinstance(value, list):
+        return value
+    if value is None:
+        return []
+    if isinstance(value, str) and not value.strip():
+        return []
+    if dep_field:
+        return []
+    return [str(value)]
+
+
 def load_tasks(
     tasks_dir: Path,
     recursive: bool = False,
     single_file: Path | None = None,
     errors_out: list[Tuple[Path, str]] | None = None,
+    *,
+    include_subtasks: bool = True,
 ) -> List[TaskInfo]:
     """Load tasks from directory or single file with metadata.
 
@@ -793,6 +1479,9 @@ def load_tasks(
             that failed to load. When None (default), errors are only logged via
             ``logging.error`` — preserving the legacy behaviour. Pass a list to
             surface dropped files to the caller (e.g. for ``gptodo check``).
+        include_subtasks: Count body checkboxes (default True). Dependency-only
+            consumers can disable this unused scan; metadata and load errors
+            are still processed normally, with zero subtask counts returned.
 
     Returns:
         List of TaskInfo objects
@@ -801,7 +1490,7 @@ def load_tasks(
     tasks = []
 
     # Directories to exclude
-    excluded_dirs = {"templates", "video-scripts", "agent-setup-interview"}
+    excluded_dirs = EXCLUDED_TASK_DIRS
 
     # Handle single file case
     if single_file:
@@ -827,8 +1516,8 @@ def load_tasks(
             # Validate file format and required fields
             issues = validate_task_file(file, post)
 
-            # Count subtasks
-            subtasks = count_subtasks(post.content)
+            # Dependency-only consumers do not need body checkbox counts.
+            subtasks = count_subtasks(post.content) if include_subtasks else SubtaskCount(0, 0, 0)
 
             # Get state (default to backlog if missing)
             state = metadata.get("state")
@@ -882,16 +1571,15 @@ def load_tasks(
 
             # Create TaskInfo object
             # Get relationship fields (new typed dependencies)
-            # requires is canonical, depends is deprecated alias, blocks is NOT merged (different semantics)
-            depends_list = metadata.get("depends", [])
-            blocks_list = metadata.get("blocks", [])  # NOT merged - different semantics
-            requires_list = metadata.get("requires", [])
+            # depends and requires are both accepted dependency fields (merged); blocks is NOT merged (different semantics)
+            depends_list = _as_list(metadata.get("depends"), dep_field=True)
+            requires_list = _as_list(metadata.get("requires"), dep_field=True)
 
             # Warn if multiple fields are present (potential confusion)
             fields_present = []
             if requires_list:
                 fields_present.append("requires")
-            if blocks_list:
+            if _as_list(metadata.get("blocks"), dep_field=True):
                 fields_present.append("blocks")
             if depends_list:
                 fields_present.append("depends")
@@ -903,7 +1591,7 @@ def load_tasks(
                     stacklevel=2,
                 )
 
-            # Merge depends into requires (depends is deprecated alias with same semantics)
+            # Merge depends into requires (both are accepted dependency fields with the same semantics)
             # blocks is NOT merged because it has inverse semantics (this task blocks X, not X blocks this)
             # Priority: requires > depends (blocks is separate)
             effective_requires = requires_list if requires_list else depends_list
@@ -925,12 +1613,12 @@ def load_tasks(
                 created=created,
                 modified=modified,
                 priority=metadata.get("priority"),
-                tags=metadata.get("tags", []),
-                depends=depends_list,  # Deprecated, use requires instead
+                tags=_as_list(metadata.get("tags")),
+                depends=depends_list,  # First-class dependency field; requires is an accepted alias
                 requires=effective_requires,  # Canonical required deps
-                related=metadata.get("related", []),
+                related=_as_list(metadata.get("related")),
                 parent=metadata.get("parent"),
-                discovered_from=metadata.get("discovered-from", []),
+                discovered_from=_as_list(metadata.get("discovered-from")),
                 subtasks=subtasks,
                 issues=issues,
                 metadata=metadata,
@@ -948,6 +1636,7 @@ def load_tasks(
                 spawned_tasks=metadata.get("spawned_tasks", []),
                 coordination_mode=metadata.get("coordination_mode"),
                 success_criterion=metadata.get("success_criterion"),
+                pool=metadata.get("pool"),
             )
             tasks.append(task)
 
@@ -964,6 +1653,100 @@ def load_tasks(
 # =============================================================================
 
 
+def _meta_str(val: Any) -> Optional[str]:
+    """Serialize a metadata field to a JSON-safe string (None pass-through)."""
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return str(val.isoformat())
+    return val if isinstance(val, str) else str(val)
+
+
+TASKS_PATH_ENV = "GPTODO_TASKS_PATH"
+
+
+def parse_tasks_path(value: str) -> List[Tuple[str, Path]]:
+    """Parse ``name1=dir1:name2=dir2`` (``os.pathsep``-separated) into named stores.
+
+    Raises ValueError on a malformed entry, a duplicate store name, or a
+    directory listed twice (by resolved path or filesystem identity), or a
+    directory that cannot be resolved. A duplicate directory would list every
+    task twice and make each id ambiguous against itself.
+    """
+    import os
+
+    stores: List[Tuple[str, Path]] = []
+    seen: set[str] = set()
+    seen_dirs: dict[Path | tuple[int, int], str] = {}
+    for entry in value.split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, sep, directory = entry.partition("=")
+        name, directory = name.strip(), directory.strip()
+        if not sep or not name or not directory:
+            raise ValueError(f"{TASKS_PATH_ENV} entry {entry!r} must be NAME=DIR")
+        if ":" in name:
+            raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} must not contain ':'")
+        if name in seen:
+            raise ValueError(f"{TASKS_PATH_ENV} store name {name!r} is listed twice")
+        seen.add(name)
+        path = Path(directory).expanduser()
+        try:
+            resolved = path.resolve()
+            try:
+                info = resolved.stat()
+            except OSError:
+                info = None
+        except (OSError, RuntimeError) as e:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} store {name!r} directory {directory!r} cannot be resolved: {e}"
+            ) from e
+        # Unavailable stat identity (including missing directories) uses realpaths.
+        key = (info.st_dev, info.st_ino) if info and info.st_ino else resolved
+        if key in seen_dirs:
+            raise ValueError(
+                f"{TASKS_PATH_ENV} stores {seen_dirs[key]!r} and {name!r} "
+                f"name the same directory {str(resolved)!r}"
+            )
+        seen_dirs[key] = name
+        stores.append((name, path))
+    return stores
+
+
+def get_task_stores() -> List[Tuple[str, Path]] | None:
+    """Named task stores from ``GPTODO_TASKS_PATH``, or None for the single-store case.
+
+    ``GPTODO_TASKS_DIR`` (also set by ``--tasks-dir``) keeps meaning "just this
+    one store" and takes precedence.
+    """
+    import os
+
+    if os.environ.get("GPTODO_TASKS_DIR"):
+        return None
+    value = os.environ.get(TASKS_PATH_ENV, "")
+    stores = parse_tasks_path(value)
+    return stores or None
+
+
+def load_store_tasks(stores: List[Tuple[str, Path]]) -> List[TaskInfo]:
+    """Read every store and tag each task with the store it came from.
+
+    Read-only overlay: tasks are not copied or moved between stores.
+    """
+    tasks: List[TaskInfo] = []
+    for name, directory in stores:
+        for task in load_tasks(directory):
+            task.store = name
+            tasks.append(task)
+    return tasks
+
+
+def task_store_key(task: TaskInfo) -> str:
+    """Address a task as ``store:id`` when it came from a named store."""
+    return f"{task.store}:{task.name}" if task.store else task.name
+
+
 def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
     """Serialize TaskInfo to a JSON-compatible dictionary.
 
@@ -978,10 +1761,28 @@ def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
     - related: list of related items
     - parent: parent task ID
     - discovered_from: list of tasks this was discovered from
-    - depends: list of dependencies (deprecated, same as requires)
-    - subtasks: {completed: int, total: int}
+    - depends: list of dependencies (first-class; requires is an accepted alias)
+    - subtasks: {completed: int, total: int, skipped: int}
+    - task_type: project | action
+    - next_action: immediate concrete next step
+    - waiting_for: blocker description (set when state=waiting)
+    - waiting_since: ISO timestamp when waiting started
+    - first_waiting_since: ISO timestamp of first waiting entry (never reset)
+    - waiting_spell_count: number of distinct waiting spells
+    - wait_kind: machine | human | external | hypothesis
+    - probe: machine-checkable shell command for blocker resolution
+    - symptom_probe: replay gate (exits non-zero before fix, zero after)
+    - proceed_after: proceed-unless-objection gate ISO timestamp
+    - review_by: review gate ISO timestamp
+    - recheck_after: skip sweep until this ISO timestamp
+    - tracking_issue: active issue/PR URL
+    - upstream_coordination_id: machine claim key for upstream coordination
+    - erik_gate_class: credential | spend | access | public | physical | irreversible
+    - workaround_surface: what to do while waiting
+    - store: owning store name (only present when GPTODO_TASKS_PATH is in use)
     """
-    return {
+    md = task.metadata
+    result: Dict[str, Any] = {
         "id": task.id,
         "name": task.name,
         "state": task.state,
@@ -993,12 +1794,35 @@ def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
         "related": task.related,
         "parent": task.parent,
         "discovered_from": task.discovered_from,
-        "depends": task.depends,  # Deprecated, kept for compatibility
+        "depends": task.depends,  # First-class dependency field; requires is an accepted alias
         "subtasks": {
             "completed": task.subtasks.completed,
             "total": task.subtasks.total,
+            "skipped": task.subtasks.skipped,
         },
         "has_issues": task.has_issues,
+        # Task classification
+        "task_type": _meta_str(md.get("task_type")),
+        "next_action": _meta_str(md.get("next_action")),
+        # YAML can auto-parse dates in free-text fields as well as timestamp fields.
+        "waiting_for": _meta_str(md.get("waiting_for")),
+        "waiting_since": _meta_str(md.get("waiting_since")),
+        "first_waiting_since": _meta_str(md.get("first_waiting_since")),
+        "waiting_spell_count": (
+            _meta_str(md.get("waiting_spell_count"))
+            if isinstance(md.get("waiting_spell_count"), date)
+            else md.get("waiting_spell_count")
+        ),
+        "wait_kind": _meta_str(md.get("wait_kind")),
+        "probe": _meta_str(md.get("probe")),
+        "symptom_probe": _meta_str(md.get("symptom_probe")),
+        "proceed_after": _meta_str(md.get("proceed_after")),
+        "review_by": _meta_str(md.get("review_by")),
+        "recheck_after": _meta_str(md.get("recheck_after")),
+        "tracking_issue": _meta_str(md.get("tracking_issue")),
+        "upstream_coordination_id": _meta_str(md.get("upstream_coordination_id")),
+        "erik_gate_class": _meta_str(md.get("erik_gate_class")),
+        "workaround_surface": _meta_str(md.get("workaround_surface")),
         # Scheduling fields
         "wait": task.wait.isoformat() if task.wait else None,
         "recur": task.recur,
@@ -1012,7 +1836,283 @@ def task_to_dict(task: TaskInfo) -> Dict[str, Any]:
         "spawned_from": task.spawned_from,
         "spawned_tasks": task.spawned_tasks,
         "coordination_mode": task.coordination_mode,
+        "pool": task_pool(task),
     }
+    if task.store is not None:
+        result["store"] = task.store
+    return result
+
+
+class _LazyArchiveTasks(Dict[str, TaskInfo]):
+    """Task lookup that resolves archived tasks on demand.
+
+    See :func:`build_dependency_universe` for why this exists. Live tasks are
+    held directly; an archived task is parsed only when its name is looked up
+    and is not already present.
+
+    Contract: this is a *lookup* structure. ``get``/``[]``/``in`` resolve
+    archived tasks on demand, but iteration, ``len()``, ``keys()`` and
+    ``items()`` only report entries already resolved (the live tasks, plus any
+    archived task fetched earlier). Consumers that need the full archived set
+    must enumerate the archive themselves (``load_tasks(..., recursive=True)``)
+    — the whole point here is to avoid that.
+    """
+
+    def __init__(
+        self,
+        live_tasks: Dict[str, TaskInfo],
+        archive_dir: Path,
+        errors_out: List[Tuple[Path, str]] | None = None,
+        *,
+        preserve_load_order: bool = False,
+    ) -> None:
+        super().__init__(live_tasks)
+        self._archive_dir = archive_dir
+        self._errors_out = errors_out
+        self._preserve_load_order = preserve_load_order
+        self._archive_index: Optional[Dict[str, List[Path]]] = None
+
+    def _archived_paths(self, name: str) -> List[Path]:
+        """Return archived candidates for ``name``, indexing on first use."""
+        if self._archive_index is None:
+            index: Dict[str, List[Path]] = {}
+            if self._archive_dir.is_dir():
+                # ready/next sort duplicate stems for deterministic resolution;
+                # check preserves load_tasks' recursive traversal. Mirror its
+                # exclusion list, otherwise a file under
+                # archive/templates/ could resolve a dependency here that
+                # `gptodo check` (which uses load_tasks) reports as missing.
+                paths = self._archive_dir.glob("**/*.md")
+                for path in paths if self._preserve_load_order else sorted(paths):
+                    if any(d in path.parts for d in EXCLUDED_TASK_DIRS):
+                        continue
+                    if self._preserve_load_order:
+                        # check used the first successfully parsed task in
+                        # load_tasks' traversal, skipping malformed duplicates.
+                        index.setdefault(path.stem, []).append(path)
+                    else:
+                        # ready/next used dict.update: last duplicate wins.
+                        index[path.stem] = [path]
+            self._archive_index = index
+        return self._archive_index.get(name, [])
+
+    def has_archived(self, name: str) -> bool:
+        """Whether an archived file exists for ``name``, even if it fails to parse."""
+        return bool(self._archived_paths(name))
+
+    def _load_archived(self, name: str) -> Optional[TaskInfo]:
+        for path in self._archived_paths(name):
+            # Only the top-level task is looked up, so skip the body subtask scan.
+            for task in load_tasks(
+                self._archive_dir,
+                single_file=path,
+                errors_out=self._errors_out,
+                include_subtasks=False,
+            ):
+                if task.name == name:
+                    self[name] = task
+                    return task
+        return None
+
+    def copy(self) -> "_LazyArchiveTasks":
+        """Preserve lazy resolution through dict copies.
+
+        ``simulate_sequence`` takes a plain-dict snapshot of the universe, so a
+        plain ``dict(...)`` copy would silently drop lazy resolution: an
+        archived dep that a blocked task never resolved pre-simulation would
+        be missing from the snapshot and the task would stay falsely blocked
+        after its live blocker is simulated done. ``copy()`` keeps the lazy
+        behaviour (and shares the archive index, which is built at most once
+        per source dict anyway).
+        """
+        dup = _LazyArchiveTasks(
+            self,
+            self._archive_dir,
+            self._errors_out,
+            preserve_load_order=self._preserve_load_order,
+        )
+        dup._archive_index = self._archive_index
+        return dup
+
+    def get(self, name: str, default: Any = None) -> Any:
+        existing = super().get(name)
+        if existing is not None:
+            return existing
+        return self._load_archived(name) or default
+
+    def __getitem__(self, name: str) -> TaskInfo:
+        try:
+            return super().__getitem__(name)
+        except KeyError:
+            task = self._load_archived(name)
+            if task is None:
+                raise
+            return task
+
+    def __contains__(self, name: object) -> bool:
+        if super().__contains__(name):
+            return True
+        return isinstance(name, str) and self._load_archived(name) is not None
+
+
+def build_dependency_universe(
+    live_tasks: Dict[str, TaskInfo],
+    tasks_dir: Path,
+    errors_out: List[Tuple[Path, str]] | None = None,
+    *,
+    preserve_load_order: bool = False,
+) -> _LazyArchiveTasks:
+    """Build the dependency-lookup dict for a task tree, including archived tasks.
+
+    ``load_tasks(tasks_dir)`` only globs the top level, so a task whose
+    prerequisite was moved to ``tasks/archive/`` looks like it has a *missing*
+    dependency and is permanently blocked (``is_task_ready`` treats a missing
+    dependency as blocking). Archived tasks therefore have to be resolvable too.
+
+    Parsing the whole archive up front costs ~0.8s on a large task tree
+    (thousands of files), while only a handful of names are usually referenced.
+    The returned mapping starts from the live tasks and, on a lookup miss,
+    indexes the archive by filename stem and parses only the requested file.
+    Live tasks always win over a same-named archived task. By default, the last
+    sorted archived duplicate wins (ready/next's dict semantics). ``check`` uses
+    ``preserve_load_order`` for its former first-parseable recursive lookup.
+    """
+    return _LazyArchiveTasks(
+        live_tasks, tasks_dir / "archive", errors_out, preserve_load_order=preserve_load_order
+    )
+
+
+def _dirty_task_names(tasks_dir: Path) -> frozenset[str] | None:
+    """Dirty file names (empty outside git; None when the git check fails).
+
+    Do not cache this across readiness checks: another session can change a
+    previously clean dependency to terminal without committing it.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(tasks_dir), "diff", "--name-only", "--relative", "HEAD", "--", "."],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if result.returncode == 0:
+            names: frozenset[str] | None = frozenset(
+                line for line in result.stdout.splitlines() if line
+            )
+        else:
+            # A diff failure is not proof that this is a non-git directory.
+            # Only the repository probe's explicit non-git diagnostic permits
+            # disk semantics; timeouts, corrupt repositories and missing HEAD
+            # must not release uncommitted dependencies.
+            probe = subprocess.run(
+                ["git", "-C", str(tasks_dir), "rev-parse", "--is-inside-work-tree"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            if probe.returncode != 0:
+                names = frozenset() if "not a git repository" in probe.stderr else None
+            else:
+                # A fresh `git init` has an unborn HEAD: `git diff HEAD` fails,
+                # but the directory is a repository with no committed baseline,
+                # so every task file is untracked. Keep the documented
+                # untracked-file disk semantics instead of blocking forever.
+                head = subprocess.run(
+                    ["git", "-C", str(tasks_dir), "rev-parse", "--verify", "--quiet", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                    env={**os.environ, "LC_ALL": "C"},
+                )
+                names = frozenset() if head.returncode == 1 else None
+    except (OSError, subprocess.TimeoutExpired):
+        names = None
+    return names
+
+
+def _terminal_at_head(path: Path) -> bool:
+    """False only when a task file is terminal on disk but not at HEAD.
+
+    A session that times out can leave ``state: done`` uncommitted in a shared
+    working tree next to its uncommitted work. A dependent task must not become
+    ready on that. Outside git, or when the file is clean, disk state stands.
+    """
+    dirty = _dirty_task_names(path.parent)
+    if dirty is None:
+        return False
+    if path.name not in dirty:
+        return True
+    try:
+        shown = subprocess.run(
+            ["git", "-C", str(path.parent), "show", f"HEAD:./{path.name}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if shown.returncode != 0:
+            # `archive` stages renames before committing them. Follow the index
+            # rename back to HEAD, not the index state (which may be uncommitted
+            # completion). Do not restrict the diff to this directory: the old
+            # path can be outside it, which would hide the rename.
+            prefix = subprocess.run(
+                ["git", "-C", str(path.parent), "rev-parse", "--show-prefix"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            renames = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(path.parent),
+                    "diff",
+                    "--cached",
+                    "--name-status",
+                    "-z",
+                    "--find-renames",
+                    "--no-relative",
+                    "HEAD",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if prefix.returncode != 0 or renames.returncode != 0:
+                return False
+            destination = prefix.stdout.rstrip("\n") + path.name
+            fields = iter(renames.stdout.split("\0"))
+            for status in fields:
+                if not status:
+                    break
+                source = next(fields)
+                if status.startswith(("R", "C")):
+                    target = next(fields)
+                    if status.startswith("R") and target == destination:
+                        shown = subprocess.run(
+                            ["git", "-C", str(path.parent), "show", f"HEAD:{source}"],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        break
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if shown.returncode != 0:
+        return False  # new task file, not committed yet
+    try:
+        state = _get_frontmatter().loads(shown.stdout).metadata.get("state")
+    except Exception:
+        # Malformed committed metadata cannot prove a terminal dependency.
+        return False
+    return state in ("done", "cancelled")
 
 
 def is_task_ready(
@@ -1024,11 +2124,12 @@ def is_task_ready(
 
     A task is ready if:
     - It has no required dependencies, OR
-    - All its required dependencies are in "done" or "cancelled" state
+    - All its required dependencies are in "done" or "cancelled" state, and
+      a dependency whose file is dirty in git is also terminal at HEAD
     - All URL-based requires are CLOSED (if cache provided)
 
     Uses task.requires (canonical) which includes both explicit requires
-    and deprecated depends/blocks entries.
+    and depends/blocks entries.
 
     Args:
         task: Task to check
@@ -1045,7 +2146,7 @@ def is_task_ready(
     if task_is_waiting_for_date(task):
         return False
 
-    # Use requires (canonical field, includes deprecated depends/blocks)
+    # Use requires (includes depends/blocks)
     requires = task.requires
     if not requires:
         return True
@@ -1067,6 +2168,9 @@ def is_task_ready(
             return False
         if dep_task.state not in ["done", "cancelled"]:
             # Dependency not completed = blocked
+            return False
+        if dep_task.path is not None and not _terminal_at_head(Path(dep_task.path)):
+            # Terminal only in the working tree, not committed = blocked
             return False
 
     # Check URL-based requires if cache provided
@@ -1218,9 +2322,13 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
             paths_to_try = [
                 task_path,  # As-is
                 tasks_dir / task_path,  # Relative to tasks dir
-                tasks_dir / task_path.name,  # Just the filename
                 repo_root / task_path,  # Relative to repo root
             ]
+            # Match by filename only for a bare filename. A path with a
+            # directory (tasks/archive/x.md) names one file; matching the
+            # live task of the same name would edit a different file.
+            if task_path.parent == Path("."):
+                paths_to_try.append(tasks_dir / task_path.name)
             # Try to find task by any of the paths
             task = None
             for path in paths_to_try:
@@ -1246,10 +2354,10 @@ def resolve_tasks(task_ids: List[str], tasks: List[TaskInfo], tasks_dir: Path) -
 class StateChecker:
     """Check state directories for issues and status."""
 
-    def __init__(self, repo_root: Path, config: DirectoryConfig):
+    def __init__(self, repo_root: Path, config: DirectoryConfig, base_dir: Path | None = None):
         self.root = repo_root
         self.config = config
-        self.base_dir = repo_root / config.type_name
+        self.base_dir = base_dir if base_dir is not None else repo_root / config.type_name
 
     def check_all(self) -> Dict[str, List[TaskInfo]]:
         """Check all files and categorize by state."""
@@ -1448,14 +2556,11 @@ def update_task_state(task_path: Path, new_state: str) -> bool:
     If new_state is a deprecated alias (new, paused),
     it will be normalized to the canonical state (backlog) with a warning.
     """
-    frontmatter = _get_frontmatter()
+    from gptodo.lifecycle import mutate_task
+
     try:
-        # Normalize deprecated states with warning
         canonical_state = normalize_state(new_state, warn=True)
-        post = frontmatter.load(task_path)
-        post["state"] = canonical_state
-        with open(task_path, "w") as f:
-            f.write(frontmatter.dumps(post))
+        mutate_task(task_path, patch={"state": canonical_state})
         return True
     except Exception:
         return False
@@ -1485,26 +2590,72 @@ def load_cache(cache_path: Path) -> Dict[str, Any]:
     return {}
 
 
-def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
-    """Save cache to file with atomic write for crash safety."""
+def _write_cache_atomic(cache_path: Path, cache: Dict[str, Any]) -> None:
+    """Replace a cache file without exposing partial JSON to readers."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{cache_path.name}.", suffix=".tmp", dir=cache_path.parent
+    )
+    temp_path = Path(temp_name)
     try:
-        # Write to temp file first, then rename for atomicity
-        temp_path = cache_path.with_suffix(".tmp")
-        with open(temp_path, "w") as f:
+        with os.fdopen(fd, "w") as f:
             json.dump(cache, f, indent=2)
-        temp_path.rename(cache_path)
+        os.replace(temp_path, cache_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def update_cache(
+    cache_path: Path,
+    updates: Dict[str, Any] | None = None,
+    remove: set[str] | None = None,
+) -> Dict[str, Any]:
+    """Apply a cache delta under a sidecar lock and return the merged state."""
+    lock_path = cache_path.with_name(f".{cache_path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(lock_path, "a+") as lock_file:
+            if _HAVE_FLOCK:
+                _fcntl.flock(lock_file, _fcntl.LOCK_EX)
+            merged = load_cache(cache_path)
+            for key in remove or set():
+                merged.pop(key, None)
+            merged.update(updates or {})
+            _write_cache_atomic(cache_path, merged)
+            return merged
     except OSError as e:
         # Log but don't crash - cache is non-critical
-        import sys
+        logger.warning("Could not update cache: %s", e)
+        return load_cache(cache_path)
 
-        print(f"Warning: Could not save cache: {e}", file=sys.stderr)
+
+def save_cache(cache_path: Path, cache: Dict[str, Any]) -> None:
+    """Replace the cache under a sidecar lock.
+
+    Read-modify-write callers should use :func:`update_cache` so unrelated
+    entries written by concurrent processes are preserved.
+    """
+    lock_path = cache_path.with_name(f".{cache_path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(lock_path, "a+") as lock_file:
+            if _HAVE_FLOCK:
+                _fcntl.flock(lock_file, _fcntl.LOCK_EX)
+            _write_cache_atomic(cache_path, cache)
+    except OSError as e:
+        logger.warning("Could not save cache: %s", e)
 
 
-def extract_external_urls(task: TaskInfo) -> List[str]:
-    """Extract external URLs from task's requires, related, and tracking fields."""
+def extract_tracking_urls(task: TaskInfo) -> List[str]:
+    """Extract the external URLs a task *owns* through its ``tracking`` field.
+
+    Ownership is what ``status --github`` and ``import`` use to decide whether
+    an issue already has a task. A ``related`` or ``blocks`` URL is only a
+    reference: a task that mentions issue #7 does not track it, so #7 still
+    needs its own task.
+    """
     urls = []
-
-    # Check tracking field (full URLs)
     tracking = task.metadata.get("tracking")
     if tracking:
         if isinstance(tracking, list):
@@ -1513,6 +2664,12 @@ def extract_external_urls(task: TaskInfo) -> List[str]:
                     urls.append(item)
         elif isinstance(tracking, str) and tracking.startswith(("http://", "https://")):
             urls.append(tracking)
+    return urls
+
+
+def extract_external_urls(task: TaskInfo) -> List[str]:
+    """Extract external URLs from task's tracking, blocks, and related fields."""
+    urls = extract_tracking_urls(task)
 
     # Check blocks field
     blocks = task.metadata.get("blocks")

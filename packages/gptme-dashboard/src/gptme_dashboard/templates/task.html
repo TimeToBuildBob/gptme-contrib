@@ -135,7 +135,8 @@ header h1 {
 <header>
   <h1>{{ task.title }}</h1>
   <div class="meta">
-    <span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span>
+    <span class="tag {% if task.state in ('active', 'ready_for_review') %}tag-active{% elif task.state in ('waiting', 'todo') %}tag-medium{% elif task.state in ('backlog', 'someday', 'draft') %}tag-source{% elif task.state in ('done', 'cancelled') %}tag-deprecated{% endif %}">{{ task.state }}</span>
+    {% if task.store %}<span class="tag tag-source">{{ task.store }}</span>{% endif %}
     {% if task.priority %}<span class="tag {% if task.priority == 'high' %}tag-active{% elif task.priority == 'medium' %}tag-medium{% endif %}">{{ task.priority }}</span>{% endif %}
     {% if task.task_type %}<span class="tag">{{ task.task_type }}</span>{% endif %}
     {% for t in task.tags %}<span class="tag tag-category">{{ t }}</span>{% endfor %}
@@ -152,7 +153,7 @@ header h1 {
   {% if task.state == 'waiting' and task.waiting_for %}<p class="task-callout">⏳ <strong>Waiting for:</strong> {{ task.waiting_for }}</p>{% endif %}
   {% if task.depends %}
   <p class="depends-list">Depends on:
-    {% for dep in task.depends %}<a href="{{ root_prefix }}tasks/{{ dep }}.html">{{ dep }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+    {% for dep in task.depends %}{% if dependency_links.get(dep) %}<a href="{{ dependency_links[dep] }}">{{ dep }}</a>{% else %}<span>{{ dep }}</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
   </p>
   {% endif %}
 </header>

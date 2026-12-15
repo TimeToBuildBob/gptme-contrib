@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -11,19 +12,45 @@ from pathlib import Path
 
 import pytest
 from gptme_voice.realtime.audio import AudioConverter
+from gptme_voice.realtime.openai_client import (
+    _detect_agent_name,
+    _without_handoff_tool,
+)
 from gptme_voice.realtime.server import (
+    _VOICE_DIGEST_MAX_AGE_SECONDS,
     RecentCallRecord,
     SessionBootstrap,
     TranscriptTurn,
     VoiceServer,
+    _append_transcript_turn,
     _assistant_committed_hangup,
+    _build_callback_greeting_instructions,
     _build_caller_instructions,
+    _build_fresh_call_greeting_instructions,
     _build_resume_instructions,
     _build_runtime_identity_instructions,
+    _extract_people_field,
     _get_twilio_field,
+    _load_voice_digest,
     _lookup_caller_identity,
+    _prepend_activity_digest,
+    _resolve_protocol_identity,
     _should_trigger_hangup_transcript_fallback,
     _truncate_resume_transcript,
+    _websocket_has_vision,
+)
+from gptme_voice.realtime.sounds import PCM_CUES, SAMPLE_RATE
+from gptme_voice.realtime.tool_bridge import GptmeToolBridge
+from gptme_voice.realtime.twilio_integration import (
+    sign_stream_params,
+    verify_stream_params,
+)
+
+from .voice_fakes import (
+    _DummyBrowserWebSocket,
+    _DummyToolBridge,
+    _FakeRealtimeClient,
+    _PeerWebSocket,
 )
 
 
@@ -39,6 +66,16 @@ class _DummyWebSocket:
         self.binary_messages.append(message)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("1", True), ("true", True), ("yes", True), ("0", False), (None, False)],
+)
+def test_local_vision_capability_is_explicit(value, expected) -> None:
+    websocket = _DummyWebSocket()
+    websocket.query_params = {} if value is None else {"vision": value}
+    assert _websocket_has_vision(websocket) is expected
+
+
 class _ClosableWebSocket(_DummyWebSocket):
     def __init__(self) -> None:
         super().__init__()
@@ -48,37 +85,18 @@ class _ClosableWebSocket(_DummyWebSocket):
         self.closed = True
 
 
-class _DummyBrowserWebSocket:
-    def __init__(self, incoming: list[dict[str, object]]) -> None:
-        self.query_params: dict[str, str] = {}
-        self._incoming = incoming
-        self.accepted = False
-        self.text_messages: list[str] = []
-        self.binary_messages: list[bytes] = []
-
-    async def accept(self) -> None:
-        self.accepted = True
-
-    async def receive(self) -> dict[str, object]:
-        if self._incoming:
-            return self._incoming.pop(0)
-        return {"type": "websocket.disconnect"}
-
-    async def send_text(self, message: str) -> None:
-        self.text_messages.append(message)
-
-    async def send_bytes(self, message: bytes) -> None:
-        self.binary_messages.append(message)
-
-
 class _DummyTwilioWebSocket(_DummyWebSocket):
     def __init__(self, incoming: list[dict[str, object]]) -> None:
         super().__init__()
         self._incoming = [json.dumps(message) for message in incoming]
         self.accepted = False
+        self.close_code: int | None = None
 
     async def accept(self) -> None:
         self.accepted = True
+
+    async def close(self, code: int = 1000) -> None:
+        self.close_code = code
 
     def iter_text(self):
         async def _gen():
@@ -92,45 +110,1237 @@ class _DummyTwilioWebSocket(_DummyWebSocket):
         return {}
 
 
-class _FakeRealtimeClient:
-    def __init__(self) -> None:
-        self.sent_audio: list[bytes] = []
-        self.commit_count = 0
-        self.disconnect_kwargs: dict[str, object] | None = None
-        self.activate_session_count = 0
-        self.on_function_call = None
+@pytest.mark.parametrize("host", ["203.0.113.1", None])
+def test_local_websocket_rejects_non_loopback_peer(host: str | None) -> None:
+    server = VoiceServer()
+    websocket = _PeerWebSocket(host)
 
-    async def connect(self) -> None:
+    asyncio.run(server.handle_local_websocket(websocket))
+
+    assert websocket.accepted is False
+    assert websocket.close_code == 1008
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"])
+def test_local_websocket_accepts_loopback_peer(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    server = VoiceServer()
+    websocket = _PeerWebSocket(host)
+    fake_client = _FakeRealtimeClient()
+
+    monkeypatch.setattr(
+        server,
+        "_build_session_instructions",
+        lambda **_kwargs: asyncio.sleep(0, result="You are Bob."),
+    )
+    monkeypatch.setattr(server, "_make_client", lambda *_args, **_kwargs: fake_client)
+    monkeypatch.setattr(
+        server, "_on_call_end", lambda *_args, **_kwargs: asyncio.sleep(0)
+    )
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+
+    asyncio.run(server.handle_local_websocket(websocket))
+
+    assert websocket.accepted is True
+    assert websocket.close_code is None
+
+
+def test_local_text_turn_is_persisted_in_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = VoiceServer()
+    websocket = _PeerWebSocket(
+        "127.0.0.1",
+        incoming=[{"type": "text", "text": "  what do you see?  "}],
+    )
+    fake_client = _FakeRealtimeClient()
+    persisted: list[TranscriptTurn] = []
+
+    async def _fake_build_session_instructions(
+        *, caller_id: str, handoff_id: str | None
+    ) -> str:
+        return "You are Bob."
+
+    async def _fake_on_call_end(
+        _caller_id: str,
+        _source: str,
+        transcript: list[TranscriptTurn],
+        _metadata: dict,
+        **_kwargs,
+    ) -> None:
+        persisted.extend(transcript)
+
+    monkeypatch.setattr(
+        server, "_build_session_instructions", _fake_build_session_instructions
+    )
+    monkeypatch.setattr(server, "_make_client", lambda *_args, **_kwargs: fake_client)
+    monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+
+    asyncio.run(server.handle_local_websocket(websocket))
+
+    assert websocket.accepted is True
+    assert fake_client.sent_text == ["  what do you see?  "]
+    assert persisted == [TranscriptTurn(role="user", text="what do you see?")]
+
+
+def test_local_text_timeout_keeps_connection_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = VoiceServer()
+    websocket = _PeerWebSocket(
+        "127.0.0.1",
+        incoming=[
+            {"type": "text", "text": "too early"},
+            {"type": "text", "text": "ready now"},
+        ],
+    )
+    fake_client = _FakeRealtimeClient()
+    persisted: list[TranscriptTurn] = []
+
+    async def _send_text_message(text: str) -> None:
+        if text == "too early":
+            raise RuntimeError("session was not ready in time")
+        fake_client.sent_text.append(text)
+
+    async def _fake_on_call_end(
+        _caller_id: str,
+        _source: str,
+        transcript: list[TranscriptTurn],
+        _metadata: dict,
+        **_kwargs,
+    ) -> None:
+        persisted.extend(transcript)
+
+    fake_client.send_text_message = _send_text_message  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        server,
+        "_build_session_instructions",
+        lambda **_kwargs: asyncio.sleep(0, result="You are Bob."),
+    )
+    monkeypatch.setattr(server, "_make_client", lambda *_args, **_kwargs: fake_client)
+    monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge)
+
+    asyncio.run(server.handle_local_websocket(websocket))
+
+    assert fake_client.sent_text == ["ready now"]
+    assert persisted == [TranscriptTurn(role="user", text="ready now")]
+
+
+def test_body_adapter_only_reaches_trusted_transports(monkeypatch) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    # Starlette's websocket.client is Address(host, port) — a (host, port) tuple.
+    remote = type("WebSocket", (), {"client": ("203.0.113.1", 443)})()
+    loopback = type("WebSocket", (), {"client": ("127.0.0.1", 12345)})()
+    ipv6 = type("WebSocket", (), {"client": ("::1", 12345)})()
+    mapped_ipv6 = type("WebSocket", (), {"client": ("::ffff:127.0.0.1", 12345)})()
+    named = type(
+        "WebSocket", (), {"client": type("Client", (), {"host": "127.0.0.1"})()}
+    )()
+
+    assert server._body_adapter_for_websocket(remote, transport="local") is None
+    assert server._body_adapter_for_websocket(remote, transport="browser") is None
+    assert (
+        server._body_adapter_for_websocket(loopback, transport="local")
+        is server.body_adapter
+    )
+    assert (
+        server._body_adapter_for_websocket(ipv6, transport="browser")
+        is server.body_adapter
+    )
+    assert (
+        server._body_adapter_for_websocket(mapped_ipv6, transport="local")
+        is server.body_adapter
+    )
+    assert (
+        server._body_adapter_for_websocket(named, transport="local")
+        is server.body_adapter
+    )
+    # Twilio is fail-closed: no allowlist means no body tools, even though
+    # the request may have a valid Twilio signature.
+    assert server._body_adapter_for_websocket(remote, transport="twilio") is None
+    assert (
+        server._body_adapter_for_websocket(
+            remote, transport="twilio", caller_id="+15551212"
+        )
+        is None
+    )
+
+
+def test_twilio_body_tools_require_allowlisted_caller(monkeypatch) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212,+15559999"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+    server = VoiceServer()
+    remote = type(
+        "WebSocket", (), {"client": type("Client", (), {"host": "203.0.113.1"})()}
+    )()
+
+    assert (
+        server._body_adapter_for_websocket(
+            remote, transport="twilio", caller_id="+15551212"
+        )
+        is server.body_adapter
+    )
+    assert (
+        server._body_adapter_for_websocket(
+            remote, transport="twilio", caller_id="+15550000"
+        )
+        is None
+    )
+    assert server._body_adapter_for_websocket(remote, transport="twilio") is None
+
+
+def test_twilio_body_grant_is_reusable_for_same_call_and_fail_closed(
+    monkeypatch,
+) -> None:
+    """Twilio reconnects resend the same start customParameters.
+
+    Popping the grant on first consume leaves an airborne vehicle with no
+    body_stop. The grant stays live for the CallSid until revoke/TTL.
+    Unknown tokens still fail closed.
+    """
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(None) is None
+    assert server._consume_twilio_body_grant("invented") is None
+    server._revoke_twilio_body_grants_for_call("CA123")
+    assert server._consume_twilio_body_grant(token) is None
+
+
+def test_twilio_body_grant_pins_until_revoke_after_first_consume(monkeypatch) -> None:
+    """Mint TTL is only for first start. After consume, the grant must survive
+    a call longer than 120s so a late Twilio reconnect still has body_stop.
+    """
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+    from_number, call_sid, expires = server._twilio_body_grants[token]
+    assert from_number == "+15551212"
+    assert call_sid == "CA123"
+    assert expires == float("inf")
+    server._twilio_body_grant_ttl_s = 0.0
+    server._expire_twilio_body_grants()
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+    server._revoke_twilio_body_grants_for_call("CA123")
+    assert server._consume_twilio_body_grant(token) is None
+
+
+def test_twilio_body_grant_idle_revoke_without_reconnect(monkeypatch) -> None:
+    """Pinned grants must not live forever if stop/hangup never arrive."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    server._twilio_body_grant_idle_s = 0.05
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+
+    async def _run() -> None:
+        server._schedule_twilio_body_grant_idle_revoke("CA123")
+        assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+        await asyncio.sleep(0.2)
+        assert server._consume_twilio_body_grant(token) is None
+
+    asyncio.run(_run())
+
+
+def test_twilio_body_grant_idle_revoke_cancelled_if_call_reconnects(
+    monkeypatch,
+) -> None:
+    """A reconnect inside the idle window must keep body_stop."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    server._twilio_body_grant_idle_s = 0.05
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+
+    async def _run() -> None:
+        server._schedule_twilio_body_grant_idle_revoke("CA123")
+        server._connections["CA123"] = (object(), object())
+        server._cancel_twilio_body_grant_idle_revoke("CA123")
+        await asyncio.sleep(0.2)
+        assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+        server._revoke_twilio_body_grants_for_call("CA123")
+
+    asyncio.run(_run())
+
+
+def test_twilio_body_grant_idle_revoke_after_websocket_drop_without_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """handle_twilio_websocket finally must idle-revoke when stop never comes."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: list[object] = []
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured.append(kwargs.get("body_adapter"))
+
+    server = VoiceServer()
+    server._twilio_body_grant_idle_s = 0.05
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    custom = {"from_number": "+15551212", "body_grant": token}
+
+    def _start_only() -> _DummyTwilioWebSocket:
+        return _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": custom,
+                    },
+                },
+            ]
+        )
+
+    fake_client = _FakeRealtimeClient()
+
+    async def _fake_build_session_bootstrap(
+        *,
+        caller_id: str,
+        from_number: str = "",
+        handoff_id: str | None = None,
+        standup_brief: str | None = None,
+        anonymous_is_operator: bool = True,
+    ) -> SessionBootstrap:
+        return SessionBootstrap("You are Bob.")
+
+    def _fake_make_client(_session_cfg, **_kwargs):
+        return fake_client
+
+    async def _fake_on_call_end(*_args, **_kwargs) -> None:
         return None
 
-    async def activate_session(self) -> None:
-        self.activate_session_count += 1
+    monkeypatch.setattr(
+        server, "_build_session_bootstrap", _fake_build_session_bootstrap
+    )
+    monkeypatch.setattr(server, "_make_client", _fake_make_client)
+    monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge)
 
-    async def send_audio(self, audio_data: bytes) -> None:
-        self.sent_audio.append(audio_data)
+    async def _run() -> None:
+        await server.handle_twilio_websocket(_start_only())
+        assert captured[0] is not None
+        assert server._consume_twilio_body_grant(token) == ("+15551212", "CA123")
+        await asyncio.sleep(0.2)
+        assert server._consume_twilio_body_grant(token) is None
 
-    async def commit_audio(self) -> None:
-        self.commit_count += 1
+    asyncio.run(_run())
 
-    async def disconnect(self, **kwargs: object) -> None:
-        self.disconnect_kwargs = kwargs
 
-    async def inject_message(self, _text: str) -> None:
+def test_twilio_body_grant_survives_reconnect_start_then_revokes_on_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second start event with the same grant (Twilio reconnect) keeps body tools.
+
+    Twilio ``stop`` is the real call end and must revoke the grant so a later
+    replay of the stolen customParameters cannot re-attach motion tools.
+    """
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: list[object] = []
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured.append(kwargs.get("body_adapter"))
+
+    server = VoiceServer()
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    custom = {"from_number": "+15551212", "body_grant": token}
+
+    def _start_only() -> _DummyTwilioWebSocket:
+        return _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": custom,
+                    },
+                },
+            ]
+        )
+
+    def _start_then_stop() -> _DummyTwilioWebSocket:
+        return _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ456",
+                        "callSid": "CA123",
+                        "customParameters": custom,
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+
+    fake_client = _FakeRealtimeClient()
+
+    async def _fake_build_session_bootstrap(
+        *,
+        caller_id: str,
+        from_number: str = "",
+        handoff_id: str | None = None,
+        standup_brief: str | None = None,
+        anonymous_is_operator: bool = True,
+    ) -> SessionBootstrap:
+        return SessionBootstrap("You are Bob.")
+
+    def _fake_make_client(_session_cfg, **_kwargs):
+        return fake_client
+
+    async def _fake_on_call_end(*_args, **_kwargs) -> None:
         return None
 
+    monkeypatch.setattr(
+        server, "_build_session_bootstrap", _fake_build_session_bootstrap
+    )
+    monkeypatch.setattr(server, "_make_client", _fake_make_client)
+    monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+    monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge)
 
-class _DummyToolBridge:
-    def __init__(self, *args, **kwargs) -> None:
-        return None
+    async def _run() -> None:
+        await server.handle_twilio_websocket(_start_only())
+        await server.handle_twilio_websocket(_start_then_stop())
+        await server.handle_twilio_websocket(_start_only())
 
-    async def handle_function_call(self, _name: str, _args: dict) -> None:
-        return None
+    asyncio.run(_run())
+    assert captured[0] is not None  # first start consumes live grant
+    assert captured[1] is not None  # reconnect start reuses the same grant
+    assert captured[2] is None  # after stop, replay fails closed
+    assert server._consume_twilio_body_grant(token) is None
 
-    def pending_task_ids(self) -> list[str]:
-        return []
 
-    def get_timings(self) -> list[dict[str, object]]:
-        return []
+def test_twilio_body_grant_expires(monkeypatch) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    server._twilio_body_grant_ttl_s = 0.0
+    token = server._mint_twilio_body_grant("+15551212", "CA123")
+    assert server._consume_twilio_body_grant(token) is None
+
+
+def test_twilio_body_grant_refuses_empty_call_sid(monkeypatch) -> None:
+    """Empty CallSid skipped the start-event bind; mint must fail closed."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+    assert server._mint_twilio_body_grant("+15551212", "") == ""
+    assert server._mint_twilio_body_grant("+15551212", "   ") == ""
+    assert server._mint_twilio_body_grant("", "CA123") == ""
+    assert server._twilio_body_grants == {}
+    # A leftover empty-sid grant must not consume.
+    server._twilio_body_grants["stale"] = ("+15551212", "", float("inf"))
+    assert server._consume_twilio_body_grant("stale") is None
+    assert "stale" not in server._twilio_body_grants
+
+
+def test_incoming_does_not_mint_body_grant_without_auth_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsigned /incoming must not mint body grants from a spoofable From."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        if name == "TWILIO_AUTH_TOKEN":
+            return None
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    class _Req:
+        headers = {"host": "voice.example"}
+
+        async def form(self) -> dict[str, str]:
+            return {"From": "+15551212", "CallSid": "CA123"}
+
+    async def _run() -> tuple[str, dict]:
+        server = VoiceServer()
+
+        async def _noop(_from_number: str) -> None:
+            return None
+
+        monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
+        response = await server.handle_incoming_call(_Req())
+        body = (
+            response.body.decode()
+            if isinstance(response.body, bytes)
+            else str(response.body)
+        )
+        return body, dict(server._twilio_body_grants)
+
+    twiml, grants = asyncio.run(_run())
+    assert "body_grant" not in twiml
+    assert grants == {}
+
+
+def test_incoming_mints_body_grant_only_when_signature_valid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        if name == "TWILIO_AUTH_TOKEN":
+            return "secret"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    class _Validator:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def validate(self, _url: str, _params: dict, signature: str) -> bool:
+            return signature == "good"
+
+    monkeypatch.setattr(
+        "twilio.request_validator.RequestValidator",
+        _Validator,
+    )
+
+    class _Req:
+        def __init__(self, signature: str) -> None:
+            self.headers = {
+                "host": "voice.example",
+                "X-Twilio-Signature": signature,
+            }
+
+        async def form(self) -> dict[str, str]:
+            return {"From": "+15551212", "CallSid": "CA123"}
+
+    async def _run(signature: str) -> tuple[int, str, int]:
+        server = VoiceServer()
+
+        async def _noop(_from_number: str) -> None:
+            return None
+
+        monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
+        response = await server.handle_incoming_call(_Req(signature))
+        body = (
+            response.body.decode()
+            if isinstance(response.body, bytes)
+            else str(response.body)
+        )
+        return response.status_code, body, len(server._twilio_body_grants)
+
+    forbidden_code, forbidden_body, forbidden_grants = asyncio.run(_run("bad"))
+    assert forbidden_code == 403
+    assert "body_grant" not in forbidden_body
+    assert forbidden_grants == 0
+
+    ok_code, ok_body, ok_grants = asyncio.run(_run("good"))
+    assert ok_code == 200
+    assert "body_grant" in ok_body
+    assert ok_grants == 1
+    # The TwiML authenticates every stream parameter it hands to /twilio.
+    params = dict(re.findall(r'<Parameter name="([^"]+)" value="([^"]+)"', ok_body))
+    assert "stream_token" in params
+    assert verify_stream_params(params, "secret")
+
+
+def test_incoming_does_not_mint_body_grant_without_call_sid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signed /incoming with empty CallSid must not mint a replayable grant."""
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        if name == "TWILIO_AUTH_TOKEN":
+            return "secret"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    class _Validator:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def validate(self, _url: str, _params: dict, signature: str) -> bool:
+            return True
+
+    monkeypatch.setattr(
+        "twilio.request_validator.RequestValidator",
+        _Validator,
+    )
+
+    class _Req:
+        headers = {
+            "host": "voice.example",
+            "X-Twilio-Signature": "good",
+        }
+
+        async def form(self) -> dict[str, str]:
+            return {"From": "+15551212", "CallSid": "   "}
+
+    async def _run() -> tuple[str, dict]:
+        server = VoiceServer()
+
+        async def _noop(_from_number: str) -> None:
+            return None
+
+        monkeypatch.setattr(server, "_prewarm_for_inbound", _noop)
+        response = await server.handle_incoming_call(_Req())
+        body = (
+            response.body.decode()
+            if isinstance(response.body, bytes)
+            else str(response.body)
+        )
+        return body, dict(server._twilio_body_grants)
+
+    twiml, grants = asyncio.run(_run())
+    assert "body_grant" not in twiml
+    assert grants == {}
+
+
+def test_twilio_websocket_does_not_grant_body_tools_from_spoofed_from_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw /twilio start events can invent customParameters.from_number.
+
+    Body tools must require the call-scoped grant minted by signed /incoming.
+    """
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: dict[str, object] = {}
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured["body_adapter"] = kwargs.get("body_adapter")
+
+    async def _exercise(*, grant: bool) -> None:
+        captured.clear()
+        server = VoiceServer()
+        custom: dict[str, str] = {"from_number": "+15551212"}
+        if grant:
+            custom["body_grant"] = server._mint_twilio_body_grant("+15551212", "CA123")
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": custom,
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        async def _fake_build_session_bootstrap(
+            *,
+            caller_id: str,
+            from_number: str = "",
+            handoff_id: str | None = None,
+            standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
+        ) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        def _fake_make_client(_session_cfg, **_kwargs):
+            return fake_client
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", _fake_make_client)
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(_exercise(grant=False))
+    assert captured.get("body_adapter") is None
+
+    asyncio.run(_exercise(grant=True))
+    assert captured.get("body_adapter") is not None
+
+
+def test_twilio_body_grant_requires_matching_from_and_call_sid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212,+15559999"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: dict[str, object] = {}
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured["body_adapter"] = kwargs.get("body_adapter")
+
+    async def _exercise(
+        *, from_number: str, call_sid: str, grant_from: str, grant_sid: str
+    ) -> None:
+        captured.clear()
+        server = VoiceServer()
+        custom = {
+            "from_number": from_number,
+            "body_grant": server._mint_twilio_body_grant(grant_from, grant_sid),
+        }
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": call_sid,
+                        "customParameters": custom,
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        async def _fake_build_session_bootstrap(
+            *,
+            caller_id: str,
+            from_number: str = "",
+            handoff_id: str | None = None,
+            standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
+        ) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        def _fake_make_client(_session_cfg, **_kwargs):
+            return fake_client
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", _fake_make_client)
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(
+        _exercise(
+            from_number="+15559999",
+            call_sid="CA123",
+            grant_from="+15551212",
+            grant_sid="CA123",
+        )
+    )
+    assert captured.get("body_adapter") is None
+
+    asyncio.run(
+        _exercise(
+            from_number="+15551212",
+            call_sid="CA999",
+            grant_from="+15551212",
+            grant_sid="CA123",
+        )
+    )
+    assert captured.get("body_adapter") is None
+
+    asyncio.run(
+        _exercise(
+            from_number="+15551212",
+            call_sid="CA123",
+            grant_from="+15551212",
+            grant_sid="CA123",
+        )
+    )
+    assert captured.get("body_adapter") is not None
+
+
+def test_twilio_spoof_cannot_steal_body_capable_prewarm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    claimed: list[str] = []
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": {"from_number": "+15551212"},
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        def _fake_claim(from_number: str):
+            claimed.append(from_number)
+            return fake_client
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        async def _fake_build_session_bootstrap(
+            *,
+            caller_id: str,
+            from_number: str = "",
+            handoff_id: str | None = None,
+            standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
+        ) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        def _fake_make_client(_session_cfg, **_kwargs):
+            return fake_client
+
+        monkeypatch.setattr(server, "_claim_prewarm", _fake_claim)
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", _fake_make_client)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(_exercise())
+    assert claimed == []
+
+
+def test_twilio_websocket_does_not_grant_rag_tools_from_spoofed_from_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raw /twilio start events can invent customParameters.from_number.
+
+    workspace_search must require the call-scoped grant minted by signed
+    /incoming — not the client-supplied from_number — same as body tools.
+    """
+    pytest.importorskip("gptme_rag")
+    monkeypatch.setenv("GPTME_VOICE_RAG", "1")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: dict[str, object] = {}
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured["rag"] = kwargs.get("rag")
+
+    async def _exercise(*, grant: bool) -> None:
+        captured.clear()
+        server = VoiceServer(workspace=str(tmp_path))
+        custom: dict[str, str] = {"from_number": "+15551212"}
+        if grant:
+            custom["body_grant"] = server._mint_twilio_body_grant("+15551212", "CA123")
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": custom,
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        async def _fake_build_session_bootstrap(
+            *,
+            caller_id: str,
+            from_number: str = "",
+            handoff_id: str | None = None,
+            standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
+        ) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        def _fake_make_client(_session_cfg, **_kwargs):
+            return fake_client
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", _fake_make_client)
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(_exercise(grant=False))
+    assert captured.get("rag") is None
+
+    asyncio.run(_exercise(grant=True))
+    assert captured.get("rag") is not None
+
+
+def test_twilio_signed_outbound_leg_grants_rag_tools_to_allowlisted_party(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outbound legs carry no body grant; the signed TwiML params authorize them.
+
+    create_outbound_call signs outbound_identity_params (direction=outbound,
+    remote_party) with the Twilio auth token. With no /incoming webhook there
+    is nothing to mint a grant, so the verified signature must unlock
+    workspace_search for an allowlisted dialed party — and nothing else:
+    non-allowlisted parties, unsigned starts and inbound starts stay closed.
+    """
+    pytest.importorskip("gptme_rag")
+    monkeypatch.setenv("GPTME_VOICE_RAG", "1")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        if name == "TWILIO_AUTH_TOKEN":
+            return "secret"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    captured: dict[str, object] = {}
+
+    class _CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs) -> None:
+            captured["rag"] = kwargs.get("rag")
+
+    async def _exercise(custom: dict[str, str]) -> _DummyTwilioWebSocket:
+        captured.clear()
+        server = VoiceServer(workspace=str(tmp_path))
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZout",
+                        "callSid": "CAout",
+                        "customParameters": custom,
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        async def _fake_build_session_bootstrap(**_kwargs) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", lambda _cfg, **_kw: fake_client)
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _CapturingBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+        return websocket
+
+    from gptme_voice.realtime.twilio_integration import outbound_identity_params
+
+    # Signed outbound leg to an allowlisted party: tools wired.
+    ws = asyncio.run(
+        _exercise(sign_stream_params(outbound_identity_params("+15551212"), "secret"))
+    )
+    assert ws.close_code is None
+    assert captured.get("rag") is not None
+
+    # Signed outbound leg to a party not on the allowlist: still closed.
+    asyncio.run(
+        _exercise(
+            sign_stream_params(outbound_identity_params("+46700000001"), "secret")
+        )
+    )
+    assert captured.get("rag") is None
+
+    # Unsigned outbound params are rejected outright (no session, no tools).
+    ws = asyncio.run(_exercise(outbound_identity_params("+15551212")))
+    assert ws.close_code == 1008
+    assert captured.get("rag") is None
+
+    # A signed *inbound* start without a grant still gets nothing: the
+    # direction label alone never authorizes.
+    asyncio.run(_exercise(sign_stream_params({"from_number": "+15551212"}, "secret")))
+    assert captured.get("rag") is None
+
+    # The fields the outbound branch authorizes on are inside the HMAC, so a
+    # start that mutates any of them after signing fails verification and is
+    # rejected outright — the grant is not a client-controlled label.
+    # (TTL enforcement is pinned by
+    # test_twilio_reconnect_of_verified_call_outlives_token_ttl.)
+    signed = sign_stream_params(outbound_identity_params("+15551212"), "secret")
+    for field, value in (
+        ("remote_party", "+46700000001"),
+        ("from_number", "+46700000001"),
+        ("direction", "inbound"),
+    ):
+        captured.clear()
+        ws = asyncio.run(_exercise({**signed, field: value}))
+        assert ws.close_code == 1008, f"tampered {field} was admitted"
+        assert captured.get("rag") is None, f"tampered {field} received tools"
+
+
+def test_twilio_spoof_cannot_steal_rag_capable_prewarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spoofed start event must not claim a prewarm that already advertised
+    workspace_search to the model — the claiming tool_bridge would compute
+    rag_for_ws from granted_from (None here), so the tool would be advertised
+    with nothing behind it."""
+    pytest.importorskip("gptme_rag")
+    monkeypatch.setenv("GPTME_VOICE_RAG", "1")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_CALLER_ALLOWLIST":
+            return "+15551212"
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+
+    claimed: list[str] = []
+
+    async def _exercise() -> None:
+        server = VoiceServer(workspace=str(tmp_path))
+        assert server.body_adapter is None
+        assert server._rag is not None and server._rag.enabled
+        websocket = _DummyTwilioWebSocket(
+            [
+                {"event": "connected"},
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZ123",
+                        "callSid": "CA123",
+                        "customParameters": {"from_number": "+15551212"},
+                    },
+                },
+                {"event": "stop"},
+            ]
+        )
+        fake_client = _FakeRealtimeClient()
+
+        def _fake_claim(from_number: str):
+            claimed.append(from_number)
+            return fake_client
+
+        async def _fake_on_call_end(*_args, **_kwargs) -> None:
+            return None
+
+        async def _fake_build_session_bootstrap(
+            *,
+            caller_id: str,
+            from_number: str = "",
+            handoff_id: str | None = None,
+            standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
+        ) -> SessionBootstrap:
+            return SessionBootstrap("You are Bob.")
+
+        def _fake_make_client(_session_cfg, **_kwargs):
+            return fake_client
+
+        monkeypatch.setattr(server, "_claim_prewarm", _fake_claim)
+        monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
+        monkeypatch.setattr(
+            server, "_build_session_bootstrap", _fake_build_session_bootstrap
+        )
+        monkeypatch.setattr(server, "_make_client", _fake_make_client)
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge
+        )
+        await server.handle_twilio_websocket(websocket)
+
+    asyncio.run(_exercise())
+    assert claimed == []
+
+
+def test_untrusted_sessions_do_not_advertise_body_tools(monkeypatch) -> None:
+    monkeypatch.setenv("GPTME_VOICE_BODY_URL", "null")
+    server = VoiceServer()
+
+    denied = server._build_session_config("You are Bob.", include_body_tools=False)
+    allowed = server._build_session_config("You are Bob.")
+
+    assert denied.extra_tools == []
+    assert [tool["name"] for tool in allowed.extra_tools] == ["body_status"]
+
+
+def test_server_lifespan_connects_and_closes_remote_body_adapter(monkeypatch) -> None:
+    class Adapter:
+        name = "fake"
+        requires_startup_connection = True
+
+        def __init__(self) -> None:
+            self.capabilities: set[str] = set()
+            self.connected = False
+            self.closed = False
+
+        async def ensure_connected(self) -> None:
+            self.connected = True
+            self.capabilities = {"move"}
+
+        async def close(self) -> None:
+            self.closed = True
+
+    adapter = Adapter()
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.body_adapter_from_env", lambda: adapter
+    )
+    server = VoiceServer()
+
+    async def run_lifespan() -> None:
+        async with server._lifespan(server.app):
+            pass
+
+    asyncio.run(run_lifespan())
+    assert adapter.connected is True
+    assert adapter.closed is True
+
+
+def test_server_lifespan_disables_unreachable_remote_body(monkeypatch) -> None:
+    class Adapter:
+        name = "fake"
+        capabilities: set[str] = set()
+        requires_startup_connection = True
+
+        async def ensure_connected(self) -> None:
+            raise ConnectionError("offline")
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server.body_adapter_from_env", lambda: Adapter()
+    )
+    server = VoiceServer()
+
+    async def run_lifespan() -> None:
+        async with server._lifespan(server.app):
+            assert server.body_adapter is None
+
+    asyncio.run(run_lifespan())
 
 
 def test_build_caller_instructions_no_number() -> None:
@@ -184,10 +1394,17 @@ def test_build_runtime_identity_instructions_unknown_provider() -> None:
     assert "anthropic" in result
 
 
-def test_voice_server_prepends_runtime_identity_to_instructions() -> None:
+def test_voice_server_prepends_runtime_identity_to_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server._get_config_env", lambda name: None
+    )
+    monkeypatch.setattr("gptme_voice.realtime.server._detect_agent_repo", lambda: None)
     server = VoiceServer(provider="grok")
-    # The runtime-identity block leads the base instructions for every call path.
-    assert server._instructions.startswith("RUNTIME IDENTITY:")
+    # Stable persona identity leads the prompt, followed by runtime provider identity.
+    assert server._instructions.startswith("IDENTITY: You are Agent.")
+    assert "RUNTIME IDENTITY:" in server._instructions
     assert "Grok" in server._instructions
 
 
@@ -256,7 +1473,12 @@ def test_make_transcript_callbacks_schedule_hangup_fallback_once(
         calls: list[dict[str, object]] = []
 
         async def _fake_schedule_hangup(
-            websocket_arg, *, source: str, reason: str | None, call_sid: str | None
+            websocket_arg,
+            *,
+            source: str,
+            reason: str | None,
+            call_sid: str | None,
+            playback=None,
         ) -> None:
             calls.append(
                 {
@@ -316,6 +1538,23 @@ def test_send_to_twilio_uses_stream_sid_field_name() -> None:
         "streamSid": "MZ123",
         "media": {"payload": base64.b64encode(b"\x00\x01").decode("utf-8")},
     }
+
+
+@pytest.mark.parametrize("cue", ["dispatch", "timeout", "cancel"])
+def test_sound_cue_callback_sends_playable_pcm_payload(cue: str) -> None:
+    async def _exercise() -> None:
+        websocket = _DummyWebSocket()
+        callback = VoiceServer._make_sound_cue_callback(websocket, cue)
+
+        await callback()
+
+        message = json.loads(websocket.messages[0])
+        assert message["type"] == "sound_cue"
+        assert message["cue"] == cue
+        assert message["sample_rate"] == SAMPLE_RATE
+        assert base64.b64decode(message["audio"]) == PCM_CUES[cue]
+
+    asyncio.run(_exercise())
 
 
 def test_build_session_config_passes_reasoning_effort_override() -> None:
@@ -440,6 +1679,7 @@ def test_handle_twilio_websocket_wires_speech_started_clear_callback_cold_path(
             from_number: str = "",
             handoff_id: str | None = None,
             standup_brief: str | None = None,
+            anonymous_is_operator: bool = True,
         ) -> SessionBootstrap:
             return SessionBootstrap("You are Bob.")
 
@@ -499,7 +1739,10 @@ def test_handle_twilio_websocket_rebinds_speech_started_clear_callback_on_prewar
         async def _fake_on_call_end(*args, **kwargs) -> None:
             return None
 
-        monkeypatch.setattr(server, "_claim_prewarm", lambda _from_number: fake_client)
+        async def _fake_claim(_from_number, **_kwargs):
+            return fake_client
+
+        monkeypatch.setattr(server, "_claim_prewarm", _fake_claim)
         monkeypatch.setattr(server, "_on_call_end", _fake_on_call_end)
         monkeypatch.setattr(
             "gptme_voice.realtime.server.GptmeToolBridge", _DummyToolBridge
@@ -564,6 +1807,7 @@ def test_build_session_bootstrap_personalizes_known_caller_greeting() -> None:
             "# Erik Bjäreholt\n\nPhone: +46700000001\n"
         )
         server = VoiceServer(workspace=tmpdir)
+        server._agent_name = "bob"
         server._instructions = "You are Bob."
 
         bootstrap = asyncio.run(
@@ -574,6 +1818,7 @@ def test_build_session_bootstrap_personalizes_known_caller_greeting() -> None:
         )
 
     assert bootstrap.should_greet_first is True
+    assert "You are Bob" in bootstrap.initial_response_instructions
     assert "Erik Bjäreholt" in bootstrap.initial_response_instructions
     assert (
         "using 'Erik', not their full name" in bootstrap.initial_response_instructions
@@ -608,6 +1853,7 @@ def test_build_session_bootstrap_avoids_full_name_warning_for_single_token_name(
 
 def test_build_session_bootstrap_asks_unknown_caller_to_identify() -> None:
     server = VoiceServer()
+    server._agent_name = "bob"
     server._instructions = "You are Bob."
 
     bootstrap = asyncio.run(
@@ -618,8 +1864,9 @@ def test_build_session_bootstrap_asks_unknown_caller_to_identify() -> None:
     )
 
     assert bootstrap.should_greet_first is True
+    assert "You are Bob" in bootstrap.initial_response_instructions
     assert "caller is unknown" in bootstrap.initial_response_instructions
-    assert "Introduce yourself by name" in bootstrap.initial_response_instructions
+    assert "Hello, this is Bob" in bootstrap.initial_response_instructions
     assert "Who am I speaking to?" in bootstrap.initial_response_instructions
 
 
@@ -689,6 +1936,174 @@ def test_build_session_bootstrap_skips_greeting_for_recent_resume() -> None:
         assert bootstrap.should_greet_first is False
         assert "reconnected after a brief disconnect" in bootstrap.instructions
         assert "Resume this call" in bootstrap.instructions
+
+
+def test_consume_recent_call_stashes_timings_per_caller() -> None:
+    """Resume hydrates this caller's prior-leg status and not another caller's."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        server = VoiceServer()
+        server.state_dir = Path(tmpdir)
+        server.resume_window_seconds = 300
+        caller = "+46700000012"
+        other = "+46700000099"
+        record = RecentCallRecord(
+            caller_id=caller,
+            source="twilio",
+            ended_at=1_000.0,
+            transcript=[TranscriptTurn(role="user", text="Resume this call")],
+            metadata={"from_number": caller},
+            subagent_timings=[
+                {
+                    "task_id": "task-1",
+                    "task_preview": "Return nothing.",
+                    "returncode": 124,
+                    "timings": {"total_seconds": 61.2},
+                }
+            ],
+        )
+        server._save_recent_call(record)
+        server._save_recent_call(
+            RecentCallRecord(
+                caller_id=other,
+                source="twilio",
+                ended_at=1_000.0,
+                transcript=[TranscriptTurn(role="user", text="other")],
+                metadata={},
+            )
+        )
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("gptme_voice.realtime.server.time.time", lambda: 1_100.0)
+            asyncio.run(server._consume_recent_call(caller))
+
+        bridge_a = GptmeToolBridge(workspace="/fake")
+        bridge_b = GptmeToolBridge(workspace="/fake")
+        server._seed_bridge_from_prior_leg(bridge_a, caller)
+        server._seed_bridge_from_prior_leg(bridge_b, other)
+        status_a = asyncio.run(bridge_a.handle_function_call("subagent_status", {}))
+        status_b = asyncio.run(bridge_b.handle_function_call("subagent_status", {}))
+        assert status_a["recent_completions"][0]["task_id"] == "prior:task-1"
+        assert status_a["recent_completions"][0]["status"] == "timed_out"
+        assert status_b["recent_completions"] == []
+
+
+def test_peek_recent_call_does_not_stash_timings() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        server = VoiceServer()
+        server.state_dir = Path(tmpdir)
+        server.resume_window_seconds = 300
+        caller = "+46700000012"
+        server._save_recent_call(
+            RecentCallRecord(
+                caller_id=caller,
+                source="twilio",
+                ended_at=1_000.0,
+                transcript=[TranscriptTurn(role="user", text="peek")],
+                metadata={},
+                subagent_timings=[
+                    {
+                        "task_id": "task-1",
+                        "returncode": 0,
+                        "timings": {"total_seconds": 1.0},
+                    }
+                ],
+            )
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("gptme_voice.realtime.server.time.time", lambda: 1_100.0)
+            asyncio.run(server._consume_recent_call(caller, consume=False))
+        assert caller not in server._prior_subagent_status
+
+
+def test_expired_prewarm_drops_stashed_prior_leg_status() -> None:
+    """Unused prewarm consume must not leak prior_leg into a later fresh call."""
+
+    async def _exercise() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            server = VoiceServer()
+            server.state_dir = Path(tmpdir)
+            server.resume_window_seconds = 300
+            server._prewarm_ttl_seconds = 1
+            caller = "+46700000012"
+            server._save_recent_call(
+                RecentCallRecord(
+                    caller_id=caller,
+                    source="twilio",
+                    ended_at=1_000.0,
+                    transcript=[TranscriptTurn(role="user", text="resume")],
+                    metadata={},
+                    subagent_timings=[
+                        {
+                            "task_id": "task-1",
+                            "returncode": 124,
+                            "timings": {"total_seconds": 61.2},
+                        }
+                    ],
+                )
+            )
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr("gptme_voice.realtime.server.time.time", lambda: 1_100.0)
+                await server._consume_recent_call(caller)
+            assert caller in server._prior_subagent_status
+            server._prewarm_sessions[caller] = (
+                _FakeRealtimeClient(),
+                time.monotonic() - 5,
+            )
+            server._evict_stale_prewarms()
+            await asyncio.sleep(0)
+            assert caller not in server._prior_subagent_status
+            assert caller not in server._prewarm_sessions
+            bridge = GptmeToolBridge(workspace="/fake")
+            server._seed_bridge_from_prior_leg(bridge, caller)
+            status = await bridge.handle_function_call("subagent_status", {})
+            assert status["recent_completions"] == []
+
+    asyncio.run(_exercise())
+
+
+def test_reap_prewarm_drops_stashed_prior_leg_status() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+        caller = "+46700000012"
+        server._prior_subagent_status[caller] = [
+            {"task_id": "task-1", "returncode": 0, "timings": {"total_seconds": 1.0}}
+        ]
+        server._prewarm_sessions[caller] = (_FakeRealtimeClient(), time.monotonic())
+        server._reap_prewarm_entry(caller)
+        await asyncio.sleep(0)
+        assert caller not in server._prior_subagent_status
+        assert caller not in server._prewarm_sessions
+
+    asyncio.run(_exercise())
+
+
+def test_stale_claim_keeps_prior_leg_for_same_inbound() -> None:
+    """Inbound that misses TTL still seeds from the stash on the cold path."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        server._prewarm_ttl_seconds = 1
+        caller = "+46700000012"
+        server._prior_subagent_status[caller] = [
+            {
+                "task_id": "task-1",
+                "returncode": 124,
+                "timings": {"total_seconds": 61.2},
+            }
+        ]
+        server._prewarm_sessions[caller] = (
+            _FakeRealtimeClient(),
+            time.monotonic() - 5,
+        )
+        claimed = await server._claim_prewarm(caller)
+        assert claimed is None
+        assert caller in server._prior_subagent_status
+        bridge = GptmeToolBridge(workspace="/fake")
+        server._seed_bridge_from_prior_leg(bridge, caller)
+        status = await bridge.handle_function_call("subagent_status", {})
+        assert status["recent_completions"][0]["task_id"] == "prior:task-1"
+
+    asyncio.run(_exercise())
 
 
 def test_recent_call_is_ignored_outside_resume_window() -> None:
@@ -992,9 +2407,11 @@ def test_resume_carries_prior_archive_into_next_post_call() -> None:
             )
             first_path = server._save_call_record(first)
             await server._schedule_post_call(first.caller_id, [first_path])
+            first_group_id = server._pending_call_groups[first.caller_id]
             first_unit = server._pending_post_calls[first.caller_id]
             first.archive_record_paths = [str(first_path)]
             first.pending_post_call_unit = first_unit
+            first.call_group_id = first_group_id
             server._save_recent_call(first)
 
             with pytest.MonkeyPatch.context() as mp:
@@ -1004,6 +2421,7 @@ def test_resume_carries_prior_archive_into_next_post_call() -> None:
             assert resumed is not None
             assert cancelled_units == [first_unit]
             assert server._pending_archive_records[first.caller_id] == [first_path]
+            assert server._pending_call_groups[first.caller_id] == first_group_id
 
             second = RecentCallRecord(
                 caller_id=first.caller_id,
@@ -1019,6 +2437,21 @@ def test_resume_carries_prior_archive_into_next_post_call() -> None:
                 first_path,
                 second_path,
             ]
+            assert server._pending_call_groups[first.caller_id] == first_group_id
+            manifest = json.loads(
+                server._call_group_manifest_path(first_group_id).read_text()
+            )
+            assert manifest["status"] == "open"
+            assert manifest["schema_version"] == 1
+            assert manifest["remote_party"] == first.caller_id
+            assert manifest["archive_record_paths"] == [
+                str(first_path),
+                str(second_path),
+            ]
+            assert server._call_group_is_closed(manifest, now=1_100.0) is False
+            assert server._call_group_is_closed(
+                manifest, now=float(manifest["closes_at"])
+            )
             assert server._pending_post_calls[first.caller_id] != first_unit
 
     asyncio.run(_exercise())
@@ -1057,6 +2490,32 @@ def test_save_call_record_uses_unique_archive_path_per_call() -> None:
             json.loads(second_path.read_text())["transcript"][0]["text"]
             == "Second call"
         )
+
+
+def test_call_record_payload_preserves_remote_party_identity() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        server = VoiceServer()
+        server.state_dir = Path(tmpdir)
+        record = RecentCallRecord(
+            caller_id="+46700000001",
+            source="twilio",
+            ended_at=1_000.0,
+            transcript=[TranscriptTurn(role="user", text="hello")],
+            metadata={
+                "call_sid": "CAoutbound",
+                "from_number": "+15551234567",
+                "remote_party": "+46700000001",
+            },
+            call_group_id="group-outbound-1",
+        )
+
+        path = server._save_call_record(record)
+        payload = json.loads(path.read_text())
+
+        assert payload["caller_id"] == "+46700000001"
+        assert payload["call_group_id"] == "group-outbound-1"
+        assert payload["metadata"]["remote_party"] == "+46700000001"
+        assert payload["metadata"]["from_number"] == "+15551234567"
 
 
 def test_schedule_post_call_replaces_existing_timer_unit() -> None:
@@ -1132,6 +2591,9 @@ def test_consume_recent_call_restores_pending_schedule_after_restart() -> None:
         record_path = first_server._save_call_record(record)
         record.archive_record_paths = [str(record_path)]
         record.pending_post_call_unit = "gptme-voice-post-call-restart"
+        record.call_group_id = first_server._build_call_group_id(
+            record.caller_id, record_path
+        )
         first_server._save_recent_call(record)
 
         second_server = VoiceServer()
@@ -1146,6 +2608,9 @@ def test_consume_recent_call_restores_pending_schedule_after_restart() -> None:
         assert resumed is not None
         assert cancelled_units == ["gptme-voice-post-call-restart"]
         assert second_server._pending_archive_records[record.caller_id] == [record_path]
+        assert (
+            second_server._pending_call_groups[record.caller_id] == record.call_group_id
+        )
 
 
 def test_on_call_end_persists_pending_post_call_state() -> None:
@@ -1176,12 +2641,244 @@ def test_on_call_end_persists_pending_post_call_state() -> None:
 
             recent = server._load_recent_call("+46700000013")
             assert recent is not None
+            assert recent.call_group_id == server._pending_call_groups["+46700000013"]
             assert len(recent.archive_record_paths) == 1
             assert (
                 recent.pending_post_call_unit
                 == server._pending_post_calls["+46700000013"]
             )
             assert Path(recent.archive_record_paths[0]).exists()
+            archive = json.loads(Path(recent.archive_record_paths[0]).read_text())
+            assert recent.call_group_id is not None
+            assert archive["call_group_id"] == recent.call_group_id
+            assert archive["metadata"]["remote_party"] == "+46700000013"
+            manifest = json.loads(
+                server._call_group_manifest_path(recent.call_group_id).read_text()
+            )
+            assert manifest["status"] == "open"
+            assert manifest["remote_party"] == "+46700000013"
+            assert manifest["archive_record_paths"] == recent.archive_record_paths
+
+    asyncio.run(_exercise())
+
+
+def test_call_group_hold_covers_resume_window() -> None:
+    async def _exercise() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            server = VoiceServer()
+            server.state_dir = Path(tmpdir)
+            server.resume_window_seconds = 300
+            server.post_call_delay_seconds = 60
+            server.post_call_command = "run-post-call"
+            seen_delays: list[int] = []
+
+            async def _fake_run_post_call(
+                caller_id: str,
+                paths: list[Path],
+                *,
+                delay_seconds: int = 0,
+                unit_name: str | None = None,
+            ) -> None:
+                seen_delays.append(delay_seconds)
+
+            server._run_post_call_command = _fake_run_post_call  # type: ignore[method-assign]
+
+            record = RecentCallRecord(
+                caller_id="+46700000020",
+                source="twilio",
+                ended_at=1_000.0,
+                transcript=[],
+                metadata={"call_sid": "CAhold"},
+            )
+            path = server._save_call_record(record)
+            await server._schedule_post_call(record.caller_id, [path])
+
+            assert seen_delays == [60]
+            group_id = server._pending_call_groups[record.caller_id]
+            manifest = json.loads(
+                server._call_group_manifest_path(group_id).read_text()
+            )
+            assert manifest["status"] == "open"
+            assert float(manifest["closes_at"]) >= time.time() + 299
+            assert server._call_group_is_closed(manifest, now=time.time() + 60) is False
+            assert server._call_group_is_closed(manifest, now=time.time() + 300)
+
+    asyncio.run(_exercise())
+
+
+def test_zero_hold_closes_call_group_immediately() -> None:
+    async def _exercise() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            server = VoiceServer()
+            server.state_dir = Path(tmpdir)
+            server.resume_window_seconds = 0
+            server.post_call_delay_seconds = 0
+            server.post_call_command = "run-post-call"
+
+            async def _fake_run_post_call(
+                caller_id: str,
+                paths: list[Path],
+                *,
+                delay_seconds: int = 0,
+                unit_name: str | None = None,
+            ) -> None:
+                return None
+
+            server._run_post_call_command = _fake_run_post_call  # type: ignore[method-assign]
+
+            await server._on_call_end(
+                caller_id="+46700000021",
+                source="twilio",
+                transcript=[TranscriptTurn(role="user", text="no hold")],
+                metadata={"call_sid": "CAzero", "remote_party": "+46700000021"},
+            )
+
+            archive_paths = list((Path(tmpdir) / "archive").glob("*.json"))
+            assert len(archive_paths) == 1
+            archive = json.loads(archive_paths[0].read_text())
+            group_id = archive["call_group_id"]
+            manifest = json.loads(
+                server._call_group_manifest_path(group_id).read_text()
+            )
+            assert manifest["status"] == "closed"
+            assert "closed_at" in manifest
+            assert server._call_group_is_closed(manifest)
+            assert "+46700000021" not in server._pending_call_groups
+
+    asyncio.run(_exercise())
+
+
+def test_closed_call_group_does_not_reuse_id_for_next_call() -> None:
+    async def _exercise() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            server = VoiceServer()
+            server.state_dir = Path(tmpdir)
+            server.resume_window_seconds = 300
+            server.post_call_delay_seconds = 300
+            server.post_call_command = "run-post-call"
+
+            async def _fake_run_post_call(
+                caller_id: str,
+                paths: list[Path],
+                *,
+                delay_seconds: int = 0,
+                unit_name: str | None = None,
+            ) -> None:
+                return None
+
+            server._run_post_call_command = _fake_run_post_call  # type: ignore[method-assign]
+
+            await server._on_call_end(
+                caller_id="+46700000022",
+                source="twilio",
+                transcript=[TranscriptTurn(role="user", text="first call")],
+                metadata={"call_sid": "CAone"},
+            )
+            first_group = server._pending_call_groups["+46700000022"]
+            closed = server._close_call_group("+46700000022")
+            assert closed == first_group
+            assert "+46700000022" not in server._pending_call_groups
+
+            await server._on_call_end(
+                caller_id="+46700000022",
+                source="twilio",
+                transcript=[TranscriptTurn(role="user", text="second call")],
+                metadata={"call_sid": "CAtwo"},
+            )
+            second_group = server._pending_call_groups["+46700000022"]
+            assert second_group != first_group
+            first_manifest = json.loads(
+                server._call_group_manifest_path(first_group).read_text()
+            )
+            second_manifest = json.loads(
+                server._call_group_manifest_path(second_group).read_text()
+            )
+            assert first_manifest["status"] == "closed"
+            assert second_manifest["status"] == "open"
+            assert (
+                first_manifest["archive_record_paths"]
+                != second_manifest["archive_record_paths"]
+            )
+
+    asyncio.run(_exercise())
+
+
+def test_call_group_manifest_unions_archive_paths() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        server = VoiceServer()
+        server.state_dir = Path(tmpdir)
+        first = Path(tmpdir) / "archive" / "first.json"
+        second = Path(tmpdir) / "archive" / "second.json"
+        first.parent.mkdir(parents=True)
+        first.write_text("{}")
+        second.write_text("{}")
+
+        server._write_call_group_manifest(
+            caller_id="+46700000030",
+            call_group_id="group-union",
+            record_paths=[first],
+        )
+        server._write_call_group_manifest(
+            caller_id="+46700000030",
+            call_group_id="group-union",
+            record_paths=[second],
+        )
+
+        manifest = json.loads(
+            server._call_group_manifest_path("group-union").read_text()
+        )
+        assert manifest["archive_record_paths"] == [str(first), str(second)]
+
+
+def test_concurrent_same_caller_teardowns_share_one_group() -> None:
+    async def _exercise() -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            server = VoiceServer()
+            server.state_dir = Path(tmpdir)
+            server.resume_window_seconds = 300
+            server.post_call_delay_seconds = 300
+            server.post_call_command = "run-post-call"
+
+            async def _fake_run_post_call(
+                caller_id: str,
+                paths: list[Path],
+                *,
+                delay_seconds: int = 0,
+                unit_name: str | None = None,
+            ) -> None:
+                return None
+
+            server._run_post_call_command = _fake_run_post_call  # type: ignore[method-assign]
+
+            await asyncio.gather(
+                server._on_call_end(
+                    caller_id="+46700000031",
+                    source="twilio",
+                    transcript=[TranscriptTurn(role="user", text="leg one")],
+                    metadata={"call_sid": "CAoverlap1"},
+                ),
+                server._on_call_end(
+                    caller_id="+46700000031",
+                    source="twilio",
+                    transcript=[TranscriptTurn(role="user", text="leg two")],
+                    metadata={"call_sid": "CAoverlap2"},
+                ),
+            )
+
+            group_id = server._pending_call_groups["+46700000031"]
+            manifest = json.loads(
+                server._call_group_manifest_path(group_id).read_text()
+            )
+            archive_paths = list((Path(tmpdir) / "archive").glob("*.json"))
+            assert len(archive_paths) == 2
+            assert set(manifest["archive_record_paths"]) == {
+                str(path) for path in archive_paths
+            }
+            assert manifest["status"] == "open"
+            assert manifest["remote_party"] == "+46700000031"
+            assert set(server._pending_archive_records["+46700000031"]) == {
+                Path(p) for p in manifest["archive_record_paths"]
+            }
 
     asyncio.run(_exercise())
 
@@ -1575,6 +3272,15 @@ class TestTranscriptPromotion:
         assert len(calls) == 0
 
 
+def test_local_session_config_exposes_look_without_body_tools() -> None:
+    server = VoiceServer()
+    config = server._build_session_config(
+        "You are Bob.", include_body_tools=False, include_vision_tools=True
+    )
+
+    assert [tool["name"] for tool in config.extra_tools] == ["look"]
+
+
 def test_server_g711_passthrough_off_by_default() -> None:
     server = VoiceServer()
     assert server.openai_g711_passthrough is False
@@ -1604,3 +3310,1479 @@ def test_server_g711_passthrough_ignored_for_grok_provider(
     session_config = server._build_session_config("You are Bob.")
     assert session_config.g711_passthrough is False
     assert session_config.input_format == "pcm16"
+
+
+def test_greeting_unknown_caller_uses_configured_agent_name() -> None:
+    """Verify the inbound greeting for unknown callers uses the configured agent name.
+
+    Regression test for the trust bug where the model hallucinated names like
+    'Gordon' or 'Alex' because the instructions said 'introduce yourself by name'
+    without specifying what that name is.
+    """
+    greeting = _build_fresh_call_greeting_instructions("+1555000000", None, "bob")
+    assert "Bob" in greeting
+    assert "Gordon" not in greeting
+    assert "Alex" not in greeting
+
+
+def test_greeting_unknown_caller_capitalizes_agent_name() -> None:
+    greeting = _build_fresh_call_greeting_instructions("+1555000000", None, "alice")
+    assert "Alice" in greeting
+
+
+def test_greeting_unknown_caller_default_name_is_neutral() -> None:
+    greeting = _build_fresh_call_greeting_instructions("+1555000000", None)
+    assert "You are Agent" in greeting
+    assert "Hello, this is Agent" in greeting
+
+
+def test_server_uses_general_agent_name_for_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GPTME_VOICE_AGENT_NAME", raising=False)
+    monkeypatch.setenv("GPTME_AGENT_NAME", "Alice Smith")
+
+    server = VoiceServer()
+
+    assert server._agent_name == "Alice Smith"
+    # ``str.capitalize()`` would render "Alice smith" and mangle the surname.
+    assert server._instructions.startswith("IDENTITY: You are Alice Smith.")
+
+
+def test_server_general_display_name_does_not_change_handoff_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("GPTME_VOICE_AGENT_NAME", raising=False)
+    monkeypatch.setenv("GPTME_AGENT_NAME", "Alice Smith")
+    monkeypatch.setenv("GPTME_VOICE_AGENTS", "bob,alice,gordon,sven")
+    monkeypatch.setenv("GPTME_VOICE_HANDOFF_DIR", str(tmp_path))
+    monkeypatch.setenv("GPTME_VOICE_HANDOFF_SECRET", "test-secret")
+
+    server = VoiceServer()
+
+    assert server._agent_name == "Alice Smith"
+    assert server._handoff_writer is None
+    assert server._available_agents == []
+
+
+def test_server_voice_agent_name_overrides_general_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_NAME", "Bob")
+    monkeypatch.setenv("GPTME_VOICE_AGENT_NAME", "Sven")
+
+    server = VoiceServer()
+
+    assert server._agent_name == "Sven"
+    assert server._instructions.startswith("IDENTITY: You are Sven.")
+
+
+def _write_agent_config(
+    workspace: Path, name: str, with_personality: bool = False
+) -> Path:
+    """Write a minimal workspace gptme.toml declaring ``[agent].name``.
+
+    ``with_personality`` also declares a ``[prompt] files`` entry so
+    ``_load_project_instructions`` takes the personality path (which carries the
+    guards preamble and the handoff section) instead of the bare default.
+    """
+    config = f'[agent]\nname = "{name}"\n'
+    if with_personality:
+        (workspace / "ABOUT.md").write_text(f"# ABOUT\nYou are {name}.\n")
+        config += '[prompt]\nfiles = ["ABOUT.md"]\n'
+    (workspace / "gptme.toml").write_text(config)
+    return workspace
+
+
+def _fake_config_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
+    """Hermetic replacement for server._get_config_env.
+
+    ``get_config().get_env`` also reads the machine's user config, so a bare
+    ``monkeypatch.delenv`` cannot make a variable unset. Anything not in
+    ``values`` reads as unset.
+    """
+    monkeypatch.setattr(
+        "gptme_voice.realtime.server._get_config_env",
+        lambda name: values.get(name),
+    )
+
+
+def test_detect_agent_name_reads_workspace_agent_config(tmp_path: Path) -> None:
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    assert _detect_agent_name(workspace) == "Nova"
+    assert _detect_agent_name(str(workspace)) == "Nova"
+
+
+def test_detect_agent_name_returns_none_without_config(tmp_path: Path) -> None:
+    assert _detect_agent_name(None) is None
+    assert _detect_agent_name(tmp_path) is None
+
+
+def test_server_agent_name_falls_back_to_workspace_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A forked agent's voice server identifies itself without any env var."""
+    _fake_config_env(monkeypatch, {})
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    server = VoiceServer(workspace=str(workspace))
+
+    assert server._agent_name == "Nova"
+    assert server._instructions.startswith("IDENTITY: You are Nova.")
+
+
+def test_server_handoff_identity_derived_from_workspace_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The workspace name is the protocol identity when it is a registered agent."""
+    _fake_config_env(
+        monkeypatch,
+        {
+            "GPTME_VOICE_HANDOFF_DIR": str(tmp_path / "handoff-state"),
+            "GPTME_VOICE_HANDOFF_SECRET": "test-secret",
+        },
+    )
+    # The roster is deployment config (GPTME_VOICE_AGENTS); lib default is empty
+    # (lockdown), so a test that exercises the served path must configure it.
+    monkeypatch.setenv("GPTME_VOICE_AGENTS", "bob,alice,gordon,sven")
+    workspace = _write_agent_config(tmp_path, "Alice")
+
+    server = VoiceServer(workspace=str(workspace))
+
+    assert server._handoff_writer is not None
+    assert server._handoff_writer.from_agent == "alice"
+    assert server._available_agents == ["bob", "gordon", "sven"]
+
+
+def test_resolve_protocol_identity_prefers_explicit_override(tmp_path: Path) -> None:
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    assert _resolve_protocol_identity(str(workspace), "Alice") == "alice"
+
+
+def test_resolve_protocol_identity_does_not_infer_from_display_name(
+    tmp_path: Path,
+) -> None:
+    """A display name must not silently claim a registered agent's identity.
+
+    "Alice Smith" and "Alice Nova" are indistinguishable from the name alone,
+    so neither may be mapped to the registered ``alice``. An unregistered
+    workspace name is returned verbatim so the caller fails loudly.
+    """
+    for declared, slug in (("Alice Smith", "smith"), ("Alice Nova", "nova")):
+        # Distinct directories: the workspace config reader caches per path.
+        case_dir = tmp_path / slug
+        case_dir.mkdir()
+        workspace = _write_agent_config(case_dir, declared)
+
+        assert _resolve_protocol_identity(str(workspace), None) == declared.lower()
+
+
+def test_resolve_protocol_identity_keeps_unregistered_name_and_neutral_default(
+    tmp_path: Path,
+) -> None:
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    # An unregistered name is preserved so the caller can fail loudly rather
+    # than sign handoffs as another agent...
+    assert _resolve_protocol_identity(str(workspace), None) == "nova"
+    # ...while a deployment that declares nothing cannot sign as Bob.
+    assert _resolve_protocol_identity(None, None) == "agent"
+
+
+def test_server_multi_word_workspace_name_keeps_display_and_disables_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A display name that is not exactly a registered agent fails loudly.
+
+    The human-readable name is preserved for the greeting; because it cannot
+    be resolved to exactly one protocol identity, handoff is disabled with an
+    explicit error instead of silently signing as the first name's registered
+    agent.
+    """
+    _fake_config_env(
+        monkeypatch,
+        {
+            "GPTME_VOICE_HANDOFF_DIR": str(tmp_path / "handoff-state"),
+            "GPTME_VOICE_HANDOFF_SECRET": "test-secret",
+        },
+    )
+    workspace = _write_agent_config(tmp_path, "Alice Smith", with_personality=True)
+
+    server = VoiceServer(workspace=str(workspace))
+
+    assert server._agent_name == "Alice Smith"
+    assert server._handoff_writer is None
+    assert server._available_agents == []
+    # The display name must survive into the rendered identity and greeting —
+    # ``str.capitalize()`` used to turn "Alice Smith" into "Alice smith".
+    assert "IDENTITY: You are Alice Smith." in server._instructions
+    greeting = _build_fresh_call_greeting_instructions(
+        "+1555000000", str(workspace), server._agent_name
+    )
+    assert "You are Alice Smith." in greeting
+    assert "this is Alice Smith" in greeting
+    # Handoff is disabled, so the prompt must not direct the model to a tool
+    # the client has dropped.
+    assert "HANDOFF TO ANOTHER AGENT" not in server._instructions
+    assert "handoff_to_agent" not in server._instructions
+
+
+def test_server_prompt_describes_handoff_only_when_served(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The HANDOFF preamble must match the roster the deployment can serve.
+
+    Regression: ``connect()`` drops the ``handoff_to_agent`` tool when
+    ``available_agents`` is empty, but the static preamble still told the model
+    to call it, so the model promised transfers the API could not perform.
+    """
+    _fake_config_env(
+        monkeypatch,
+        {
+            "GPTME_VOICE_HANDOFF_DIR": str(tmp_path / "handoff-state"),
+            "GPTME_VOICE_HANDOFF_SECRET": "test-secret",
+        },
+    )
+    # Roster is deployment config; without it the library locks handoffs down.
+    monkeypatch.setenv("GPTME_VOICE_AGENTS", "bob,alice,gordon,sven")
+    workspace = _write_agent_config(tmp_path, "Alice", with_personality=True)
+
+    served = VoiceServer(workspace=str(workspace))
+
+    assert served._handoff_writer is not None
+    assert "HANDOFF TO ANOTHER AGENT:" in served._instructions
+    # The roster is rendered from the live list, not hard-coded agent names.
+    for agent in served._available_agents:
+        assert agent.capitalize() in served._instructions
+    assert "alice" not in served._available_agents
+
+    fork_dir = tmp_path / "fork"
+    fork_dir.mkdir()
+    disabled = VoiceServer(
+        workspace=_write_agent_config(fork_dir, "Nova", with_personality=True)
+    )
+
+    assert disabled._available_agents == []
+    assert "HANDOFF TO ANOTHER AGENT:" not in disabled._instructions
+
+
+def test_server_unregistered_workspace_name_disables_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_config_env(
+        monkeypatch,
+        {
+            "GPTME_VOICE_HANDOFF_DIR": str(tmp_path / "handoff-state"),
+            "GPTME_VOICE_HANDOFF_SECRET": "test-secret",
+        },
+    )
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    server = VoiceServer(workspace=str(workspace))
+
+    assert server._handoff_writer is None
+    assert server._available_agents == []
+
+
+def test_server_unregistered_handoff_identity_disables_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unregistered fork runs the call server, with handoff disabled.
+
+    Previously this crashed ``VoiceServer.__init__`` because ``HandoffWriter``
+    rejects identities outside ``VALID_AGENTS``.
+    """
+    _fake_config_env(
+        monkeypatch,
+        {
+            "GPTME_VOICE_AGENT_NAME": "dave",
+            "GPTME_VOICE_HANDOFF_DIR": str(tmp_path / "handoff-state"),
+            "GPTME_VOICE_HANDOFF_SECRET": "test-secret",
+        },
+    )
+
+    server = VoiceServer()
+
+    assert server._agent_name == "dave"
+    assert server._handoff_writer is None
+    # No writer -> nothing to hand off to, so no targets are advertised.
+    assert server._available_agents == []
+
+
+def test_without_handoff_tool_drops_only_handoff() -> None:
+    """The handoff tool is removed from the tool list when no target exists."""
+    tools = [
+        {"type": "function", "name": "subagent"},
+        {"type": "function", "name": "handoff_to_agent"},
+        {"type": "function", "name": "hangup"},
+    ]
+
+    filtered = _without_handoff_tool(tools)
+
+    assert [t["name"] for t in filtered] == ["subagent", "hangup"]
+    # The input list is not mutated in place.
+    assert len(tools) == 3
+
+
+def test_greeting_default_name_comes_from_workspace_config(tmp_path: Path) -> None:
+    workspace = _write_agent_config(tmp_path, "Nova")
+
+    greeting = _build_fresh_call_greeting_instructions("+1555000000", str(workspace))
+
+    assert "You are Nova" in greeting
+    assert "Hello, this is Nova" in greeting
+
+
+# ---------------------------------------------------------------------------
+# Voice activity digest tests
+# ---------------------------------------------------------------------------
+
+
+def test_load_voice_digest_returns_none_without_workspace() -> None:
+    assert _load_voice_digest(None) is None
+
+
+def test_load_voice_digest_returns_none_when_file_missing(tmp_path: Path) -> None:
+    assert _load_voice_digest(str(tmp_path)) is None
+
+
+def test_load_voice_digest_returns_content_when_fresh(tmp_path: Path) -> None:
+    digest_path = tmp_path / "state" / "voice-digest.md"
+    digest_path.parent.mkdir(parents=True)
+    digest_path.write_text("## Recent sessions\n- [10:00 UTC] shipped something\n")
+
+    result = _load_voice_digest(str(tmp_path))
+
+    assert result is not None
+    assert "shipped something" in result
+
+
+def test_load_voice_digest_returns_none_when_stale(tmp_path: Path) -> None:
+    digest_path = tmp_path / "state" / "voice-digest.md"
+    digest_path.parent.mkdir(parents=True)
+    digest_path.write_text("## Recent sessions\n- [10:00 UTC] old work\n")
+    # Make file appear old
+    stale_mtime = time.time() - (_VOICE_DIGEST_MAX_AGE_SECONDS + 60)
+    os.utime(digest_path, (stale_mtime, stale_mtime))
+
+    assert _load_voice_digest(str(tmp_path)) is None
+
+
+def test_load_voice_digest_returns_none_when_metadata_read_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digest_path = tmp_path / "state" / "voice-digest.md"
+    digest_path.parent.mkdir(parents=True)
+    digest_path.write_text("## Recent sessions\n")
+    original_stat = Path.stat
+
+    def fail_digest_stat(path: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if path == digest_path:
+            raise OSError("digest disappeared")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_digest_stat)
+
+    assert _load_voice_digest(str(tmp_path)) is None
+
+
+def test_prepend_activity_digest_includes_guidance_and_content() -> None:
+    digest = "## Recent sessions\n- [10:00 UTC] shipped heartbeat widget\n"
+    instructions = "You are Bob."
+
+    result = _prepend_activity_digest(digest, instructions)
+
+    assert "ACTIVITY DIGEST" in result
+    assert "shipped heartbeat widget" in result
+    assert "You are Bob." in result
+    # Guidance comes before instructions
+    assert result.index("ACTIVITY DIGEST") < result.index("You are Bob.")
+
+
+def test_prepend_activity_digest_tells_model_to_skip_subagent() -> None:
+    result = _prepend_activity_digest("## Recent sessions\n", "instructions")
+    assert "subagent" in result.lower()
+    # Regression: 2026-09-09 standup "what have you been doing in the last hour?"
+    # spawned a subagent because the guidance only named "today / last 12 hours".
+    assert "last hour" in result.lower()
+    assert "24 hours" in result.lower()
+
+
+def test_server_disables_handoff_without_explicit_secret(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Handoff must fail closed — never HMAC with a hardcoded default secret."""
+    monkeypatch.setenv("GPTME_VOICE_HANDOFF_DIR", str(tmp_path))
+    monkeypatch.delenv("GPTME_VOICE_HANDOFF_SECRET", raising=False)
+
+    server = VoiceServer()
+
+    assert server._handoff_writer is None
+
+
+# ── ASR partial deduplication ──────────────────────────────────────────────
+
+
+def test_asr_partials_collapse_to_one_entry() -> None:
+    """4 growing ASR partials for a single utterance must produce exactly 1 entry."""
+    transcript: list[TranscriptTurn] = []
+    partials = [
+        "Hello Bob",
+        "Hello Bob, what's up?",
+        "Hello Bob, what's up? I wanted to brainstorm",
+        "Hello Bob, what's up? I wanted to brainstorm some ideas.",
+    ]
+    for p in partials:
+        _append_transcript_turn(transcript, "user", p)
+
+    assert len(transcript) == 1
+    assert transcript[0].text == partials[-1]
+
+
+def test_asr_duplicate_partial_does_not_add_entry() -> None:
+    """Sending the same text twice must not add a second entry."""
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello")
+    _append_transcript_turn(transcript, "user", "Hello")
+    assert len(transcript) == 1
+
+
+def test_asr_new_utterance_after_role_switch_appends() -> None:
+    """After an assistant turn, the next user turn must be a new entry."""
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello Bob")
+    _append_transcript_turn(transcript, "assistant", "Hi there")
+    _append_transcript_turn(transcript, "user", "What time is it?")
+
+    assert len(transcript) == 3
+    assert transcript[0] == TranscriptTurn(role="user", text="Hello Bob")
+    assert transcript[1] == TranscriptTurn(role="assistant", text="Hi there")
+    assert transcript[2] == TranscriptTurn(role="user", text="What time is it?")
+
+
+def test_asr_shorter_text_starts_new_entry() -> None:
+    """A user utterance shorter than the previous does not collapse into it."""
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello Bob, how are you doing today?")
+    _append_transcript_turn(transcript, "user", "Goodbye")
+    assert len(transcript) == 2
+
+
+def test_asr_prefix_collision_with_item_id_appends() -> None:
+    """A new utterance that starts with the previous text must NOT collapse when item_ids differ."""
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello", item_id="item-001")
+    _append_transcript_turn(
+        transcript, "user", "Hello, I'd like to order a pizza", item_id="item-002"
+    )
+    assert len(transcript) == 2
+    assert transcript[0].text == "Hello"
+    assert transcript[1].text == "Hello, I'd like to order a pizza"
+
+
+def test_asr_same_item_id_replaces() -> None:
+    """Multiple events with the same item_id replace rather than append."""
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello", item_id="item-001")
+    _append_transcript_turn(transcript, "user", "Hello, I'd like", item_id="item-001")
+    _append_transcript_turn(
+        transcript, "user", "Hello, I'd like to order", item_id="item-001"
+    )
+    assert len(transcript) == 1
+    assert transcript[0].text == "Hello, I'd like to order"
+    assert transcript[0].item_id == "item-001"
+
+
+def test_asr_same_item_id_shorter_text_is_ignored() -> None:
+    """A shorter retransmission for the same item_id must not truncate stored text.
+
+    Some providers retransmit a completed event for the same item_id with a
+    corrected (shorter) transcript.  The stored longer text must be preserved;
+    the shorter version is silently ignored rather than appended as a new entry
+    or allowed to overwrite the longer partial.
+    """
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(
+        transcript, "user", "Hello, I'd like to order a pizza", item_id="item-001"
+    )
+    # Provider retransmits a shorter version for the same item — must be ignored.
+    _append_transcript_turn(transcript, "user", "Hello, I'd", item_id="item-001")
+    assert len(transcript) == 1, "shorter retransmission must not create a new entry"
+    assert (
+        transcript[0].text == "Hello, I'd like to order a pizza"
+    ), "longer stored text must not be truncated"
+
+
+def test_asr_prefix_collision_without_item_id_collapses() -> None:
+    """Without item_id, a new utterance extending the previous text IS collapsed.
+
+    This is the known false-positive risk of the prefix heuristic used when the
+    provider does not expose item_id.  Providers that do send item_id (e.g. xAI)
+    are immune because the item_id branch fires first and prevents false collapse.
+    """
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello")
+    _append_transcript_turn(transcript, "user", "Hello Bob, what's the plan?")
+    # The second utterance starts with the first, so the heuristic collapses them.
+    assert len(transcript) == 1
+    assert transcript[0].text == "Hello Bob, what's the plan?"
+
+
+def test_asr_no_id_event_does_not_replace_id_anchored_entry() -> None:
+    """An event with item_id=None must NOT replace a stored entry that has an item_id.
+
+    Mixed-provider scenario: the stored entry was anchored to item_id="item-001"
+    by an earlier event.  A subsequent event arrives without an item_id (e.g. the
+    provider stopped emitting it) but its text happens to start with the stored
+    text.  The prefix heuristic must NOT fire here because the stored entry is
+    already associated with a specific utterance — a no-id event is inherently
+    ambiguous and should start a new entry.
+    """
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "user", "Hello", item_id="item-001")
+    # No item_id on the second call — text extends the first but comes from a
+    # different (unknown) utterance; must append rather than replace.
+    _append_transcript_turn(transcript, "user", "Hello Bob, what's the plan?")
+    assert len(transcript) == 2
+    assert transcript[0].text == "Hello"
+    assert transcript[0].item_id == "item-001"
+    assert transcript[1].text == "Hello Bob, what's the plan?"
+    assert transcript[1].item_id is None
+
+
+def test_assistant_turns_with_shared_prefix_are_not_collapsed() -> None:
+    """Assistant final transcripts must NEVER be collapsed by the prefix heuristic.
+
+    The deduplication logic exists for ASR partials (user role only).  If the
+    assistant says "Sure" in one response and "Sure, let me check" in the next,
+    the second must NOT replace the first — that would silently drop the earlier
+    assistant turn from the conversation history used for resume context and
+    post-call analysis.
+
+    This is enforced by passing allow_continuation=False in _on_ai_transcript.
+    """
+    transcript: list[TranscriptTurn] = []
+    _append_transcript_turn(transcript, "assistant", "Sure", allow_continuation=False)
+    _append_transcript_turn(
+        transcript, "assistant", "Sure, let me check", allow_continuation=False
+    )
+    assert (
+        len(transcript) == 2
+    ), "Two distinct assistant turns must remain separate even when the second starts with the first"
+    assert transcript[0].text == "Sure"
+    assert transcript[1].text == "Sure, let me check"
+
+
+# --- Caller-aware external-caller handling (2026-08-27) ---
+
+
+def _write_person(tmpdir: str, filename: str, body: str) -> None:
+    people_dir = Path(tmpdir) / "people"
+    people_dir.mkdir(exist_ok=True)
+    (people_dir / filename).write_text(body)
+
+
+def test_lookup_caller_identity_parses_call_role_and_language() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_person(
+            tmpdir,
+            "erik.md",
+            "# Erik Bjäreholt\n\n- Call role: operator\nPhone: +46700000001\n",
+        )
+        _write_person(
+            tmpdir,
+            "philip.md",
+            "# Philip Johansson\n\n- Call language: Swedish\nPhone: +46700000002\n",
+        )
+
+        erik = _lookup_caller_identity("+46700000001", tmpdir)
+        philip = _lookup_caller_identity("+46700000002", tmpdir)
+
+    assert erik is not None and erik.is_operator is True
+    assert erik.call_language is None
+    assert philip is not None and philip.is_operator is False
+    assert philip.call_language == "Swedish"
+
+
+def test_extract_people_field_parses_bolded_property_name() -> None:
+    text = "# Erik Bjäreholt\n\n- **Call name**: Erik\n- **Call role**: operator\n"
+    assert _extract_people_field(text, "call name") == "Erik"
+    assert _extract_people_field(text, "call role") == "operator"
+
+
+def test_extract_people_field_strips_bolded_value() -> None:
+    text = "# Erik Bjäreholt\n\n- Call name: **Erik**\n"
+    assert _extract_people_field(text, "call name") == "Erik"
+
+
+def test_lookup_caller_identity_parses_bolded_call_role() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_person(
+            tmpdir,
+            "erik.md",
+            "# Erik Bjäreholt\n\n- **Call role**: operator\nPhone: +46700000001\n",
+        )
+
+        erik = _lookup_caller_identity("+46700000001", tmpdir)
+
+    assert erik is not None and erik.is_operator is True
+
+
+def test_caller_instructions_external_caller_gets_guidance() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_person(
+            tmpdir,
+            "philip.md",
+            "# Philip Johansson\n\n- Call language: Swedish\nPhone: +46700000002\n",
+        )
+        result = _build_caller_instructions("You are Bob.", "+46700000002", tmpdir)
+
+    assert "EXTERNAL CALLER GUIDANCE" in result
+    assert "Speak Swedish" in result
+    assert "Do not volunteer internal" in result
+
+
+def test_caller_instructions_operator_gets_no_external_guidance() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_person(
+            tmpdir,
+            "erik.md",
+            "# Erik Bjäreholt\n\n- Call role: operator\nPhone: +46700000001\n",
+        )
+        result = _build_caller_instructions("You are Bob.", "+46700000001", tmpdir)
+
+    assert "EXTERNAL CALLER GUIDANCE" not in result
+
+
+def test_caller_instructions_unknown_number_gets_guidance() -> None:
+    result = _build_caller_instructions("You are Bob.", "+15551234567", None)
+    assert "EXTERNAL CALLER GUIDANCE" in result
+    assert "Mirror the caller's language" in result
+
+
+def test_fresh_call_greeting_uses_call_language() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_person(
+            tmpdir,
+            "philip.md",
+            "# Philip Johansson\n\n- Call language: Swedish\nPhone: +46700000002\n",
+        )
+        greeting = _build_fresh_call_greeting_instructions(
+            "+46700000002", tmpdir, "bob"
+        )
+
+    assert "Greet in Swedish" in greeting
+    assert "Philip" in greeting
+
+
+def _write_fresh_digest(tmpdir: str) -> None:
+    state_dir = Path(tmpdir) / "state"
+    state_dir.mkdir(exist_ok=True)
+    (state_dir / "voice-digest.md").write_text("Generated at now\n- did things\n")
+
+
+def test_bootstrap_injects_digest_for_operator_only() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        _write_fresh_digest(tmpdir)
+        _write_person(
+            tmpdir,
+            "erik.md",
+            "# Erik Bjäreholt\n\n- Call role: operator\nPhone: +46700000001\n",
+        )
+        _write_person(
+            tmpdir,
+            "philip.md",
+            "# Philip Johansson\n\nPhone: +46700000002\n",
+        )
+        server = VoiceServer(workspace=tmpdir)
+        server._instructions = "You are Bob."
+
+        operator_bootstrap = asyncio.run(
+            server._build_session_bootstrap(
+                caller_id="+46700000001", from_number="+46700000001"
+            )
+        )
+        external_bootstrap = asyncio.run(
+            server._build_session_bootstrap(
+                caller_id="+46700000002", from_number="+46700000002"
+            )
+        )
+        unknown_bootstrap = asyncio.run(
+            server._build_session_bootstrap(
+                caller_id="+15551234567", from_number="+15551234567"
+            )
+        )
+        # No from_number (local/browser transport) keeps the digest
+        local_bootstrap = asyncio.run(
+            server._build_session_bootstrap(caller_id=None, from_number="")
+        )
+
+    assert "ACTIVITY DIGEST" in operator_bootstrap.instructions
+    assert "ACTIVITY DIGEST" not in external_bootstrap.instructions
+    assert "ACTIVITY DIGEST" not in unknown_bootstrap.instructions
+    assert "ACTIVITY DIGEST" in local_bootstrap.instructions
+
+
+# --- Pre-warm claim race (2026-08-27) ---
+
+
+def test_claim_prewarm_waits_for_inflight_task() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+        fake_client = _FakeRealtimeClient()
+        ready = asyncio.Event()
+
+        async def _slow_prewarm() -> None:
+            await ready.wait()
+            server._prewarm_sessions["+46700000002"] = (
+                fake_client,
+                time.monotonic(),
+            )
+
+        task = asyncio.create_task(_slow_prewarm())
+        server._prewarm_tasks["+46700000002"] = task
+        asyncio.get_running_loop().call_later(0.05, ready.set)
+
+        claimed = await server._claim_prewarm("+46700000002", wait_seconds=1.0)
+
+        assert claimed is fake_client
+        assert "+46700000002" not in server._prewarm_sessions
+
+    asyncio.run(_exercise())
+
+
+def test_claim_prewarm_timeout_cancels_inflight_task() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+
+        async def _never_ready() -> None:
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(_never_ready())
+        server._prewarm_tasks["+46700000002"] = task
+
+        claimed = await server._claim_prewarm("+46700000002", wait_seconds=0.05)
+
+        assert claimed is None
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+
+    asyncio.run(_exercise())
+
+
+def test_cancelled_prewarm_cannot_erase_cold_path_prior_leg_status(tmp_path) -> None:
+    """Cancellation cleanup must finish before the cold path restores timings."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        server.state_dir = tmp_path
+        caller = "+46700000012"
+        server._save_recent_call(
+            RecentCallRecord(
+                caller_id=caller,
+                source="twilio",
+                ended_at=time.time(),
+                transcript=[TranscriptTurn(role="user", text="resume")],
+                metadata={},
+                pending_post_call_unit="fake-post-call",
+                subagent_timings=[
+                    {
+                        "task_id": "task-1",
+                        "returncode": 124,
+                        "timings": {"total_seconds": 61.2},
+                    }
+                ],
+            )
+        )
+        connecting = asyncio.Event()
+
+        class _SlowClient:
+            async def connect(self):
+                connecting.set()
+                await asyncio.Event().wait()
+
+        async def _bootstrap(**kwargs):
+            return SessionBootstrap("You are Bob.")
+
+        async def _disconnect(client):
+            pass
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(server, "_build_session_bootstrap", _bootstrap)
+            mp.setattr(server, "_make_client", lambda *args, **kwargs: _SlowClient())
+            mp.setattr(server, "_disconnect_realtime_client", _disconnect)
+            mp.setattr(server, "_cancel_post_call_schedule", lambda unit: None)
+            server._register_prewarm_task(caller)
+            await connecting.wait()
+            assert await server._claim_prewarm(caller, wait_seconds=0.01) is None
+            # Cancelling the prior post-call schedule yields after timings have
+            # been restored, allowing any unfinished prewarm cleanup to run.
+            await server._consume_recent_call(caller)
+            bridge = GptmeToolBridge(workspace="/fake")
+            server._seed_bridge_from_prior_leg(bridge, caller)
+            status = await bridge.handle_function_call("subagent_status", {})
+            assert status["recent_completions"][0]["task_id"] == "prior:task-1"
+
+    asyncio.run(_exercise())
+
+
+def test_claim_prewarm_ready_session_claimed_without_waiting() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+        fake_client = _FakeRealtimeClient()
+        server._prewarm_sessions["+46700000002"] = (fake_client, time.monotonic())
+
+        claimed = await server._claim_prewarm("+46700000002")
+
+        assert claimed is fake_client
+
+    asyncio.run(_exercise())
+
+
+def test_register_prewarm_task_cleans_up_after_completion() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+
+        async def _noop_prewarm(_from_number: str) -> None:
+            return None
+
+        server._prewarm_for_inbound = _noop_prewarm  # type: ignore[method-assign]
+        server._register_prewarm_task("+46700000002")
+        assert "+46700000002" in server._prewarm_tasks
+        await server._prewarm_tasks["+46700000002"]
+        await asyncio.sleep(0)  # let done-callback run
+        assert "+46700000002" not in server._prewarm_tasks
+
+    asyncio.run(_exercise())
+
+
+def test_prewarm_connect_failure_disconnects_half_open_client() -> None:
+    """AI-review P1: a connect() failure must disconnect the created client,
+    not leak one provider connection per failed pre-warm attempt."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+
+        class _FailingClient:
+            async def connect(self):
+                raise ConnectionError("simulated provider failure")
+
+        failing_client = _FailingClient()
+        disconnected: list[object] = []
+
+        async def _record_disconnect(client) -> None:
+            disconnected.append(client)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                server,
+                "_make_client",
+                lambda *args, **kwargs: failing_client,  # type: ignore[assignment]
+            )
+            mp.setattr(server, "_disconnect_realtime_client", _record_disconnect)
+            await server._prewarm_for_inbound("+46700000099")
+            # disconnect is scheduled as a task; let it run
+            await asyncio.sleep(0)
+
+        assert disconnected == [failing_client]
+
+    asyncio.run(_exercise())
+
+
+def test_claim_prewarm_timeout_claims_entry_stored_by_completed_task() -> None:
+    """AI-review P1s (rounds 2+3): if the pre-warm task completes — storing
+    its session — in the gap between the claim timeout and cancellation, the
+    completed session must be CLAIMED, not discarded: it holds the caller's
+    already-consumed resume context, so dropping it would lose the resume."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        fake_client = _FakeRealtimeClient()
+        disconnected: list[object] = []
+
+        async def _record_disconnect(client) -> None:
+            disconnected.append(client)
+
+        server._disconnect_realtime_client = _record_disconnect  # type: ignore[method-assign]
+
+        async def _never_finishes() -> None:
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(_never_finishes())
+        server._prewarm_tasks["+46700000002"] = task
+        await asyncio.sleep(0)
+        # Simulate the boundary: the entry lands after wait_for times out but
+        # before the timeout branch inspects state.
+        server._prewarm_sessions["+46700000002"] = (fake_client, time.monotonic())
+
+        claimed = await server._claim_prewarm("+46700000002", wait_seconds=0.05)
+        await asyncio.sleep(0)
+
+        assert claimed is fake_client
+        assert "+46700000002" not in server._prewarm_sessions
+        assert disconnected == []
+        task.cancel()  # test cleanup
+
+    asyncio.run(_exercise())
+
+
+def test_claim_prewarm_timeout_waits_out_finalizing_task() -> None:
+    """AI-review P1 (round 3): a pre-warm that connected and is consuming the
+    resume state must not be cancelled on claim timeout — the claim extends
+    its wait and picks up the session when finalization lands."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        fake_client = _FakeRealtimeClient()
+        finalize = asyncio.Event()
+
+        async def _finalizing_prewarm() -> None:
+            server._prewarm_connected.add("+46700000002")
+            try:
+                await finalize.wait()
+                server._prewarm_sessions["+46700000002"] = (
+                    fake_client,
+                    time.monotonic(),
+                )
+            finally:
+                server._prewarm_connected.discard("+46700000002")
+
+        task = asyncio.create_task(_finalizing_prewarm())
+        server._prewarm_tasks["+46700000002"] = task
+        await asyncio.sleep(0)
+        asyncio.get_running_loop().call_later(0.1, finalize.set)
+
+        claimed = await server._claim_prewarm("+46700000002", wait_seconds=0.05)
+
+        assert claimed is fake_client
+        assert not task.cancelled()
+
+    asyncio.run(_exercise())
+
+
+def test_reap_prewarm_entry_disconnects_and_removes() -> None:
+    async def _exercise() -> None:
+        server = VoiceServer()
+        fake_client = _FakeRealtimeClient()
+        disconnected: list[object] = []
+
+        async def _record_disconnect(client) -> None:
+            disconnected.append(client)
+
+        server._disconnect_realtime_client = _record_disconnect  # type: ignore[method-assign]
+        server._prewarm_sessions["+1"] = (fake_client, time.monotonic())
+
+        server._reap_prewarm_entry("+1")
+        await asyncio.sleep(0)
+
+        assert "+1" not in server._prewarm_sessions
+        assert disconnected == [fake_client]
+        server._reap_prewarm_entry("+1")  # absent entry is a no-op
+
+    asyncio.run(_exercise())
+
+
+def test_claim_prewarm_never_cancels_finalizing_task_on_expiry() -> None:
+    """AI-review P1 (round 4): when even the extended finalize wait expires,
+    the claim must fall back cold WITHOUT cancelling the post-connect task —
+    cancellation mid-_consume_recent_call can delete the resume file before
+    the session is stored, destroying the caller's resume context."""
+
+    async def _exercise() -> None:
+        server = VoiceServer()
+        never = asyncio.Event()
+
+        async def _stuck_finalizing() -> None:
+            server._prewarm_connected.add("+46700000002")
+            try:
+                await never.wait()
+            finally:
+                server._prewarm_connected.discard("+46700000002")
+
+        task = asyncio.create_task(_stuck_finalizing())
+        server._prewarm_tasks["+46700000002"] = task
+        await asyncio.sleep(0)
+
+        claimed = await server._claim_prewarm(
+            "+46700000002", wait_seconds=0.05, finalize_wait_seconds=0.05
+        )
+
+        assert claimed is None
+        assert not task.cancelled()
+        assert not task.done(), "post-connect task must be left running"
+        never.set()  # test cleanup
+        await task
+
+    asyncio.run(_exercise())
+
+
+# Call-end inbound history recording (PR #1675 review)
+
+
+def _history_server(tmpdir: str, scheduled: list[str]) -> VoiceServer:
+    server = VoiceServer(workspace=tmpdir)
+    # VoiceServer.state_dir defaults to a cwd-relative path; keep every write
+    # inside tmp_path so a recent-call record cannot leak into the shared
+    # working directory and poison unrelated bootstrap tests.
+    server.state_dir = Path(tmpdir) / "state"
+
+    async def _fake_schedule(caller_id, record_paths) -> None:
+        scheduled.append(caller_id)
+
+    server._schedule_post_call = _fake_schedule  # type: ignore[method-assign]
+    return server
+
+
+def _history_rows(tmpdir: str) -> list[dict]:
+    history = Path(tmpdir) / "state" / "voice-calls" / "callback-history.jsonl"
+    if not history.exists():
+        return []
+    return [
+        json.loads(line) for line in history.read_text().splitlines() if line.strip()
+    ]
+
+
+def test_inbound_twilio_call_end_records_history_row(tmp_path) -> None:
+    scheduled: list[str] = []
+    server = _history_server(str(tmp_path), scheduled)
+
+    asyncio.run(
+        server._on_call_end_locked(
+            "+46700000001",
+            "twilio",
+            [],
+            {"call_sid": "CA" + "a" * 32, "direction": "inbound"},
+        )
+    )
+
+    assert [row["direction"] for row in _history_rows(str(tmp_path))] == ["inbound"]
+    assert scheduled == ["+46700000001"]
+
+
+def test_outbound_twilio_call_end_does_not_record_inbound_history(tmp_path) -> None:
+    scheduled: list[str] = []
+    server = _history_server(str(tmp_path), scheduled)
+
+    asyncio.run(
+        server._on_call_end_locked(
+            "+46700000001",
+            "twilio",
+            [],
+            {"call_sid": "CA" + "b" * 32, "direction": "outbound"},
+        )
+    )
+
+    # Outbound calls already own a history row written when they were placed;
+    # the same websocket completion path must not add an inbound duplicate.
+    assert _history_rows(str(tmp_path)) == []
+    assert scheduled == ["+46700000001"]
+
+
+def test_history_write_failure_does_not_abort_finalization(
+    tmp_path, monkeypatch
+) -> None:
+    scheduled: list[str] = []
+    server = _history_server(str(tmp_path), scheduled)
+
+    def _boom(*_args, **_kwargs) -> None:
+        raise OSError("read-only workspace")
+
+    monkeypatch.setattr(
+        "gptme_voice.realtime.missed_call_context.record_inbound_call", _boom
+    )
+
+    asyncio.run(
+        server._on_call_end_locked(
+            "+46700000001",
+            "twilio",
+            [],
+            {"call_sid": "CA" + "c" * 32, "direction": "inbound"},
+        )
+    )
+
+    # A failed history append must not skip recent-call persistence,
+    # post-call scheduling, or archive finalization.
+    assert scheduled == ["+46700000001"]
+    assert server._recent_call_path("+46700000001").exists()
+
+
+def _twilio_stream_auth_case(monkeypatch: pytest.MonkeyPatch, token: str | None):
+    import gptme_voice.realtime.server as server_mod
+
+    real_get = server_mod._get_config_env
+
+    def fake_get(name: str) -> str | None:
+        if name == "TWILIO_AUTH_TOKEN":
+            return token
+        return real_get(name)
+
+    monkeypatch.setattr(server_mod, "_get_config_env", fake_get)
+    monkeypatch.setattr(server_mod, "GptmeToolBridge", _DummyToolBridge)
+    server = VoiceServer()
+    sessions: list[object] = []
+    bootstraps: list[dict[str, object]] = []
+
+    async def _fake_bootstrap(**kwargs) -> SessionBootstrap:
+        bootstraps.append(kwargs)
+        return SessionBootstrap("You are Bob.")
+
+    monkeypatch.setattr(server, "_build_session_bootstrap", _fake_bootstrap)
+    monkeypatch.setattr(
+        server,
+        "_make_client",
+        lambda cfg, **_kw: sessions.append(cfg) or _FakeRealtimeClient(),
+    )
+
+    async def _noop_end(*_a, **_kw) -> None:
+        return None
+
+    monkeypatch.setattr(server, "_on_call_end", _noop_end)
+
+    def run(custom: dict[str, str], call_sid: str = "CAauth", stop: bool = True):
+        messages: list[dict[str, object]] = [
+            {
+                "event": "start",
+                "start": {
+                    "streamSid": "MZauth",
+                    "callSid": call_sid,
+                    "customParameters": custom,
+                },
+            }
+        ]
+        if stop:
+            messages.append({"event": "stop"})
+        ws = _DummyTwilioWebSocket(messages)
+        asyncio.run(server.handle_twilio_websocket(ws))
+        return ws
+
+    return server, run, sessions, bootstraps
+
+
+@pytest.mark.parametrize(
+    "custom",
+    [
+        {"from_number": "+15551212"},
+        {"from_number": "+15551212", "stream_token": "v1.1.forged"},
+        {},
+    ],
+)
+def test_twilio_stream_without_valid_token_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, custom: dict[str, str]
+) -> None:
+    """With Twilio auth configured, /twilio only accepts TwiML we issued."""
+    _, run, sessions, bootstraps = _twilio_stream_auth_case(monkeypatch, "secret")
+    ws = run(custom)
+    assert ws.close_code == 1008
+    assert sessions == []
+    assert bootstraps == []
+
+
+def test_twilio_stream_rejects_tampered_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, run, sessions, _ = _twilio_stream_auth_case(monkeypatch, "secret")
+    signed = sign_stream_params({"from_number": "+15551212"}, "secret")
+    ws = run({**signed, "from_number": "+46700000001"})
+    assert ws.close_code == 1008
+    assert sessions == []
+
+
+def test_twilio_stream_accepts_signed_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, run, sessions, bootstraps = _twilio_stream_auth_case(monkeypatch, "secret")
+    ws = run(sign_stream_params({"from_number": "+15551212"}, "secret"))
+    assert ws.close_code is None
+    assert len(sessions) == 1
+    assert bootstraps[0]["from_number"] == "+15551212"
+
+
+def test_twilio_reconnect_of_verified_call_outlives_token_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconnects resend the first start's parameters; long calls must survive."""
+    import gptme_voice.realtime.server as server_mod
+    import gptme_voice.realtime.twilio_integration as twilio_mod
+
+    server, run, sessions, _ = _twilio_stream_auth_case(monkeypatch, "secret")
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(twilio_mod.time, "time", lambda: now[0])
+    signed = sign_stream_params({"from_number": "+15551212"}, "secret")
+    # First leg drops without ``stop`` (a reconnect, not a hangup).
+    run(signed, call_sid="CAlong", stop=False)
+    now[0] += server_mod.STREAM_TOKEN_TTL_SECONDS + 60
+    ws = run(signed, call_sid="CAlong")
+    assert ws.close_code is None
+    assert len(sessions) == 2
+    # After ``stop`` the call is over; an expired replay is rejected.
+    ws = run(signed, call_sid="CAlong")
+    assert ws.close_code == 1008
+    assert len(sessions) == 2
+    # An expired token on a call we never verified is rejected too.
+    ws = run(signed, call_sid="CAother")
+    assert ws.close_code == 1008
+
+
+def test_twilio_idle_disconnect_evicts_stream_auth_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A drop-without-stop evicts the auth bypass after the idle window expires."""
+    import gptme_voice.realtime.server as server_mod
+    import gptme_voice.realtime.twilio_integration as twilio_mod
+
+    server, run, sessions, _ = _twilio_stream_auth_case(monkeypatch, "secret")
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(twilio_mod.time, "time", lambda: now[0])
+    signed = sign_stream_params({"from_number": "+15551212"}, "secret")
+
+    # First leg drops without stop — CallSid added to the auth bypass set.
+    run(signed, call_sid="CAdisconnect", stop=False)
+    assert "CAdisconnect" in server._authenticated_stream_calls
+
+    # Simulate the idle window expiring with no reconnect: fire the discard task
+    # directly by running the server's own idle method in a fresh loop.
+    async def _fire_idle() -> None:
+        # Replace asyncio.sleep with a no-op so the task completes immediately.
+        orig = asyncio.sleep
+
+        async def _instant(_delay: float) -> None:
+            pass
+
+        asyncio.sleep = _instant  # type: ignore[assignment]
+        try:
+            server._schedule_stream_auth_idle_discard("CAdisconnect")
+            task = server._stream_auth_idle_tasks.get("CAdisconnect")
+            if task:
+                await task
+        finally:
+            asyncio.sleep = orig  # type: ignore[assignment]
+
+    asyncio.run(_fire_idle())
+
+    # After eviction, a replay with an expired token must be rejected.
+    assert "CAdisconnect" not in server._authenticated_stream_calls
+    sessions_before = len(sessions)
+    now[0] += server_mod.STREAM_TOKEN_TTL_SECONDS + 60
+    ws = run(signed, call_sid="CAdisconnect")
+    assert ws.close_code == 1008
+    assert len(sessions) == sessions_before  # rejected at auth, no new session
+
+
+def test_twilio_stream_without_auth_token_keeps_dev_behavior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, run, sessions, _ = _twilio_stream_auth_case(monkeypatch, None)
+    ws = run({"from_number": "+15551212"})
+    assert ws.close_code is None
+    assert len(sessions) == 1
+
+
+def test_twilio_anonymous_caller_is_not_operator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A withheld caller ID on /twilio must not inherit the local operator default."""
+    _, run, _, bootstraps = _twilio_stream_auth_case(monkeypatch, "secret")
+    run(sign_stream_params({}, "secret"))
+    assert bootstraps[0]["from_number"] == ""
+    assert bootstraps[0]["anonymous_is_operator"] is False
+
+
+def test_session_bootstrap_anonymous_digest_follows_transport(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import gptme_voice.realtime.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_load_voice_digest", lambda _ws: "DIGEST-MARKER")
+    server = VoiceServer(workspace=str(tmp_path))
+
+    async def _run(anonymous_is_operator: bool) -> str:
+        bootstrap = await server._build_session_bootstrap(
+            caller_id=None,
+            from_number="",
+            anonymous_is_operator=anonymous_is_operator,
+        )
+        return bootstrap.instructions
+
+    assert "DIGEST-MARKER" in asyncio.run(_run(True))
+    assert "DIGEST-MARKER" not in asyncio.run(_run(False))
+
+
+def test_callback_greeting_introduces_agent_not_provider():
+    """Inbound callback opener names the agent (2026-11-16: Grok said 'this is Grok Voice')."""
+    greeting = _build_callback_greeting_instructions(None, "bob")
+    assert greeting.startswith("You are Bob. Introduce yourself as Bob")
+    assert "never as the voice provider or model" in greeting
+    assert "tried to reach them earlier" in greeting
+    assert _build_callback_greeting_instructions(None).startswith("You are ")
+
+
+@pytest.mark.parametrize("transport", ["twilio", "twilio-prewarm", "local", "browser"])
+def test_tool_activity_and_cancellation_cues_reach_transport(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, transport: str
+) -> None:
+    """Real tool calls exercise the callbacks installed by each transport."""
+    from unittest.mock import AsyncMock
+
+    from gptme_voice.realtime.sounds import CANCEL_CUE_MULAW, READ_CUE_MULAW
+    from gptme_voice.realtime.tool_bridge import PendingTask
+
+    # ``handle_twilio_websocket`` validates the stream signature through
+    # ``_get_config_env``. That lookup also reads the machine's user config, so
+    # without this stub a developer machine with a real TWILIO_AUTH_TOKEN
+    # rejects the unsigned start event (close code 1008) and the twilio
+    # variants fail for an environment reason, not the code under test.
+    _fake_config_env(monkeypatch, {})
+
+    async def exercise():
+        server = VoiceServer(workspace=tmp_path, enable_browser_transport=True)
+        server.openai_g711_passthrough = False
+        speech_before = b"\x10\x00" * 240
+        speech_after = b"\x20\x00" * 240
+        audio_order = []
+
+        class CueSocket(_DummyTwilioWebSocket):
+            async def send_text(self, text):
+                message = json.loads(text)
+                if message.get("event") == "media":
+                    audio_order.append(base64.b64decode(message["media"]["payload"]))
+                elif message.get("type") in {"audio", "sound_cue"}:
+                    audio_order.append(base64.b64decode(message["audio"]))
+                await super().send_text(text)
+
+            async def send_bytes(self, payload):
+                audio_order.append(payload)
+                await super().send_bytes(payload)
+
+        rag = AsyncMock()
+        rag.enabled = True
+        rag.search.return_value = {"results": [{"text": "Relevant source"}]}
+        monkeypatch.setattr(server, "_rag_for_websocket", lambda *_args, **_kwargs: rag)
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        monkeypatch.setattr(
+            server, "_build_session_instructions", AsyncMock(return_value="Test")
+        )
+        monkeypatch.setattr(
+            server,
+            "_build_session_bootstrap",
+            AsyncMock(return_value=SessionBootstrap("Test")),
+        )
+        websocket = CueSocket(
+            [
+                {
+                    "event": "start",
+                    "start": {
+                        "streamSid": "MZcue",
+                        "callSid": "CAcue",
+                        "customParameters": {"from_number": "+15550000000"},
+                    },
+                },
+                {"event": "stop"},
+            ]
+            if transport.startswith("twilio")
+            else []
+        )
+        websocket.client = ("127.0.0.1", 12345)
+        websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+
+        class CueClient(_FakeRealtimeClient):
+            exercised = False
+
+            async def connect(self):
+                bridge = self.on_function_call.__self__
+                assert isinstance(bridge, GptmeToolBridge)
+                await self.on_audio(speech_before)
+                result = await self.on_function_call(
+                    "workspace_search", {"query": "farewell"}
+                )
+                assert result == rag.search.return_value
+                await asyncio.gather(*bridge._cue_tasks)
+
+                started = asyncio.Event()
+
+                async def running():
+                    started.set()
+                    await asyncio.Event().wait()
+
+                task = asyncio.create_task(running())
+                bridge._pending_tasks["cancel-me"] = PendingTask(
+                    task=task,
+                    description="A running lookup",
+                    mode="fast",
+                    started_at=time.monotonic(),
+                )
+                await started.wait()
+                receipt = await self.on_function_call(
+                    "subagent_cancel", {"task_id": "cancel-me"}
+                )
+                assert receipt["status"] == "cancelled"
+                assert task.cancelled()
+                await asyncio.gather(*bridge._cue_tasks)
+                await self.on_audio(speech_after)
+                self.exercised = True
+
+            async def activate_session(self):
+                self.activate_session_count += 1
+                await self.connect()
+
+        client = CueClient()
+
+        def make_client(_config, **kwargs):
+            for name, callback in kwargs.items():
+                setattr(client, name, callback)
+            return client
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        monkeypatch.setattr(
+            server,
+            "_claim_prewarm",
+            AsyncMock(return_value=client if transport == "twilio-prewarm" else None),
+        )
+        if transport.startswith("twilio"):
+            await server.handle_twilio_websocket(websocket)
+        elif transport == "local":
+            await server.handle_local_websocket(websocket)
+        else:
+            await server.handle_browser_websocket(websocket)
+        assert client.exercised, "Transport never completed its real tool calls"
+        assert client.activate_session_count == int(transport == "twilio-prewarm")
+        rag.search.assert_awaited_once_with("farewell", n_results=5)
+        messages = [json.loads(message) for message in websocket.messages]
+        assert websocket.close_code is None
+        assert not any(message.get("event") == "clear" for message in messages)
+        if transport.startswith("twilio"):
+            assert [message["event"] for message in messages] == ["media"] * 4
+            assert all(message["streamSid"] == "MZcue" for message in messages)
+            converter = AudioConverter()
+            assert audio_order == [
+                converter.openai_to_twilio(speech_before),
+                READ_CUE_MULAW,
+                CANCEL_CUE_MULAW,
+                converter.openai_to_twilio(speech_after),
+            ]
+        else:
+            cues = [message for message in messages if message["type"] == "sound_cue"]
+            assert [message["cue"] for message in cues] == ["read", "cancel"]
+            assert [base64.b64decode(message["audio"]) for message in cues] == [
+                PCM_CUES["read"],
+                PCM_CUES["cancel"],
+            ]
+            assert all(message["sample_rate"] == SAMPLE_RATE for message in cues)
+            assert audio_order == [
+                speech_before,
+                PCM_CUES["read"],
+                PCM_CUES["cancel"],
+                speech_after,
+            ]
+
+    asyncio.run(exercise())
+
+
+def test_standup_guidance_defers_live_feedback() -> None:
+    """Outbound standups defer feedback and new investigations to after the call."""
+    from gptme_voice.realtime.planned_calls import LIVE_FEEDBACK_DEFERRAL
+    from gptme_voice.realtime.server import _build_standup_instructions_guidance
+
+    assert LIVE_FEEDBACK_DEFERRAL in _build_standup_instructions_guidance()

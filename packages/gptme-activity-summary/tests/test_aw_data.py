@@ -17,6 +17,7 @@ from gptme_activity_summary.aw_data import (
     _build_timeperiod,
     _fetch_category_usage,
     _fetch_category_rules,
+    _fetch_category_rules_with_source,
     _get_client,
 )
 
@@ -113,13 +114,18 @@ def test_format_aw_activity_domain_minutes():
 
 def test_fetch_aw_activity_returns_unavailable_when_no_server():
     """fetch_aw_activity returns empty activity if AW server not running."""
+    from unittest.mock import patch
+
     from gptme_activity_summary import aw_data
 
     original_server = aw_data.AW_SERVER
     aw_data.AW_SERVER = "http://localhost:59999"
 
     try:
-        activity = fetch_aw_activity(date.today(), date.today())
+        # Patch SingleInstance so a co-running AW process doesn't block client creation.
+        # The real "no server" failure happens at get_info() when :59999 is unreachable.
+        with patch("aw_client.singleinstance.SingleInstance"):
+            activity = fetch_aw_activity(date.today(), date.today())
         assert not activity.available
         assert activity.top_apps == []
         assert activity.total_active_seconds == 0.0
@@ -351,8 +357,8 @@ def test_fetch_category_rules_reads_aw_settings_classes():
     assert result == [[["Coding"], {"type": "regex", "regex": "nvim"}]]
 
 
-def test_fetch_category_rules_returns_empty_when_setting_missing():
-    """Null or missing classes settings should degrade to an empty rule list."""
+def test_fetch_category_rules_uses_defaults_when_setting_is_null():
+    """A null classes setting falls back to aw-webui's defaults, not no rules."""
     from unittest.mock import patch
 
     with patch(
@@ -361,7 +367,8 @@ def test_fetch_category_rules_returns_empty_when_setting_missing():
     ):
         result = _fetch_category_rules()
 
-    assert result == []
+    assert result, "null settings should resolve to default classes"
+    assert all(isinstance(name, list) and rule.get("type") for name, rule in result)
 
 
 def test_fetch_category_usage_inlines_saved_category_rules():
@@ -390,14 +397,16 @@ def test_fetch_category_usage_inlines_saved_category_rules():
 
     query_text = "\n".join(captured["query"])
     assert "$categories" not in query_text
-    assert (
-        'categorize(window_events, [[["Coding"], {"type": "regex", "regex": "nvim"}]])'
-        in query_text
-    )
+    assert 'categorize(events, [[["Coding"], {"type": "regex", "regex": "nvim"}]])' in query_text
 
 
-def test_fetch_category_usage_uses_empty_rules_fallback():
-    """When no classes are saved, categorize(events, []) should still produce a valid query."""
+def test_fetch_category_usage_keeps_rule_regex_backslashes_single():
+    """A saved regex like ``foo\\.bar`` reaches ``categorize()`` as stored.
+
+    AQL takes string backslashes literally, so the doubled ones ``json.dumps``
+    emits made such a rule match a literal backslash and left its events
+    Uncategorized (reproduced against aw-server v0.14.3).
+    """
     from unittest.mock import MagicMock, patch
 
     timeperiod = (
@@ -413,7 +422,79 @@ def test_fetch_category_usage_uses_empty_rules_fallback():
     with (
         patch(
             "gptme_activity_summary.aw_data._fetch_category_rules",
-            return_value=[],
+            return_value=[[["Docs"], {"type": "regex", "regex": r"foo\.bar|\bwiki\b"}]],
+        ),
+        patch("gptme_activity_summary.aw_data._run_aw_query", side_effect=fake_run),
+    ):
+        _fetch_category_usage(
+            MagicMock(), "aw-watcher-window_host", "aw-watcher-afk_host", timeperiod
+        )
+
+    query_text = "\n".join(captured["query"])
+    assert r'"regex": "foo\.bar|\bwiki\b"' in query_text
+    assert "\\\\" not in query_text
+
+
+def test_fetch_category_usage_keeps_non_ascii_rules_literal():
+    """A category named ``Café`` reaches ``categorize()`` as ``Café``.
+
+    AQL does not decode ``\\uXXXX`` escapes: against aw-server v0.14.3,
+    ``RETURN = ["Caf\\u00e9"];`` returns the 9-character string ``Caf\\u00e9``,
+    so ``json.dumps``'s default ASCII escaping corrupted non-ASCII category names.
+    """
+    from unittest.mock import MagicMock, patch
+
+    timeperiod = (
+        datetime(2026, 3, 1, tzinfo=timezone.utc),
+        datetime(2026, 3, 2, tzinfo=timezone.utc),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(_client, query, _timeperiod):
+        captured["query"] = query
+        return []
+
+    with (
+        patch(
+            "gptme_activity_summary.aw_data._fetch_category_rules",
+            return_value=[[["Café", "Läsning"], {"type": "regex", "regex": "kafé|\\bwiki\\b"}]],
+        ),
+        patch("gptme_activity_summary.aw_data._run_aw_query", side_effect=fake_run),
+    ):
+        _fetch_category_usage(
+            MagicMock(), "aw-watcher-window_host", "aw-watcher-afk_host", timeperiod
+        )
+
+    query_text = "\n".join(captured["query"])
+    assert '[["Café", "Läsning"], {"type": "regex", "regex": "kafé|\\bwiki\\b"}]' in query_text
+    assert "\\u" not in query_text
+
+
+def test_fetch_category_usage_inlines_defaults_when_settings_fail(caplog):
+    """A failed settings fetch queries with default rules, not an empty list.
+
+    Production code can only reach an empty rule set when aw_client is missing
+    (``_AW_DEFAULT_CLASSES`` empty), so an empty ``categorize(events, [])`` query
+    is not the "no saved classes" outcome and must not be pinned as one.
+    """
+    import logging
+    from unittest.mock import MagicMock, patch
+
+    timeperiod = (
+        datetime(2026, 3, 1, tzinfo=timezone.utc),
+        datetime(2026, 3, 2, tzinfo=timezone.utc),
+    )
+    captured: dict[str, list[str]] = {}
+
+    def fake_run(_client, query, _timeperiod):
+        captured["query"] = query
+        return []
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gptme_activity_summary.aw_data"),
+        patch(
+            "gptme_activity_summary.aw_data.urlopen",
+            side_effect=OSError("connection refused"),
         ),
         patch("gptme_activity_summary.aw_data._run_aw_query", side_effect=fake_run),
     ):
@@ -423,7 +504,12 @@ def test_fetch_category_usage_uses_empty_rules_fallback():
         )
 
     query_text = "\n".join(captured["query"])
-    assert "events = categorize(events, []);" in query_text
+    assert "categorize(events, []);" not in query_text
+    assert "categorize(events, [[" in query_text
+    assert any(
+        "substituting default ActivityWatch categories" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.skipif(_get_client() is None, reason="aw-client not installed")
@@ -446,3 +532,234 @@ def test_get_client_custom_server():
         assert client is not None
     finally:
         aw_data.AW_SERVER = original_server
+
+
+def test_fetch_category_rules_falls_back_to_defaults_on_fetch_error():
+    """A failed settings fetch uses aw-webui's defaults, not an empty rule set."""
+    from unittest.mock import patch
+
+    with patch(
+        "gptme_activity_summary.aw_data.urlopen",
+        side_effect=OSError("connection refused"),
+    ):
+        rules = _fetch_category_rules()
+
+    assert rules, "expected default classes, not an empty list"
+    for name, rule in rules:
+        assert isinstance(name, list) and name
+        assert isinstance(rule, dict) and rule.get("type")
+
+
+def test_fetch_category_rules_falls_back_to_defaults_when_none_saved():
+    """An empty/absent ``classes`` setting resolves like aw-webui does."""
+    from unittest.mock import patch
+
+    with patch(
+        "gptme_activity_summary.aw_data.urlopen",
+        return_value=nullcontext(BytesIO(json.dumps([]).encode())),
+    ):
+        rules = _fetch_category_rules()
+
+    assert rules
+    assert ["Uncategorized"] not in [name for name, _rule in rules]
+
+
+def test_fetch_category_rules_prefers_saved_classes_over_defaults():
+    """Saved classes still win, so configured servers are unaffected."""
+    from unittest.mock import patch
+
+    payload = [{"name": ["Coding"], "rule": {"type": "regex", "regex": "nvim"}}]
+    with patch(
+        "gptme_activity_summary.aw_data.urlopen",
+        return_value=nullcontext(BytesIO(json.dumps(payload).encode())),
+    ):
+        rules = _fetch_category_rules()
+
+    assert rules == [[["Coding"], {"type": "regex", "regex": "nvim"}]]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (
+            [{"name": ["Coding"], "rule": {"type": "regex", "regex": "nvim"}}],
+            "saved classes (1 rule(s))",
+        ),
+        (None, "aw-client defaults (no saved classes on the server)"),
+        (
+            [{"name": ["Off"], "rule": {"type": None}}],
+            "aw-client defaults (no saved classes on the server)",
+        ),
+        (OSError("refused"), "aw-client defaults (category settings unreachable)"),
+    ],
+)
+@pytest.mark.skipif(_get_client() is None, reason="aw-client not installed")
+def test_fetch_category_rules_reports_its_source(response, expected):
+    """The source label describes the rules actually returned."""
+    from unittest.mock import patch
+
+    if isinstance(response, Exception):
+        kwargs = {"side_effect": response}
+    else:
+        kwargs = {"return_value": nullcontext(BytesIO(json.dumps(response).encode()))}
+    with patch("gptme_activity_summary.aw_data.urlopen", **kwargs):
+        rules, source = _fetch_category_rules_with_source()
+
+    assert rules
+    assert source == expected
+
+
+def test_aql_rules_close_a_regex_ending_in_escaped_backslash():
+    """``C:\\\\`` must not leave ``\\"`` before the closing quote (an unclosed AQL string)."""
+    import re
+
+    from gptme_activity_summary import aw_data
+
+    rules = [[["Win"], {"type": "regex", "regex": "C:\\\\", "ignore_case": True}]]
+    literal = aw_data._aql_category_rules(rules)
+    assert '"regex": "C:\\\\(?:)"' in literal
+    assert re.search("C:\\\\(?:)", "C:\\Users")
+    assert rules[0][1]["regex"] == "C:\\\\"  # caller's rules are not mutated
+
+
+def test_regex_ending_in_escaped_backslash_runs_in_aw_query():
+    """End-to-end through aw-core's query engine (skipped without aw-server)."""
+    pytest.importorskip("aw_query")
+    from gptme_activity_summary import aw_data
+    from aw_core.models import Event
+    from aw_datastore import Datastore
+    from aw_datastore.storages import MemoryStorage
+    from aw_query.query2 import query as aw_query
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    ds = Datastore(MemoryStorage, testing=True)
+    window = ds.create_bucket("aw-watcher-window_h", "currentwindow", "c", "h")
+    afk = ds.create_bucket("aw-watcher-afk_h", "afkstatus", "c", "h")
+    window.insert(Event(timestamp=t0, duration=600, data={"app": "x", "title": "C:\\Users"}))
+    afk.insert(Event(timestamp=t0, duration=3600, data={"status": "not-afk"}))
+
+    class _Client:
+        def query(self, q, timeperiods):
+            start, end = timeperiods[0]
+            result = aw_query("t", q, start, end, ds)
+            events = [e.to_json_dict() if hasattr(e, "to_json_dict") else e for e in result]
+            return [json.loads(json.dumps(events, default=str))]
+
+    rules = [[["Win"], {"type": "regex", "regex": "C:\\\\", "ignore_case": True}]]
+    timeperiod = aw_data._build_timeperiod(t0.date(), t0.date())
+    usage = aw_data._fetch_category_usage(
+        _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
+    )
+    assert {c.name: round(c.duration) for c in usage} == {"Win": 600}
+
+
+@pytest.mark.parametrize(
+    ("regex", "expected"),
+    [
+        ("a;b", "a\\x3bb"),
+        ("[^;]+", "[^\\x3b]+"),
+        ("a\\;b", "a\\x3bb"),  # escaped ';' is rewritten as a unit
+        ("a\\\\;b", "a\\\\\\x3bb"),  # escaped backslash, then a bare ';'
+        ("no-semicolon\\.", "no-semicolon\\."),
+    ],
+)
+def test_escape_semicolons_matches_the_same_text(regex, expected):
+    """``;`` becomes ``\\x3b`` and the rewritten regex matches what the original did."""
+    import re
+
+    from gptme_activity_summary import aw_data
+
+    rewritten = aw_data._escape_semicolons(regex)
+    assert rewritten == expected
+    assert ";" not in rewritten
+    for text in ["a;b", "x;y;z", "a\\;b", "plain", "no-semicolon."]:
+        assert bool(re.search(rewritten, text)) == bool(re.search(regex, text)), text
+
+
+def test_aql_rules_contain_no_semicolon():
+    """aw-server splits the query on every ``;``, so the literal must contain none."""
+    from gptme_activity_summary import aw_data
+
+    rules = [
+        [["Docs"], {"type": "regex", "regex": "a;b"}],
+        [["Bad;Name"], {"type": "regex", "regex": "x"}],
+        [["Code"], {"type": "regex", "regex": "nvim"}],
+    ]
+    literal = aw_data._aql_category_rules(rules)
+    assert ";" not in literal
+    assert '"regex": "a\\x3bb"' in literal
+    assert "Bad" not in literal  # a ';' in a name cannot be rewritten, so the rule is skipped
+    assert '"Code"' in literal
+    assert rules[0][1]["regex"] == "a;b"  # caller's rules are not mutated
+
+
+@pytest.mark.parametrize(
+    ("rules", "expected"),
+    [
+        ([[["Docs"], {"type": "regex", "regex": "a;b"}]], {"Docs": 600}),
+        (
+            [
+                [["Bad;Name"], {"type": "regex", "regex": "x"}],
+                [["Docs"], {"type": "regex", "regex": "a;b"}],
+            ],
+            {"Docs": 600},
+        ),
+    ],
+)
+def test_regex_containing_semicolon_runs_in_aw_query(rules, expected):
+    """End-to-end through aw-core's query engine (skipped without aw-server)."""
+    pytest.importorskip("aw_query")
+    from gptme_activity_summary import aw_data
+    from aw_core.models import Event
+    from aw_datastore import Datastore
+    from aw_datastore.storages import MemoryStorage
+    from aw_query.query2 import query as aw_query
+
+    t0 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    ds = Datastore(MemoryStorage, testing=True)
+    window = ds.create_bucket("aw-watcher-window_h", "currentwindow", "c", "h")
+    afk = ds.create_bucket("aw-watcher-afk_h", "afkstatus", "c", "h")
+    window.insert(Event(timestamp=t0, duration=600, data={"app": "x", "title": "a;b"}))
+    afk.insert(Event(timestamp=t0, duration=3600, data={"status": "not-afk"}))
+
+    class _Client:
+        def query(self, q, timeperiods):
+            start, end = timeperiods[0]
+            result = aw_query("t", q, start, end, ds)
+            events = [e.to_json_dict() if hasattr(e, "to_json_dict") else e for e in result]
+            return [json.loads(json.dumps(events, default=str))]
+
+    timeperiod = aw_data._build_timeperiod(t0.date(), t0.date())
+    usage = aw_data._fetch_category_usage(
+        _Client(), "aw-watcher-window_h", "aw-watcher-afk_h", timeperiod, rules=rules
+    )
+    assert {c.name: round(c.duration) for c in usage} == expected
+
+
+def test_known_vocabulary_includes_configured_categories_with_zero_time(monkeypatch):
+    from unittest.mock import Mock
+    from gptme_activity_summary import aw_data
+
+    client = Mock()
+    client.get_buckets.return_value = {
+        "window": {"type": "currentwindow", "hostname": "fixture"},
+        "afk": {"type": "afkstatus", "hostname": "fixture"},
+    }
+    monkeypatch.setattr(aw_data, "_get_client", lambda: client)
+    monkeypatch.setattr(
+        aw_data, "_fetch_app_usage", lambda *a, **k: ([AppUsage("editor", 7200)], 7200)
+    )
+    rules = [
+        [["Work", "Release"], {"type": "none"}],
+        [["Work", "Maintenance"], {"type": "regex", "regex": "editor"}],
+    ]
+    monkeypatch.setattr(aw_data, "_fetch_category_rules_with_source", lambda: (rules, "fixture"))
+    monkeypatch.setattr(
+        aw_data,
+        "_fetch_category_usage",
+        lambda *a, **k: [CategoryUsage(["Work", "Maintenance"], 7200)],
+    )
+    activity = fetch_aw_activity(date(2026, 12, 6), date(2026, 12, 6), hostname="fixture")
+    assert activity.available
+    assert activity.known_categories == [("Work", "Release"), ("Work", "Maintenance")]
+    assert [category.category for category in activity.categories] == [["Work", "Maintenance"]]

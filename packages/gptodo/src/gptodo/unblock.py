@@ -3,7 +3,8 @@
 When a task is marked as done, automatically update dependent tasks:
 1. Find all tasks with `requires: [<task_id>]` or `waiting_for: <task>`
 2. Check if all dependencies are now satisfied
-3. Clear `waiting_for` if it was pointing to the completed task
+3. Clear `waiting_for` if it was pointing to the completed task, and release
+   a waiting task with no remaining gate to todo
 4. Report which tasks were unblocked
 """
 
@@ -12,7 +13,7 @@ from typing import Dict, List, Tuple
 
 from gptodo.frontmatter_compat import frontmatter
 
-from gptodo.utils import TaskInfo
+from gptodo.utils import TaskInfo, build_dependency_universe, load_tasks
 from gptodo.waiting import WaitType, parse_waiting_for
 
 
@@ -24,7 +25,7 @@ def find_dependent_tasks(
 
     A task depends on the completed task if:
     - `requires` contains the completed task ID
-    - `depends` contains the completed task ID (deprecated alias)
+    - `depends` contains the completed task ID (accepted alias)
     - `waiting_for` contains the completed task ID (string, dict, or list format)
 
     Args:
@@ -46,7 +47,7 @@ def find_dependent_tasks(
             dependent_tasks.append(task)
             continue
 
-        # Check depends (deprecated alias)
+        # Check depends (accepted alias)
         if completed_task_id in task.depends:
             dependent_tasks.append(task)
             continue
@@ -60,6 +61,14 @@ def find_dependent_tasks(
                 break
 
     return dependent_tasks
+
+
+def _fresh_state(task: TaskInfo) -> str | None:
+    try:
+        value = frontmatter.load(task.path).metadata.get("state")
+        return value if isinstance(value, str) else None
+    except OSError:
+        return None
 
 
 def auto_unblock_tasks(
@@ -83,10 +92,11 @@ def auto_unblock_tasks(
     """
     unblocked: List[Tuple[str, str]] = []
 
-    # Build task lookup dict
+    # Build task lookup dict. Archived prerequisites resolve too, so a task
+    # whose other dependency was archived is not reported as still blocked.
     tasks_by_id = {t.id: t for t in all_tasks}
     tasks_by_name = {t.name: t for t in all_tasks}
-    all_tasks_dict = {**tasks_by_id, **tasks_by_name}
+    all_tasks_dict = build_dependency_universe({**tasks_by_id, **tasks_by_name}, tasks_dir)
 
     for completed_id in completed_task_ids:
         # Find tasks that depend on this completed task
@@ -99,83 +109,129 @@ def auto_unblock_tasks(
 
             changes_made = []
 
-            # We need to reload from disk to get fresh state
-            task_path = task.path
-            post = frontmatter.load(task_path)
+            from gptodo.lifecycle import mutate_task, TransitionError
 
-            # Clear waiting_for if it was pointing to the completed task
-            waiting_for = post.metadata.get("waiting_for", "")
+            def prepare(post):
+                completed = all_tasks_dict.get(completed_id)
+                if completed is None or _fresh_state(completed) not in ("done", "cancelled"):
+                    raise TransitionError("Completion was revoked")
+                if post.metadata.get("state") in ("done", "cancelled"):
+                    raise TransitionError("Dependent became terminal")
+                before = dict(post.metadata)
+                # Clear waiting_for if it was pointing to the completed task
+                waiting_for = post.metadata.get("waiting_for", "")
 
-            # Handle legacy string format
-            if isinstance(waiting_for, str) and completed_id in waiting_for:
-                # Only clear if this was the only thing being waited on
-                # Check for exact match (with optional whitespace)
-                waiting_for_stripped = waiting_for.strip()
-                if waiting_for_stripped == completed_id:
-                    # Exact match - clear both fields
-                    post.metadata.pop("waiting_for", None)
-                    post.metadata.pop("waiting_since", None)
-                    changes_made.append("cleared waiting_for")
-                else:
-                    # Partial match - task ID is mentioned but there's more text
-                    # This could be multiple tasks or descriptive text like "PR #123 review"
-                    # Don't clear, but note the dependency was resolved
-                    changes_made.append(f"dependency {completed_id} resolved (still waiting)")
-
-            # Handle structured formats (dict or list)
-            elif isinstance(waiting_for, (dict, list)):
-                conditions = parse_waiting_for(post.metadata)
-                # Find TASK conditions that reference the completed task
-                remaining_conditions = []
-                cleared_any = False
-                for condition in conditions:
-                    if condition.type == WaitType.TASK and completed_id in condition.ref:
-                        cleared_any = True
-                    else:
-                        remaining_conditions.append(condition)
-
-                if cleared_any:
-                    if not remaining_conditions:
-                        # All conditions cleared
+                # Handle legacy string format
+                if isinstance(waiting_for, str) and completed_id in waiting_for:
+                    # Only clear if this was the only thing being waited on
+                    # Check for exact match (with optional whitespace)
+                    waiting_for_stripped = waiting_for.strip()
+                    if waiting_for_stripped == completed_id:
+                        # Exact match - clear both fields
                         post.metadata.pop("waiting_for", None)
                         post.metadata.pop("waiting_since", None)
                         changes_made.append("cleared waiting_for")
                     else:
-                        # Some conditions remain - update to remaining only
-                        if len(remaining_conditions) == 1:
-                            post.metadata["waiting_for"] = remaining_conditions[0].to_dict()
-                        else:
-                            post.metadata["waiting_for"] = [
-                                c.to_dict() for c in remaining_conditions
-                            ]
+                        # Partial match - task ID is mentioned but there's more text
+                        # This could be multiple tasks or descriptive text like "PR #123 review"
+                        # Don't clear, but note the dependency was resolved
                         changes_made.append(f"dependency {completed_id} resolved (still waiting)")
 
-            # Check if task is now fully unblocked using the existing task object
-            # Update requires from the modified metadata
-            task_requires = post.metadata.get("requires", []) or post.metadata.get("depends", [])
+                # Handle structured formats (dict or list)
+                elif isinstance(waiting_for, (dict, list)):
+                    # Preserve the complete unresolved condition dictionaries,
+                    # including caller evidence/extensions, not just the parser's
+                    # reduced type/ref projection.
+                    conditions = [waiting_for] if isinstance(waiting_for, dict) else waiting_for
+                    remaining_conditions = []
+                    cleared_any = False
+                    for condition in conditions:
+                        if (
+                            isinstance(condition, dict)
+                            and condition.get("type", "task") == "task"
+                            and completed_id == condition.get("ref")
+                        ):
+                            cleared_any = True
+                        else:
+                            remaining_conditions.append(condition)
 
-            # Check if all dependencies are satisfied
-            all_deps_done = True
-            for dep_name in task_requires:
-                # Skip URL-based dependencies
-                if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
-                    continue
-                dep_task = all_tasks_dict.get(dep_name)
-                if dep_task and dep_task.state not in ["done", "cancelled"]:
-                    all_deps_done = False
-                    break
-                elif dep_task is None:
-                    # Unknown dependency - assume still blocked
-                    all_deps_done = False
-                    break
+                    if cleared_any:
+                        if not remaining_conditions:
+                            # All conditions cleared
+                            post.metadata.pop("waiting_for", None)
+                            post.metadata.pop("waiting_since", None)
+                            changes_made.append("cleared waiting_for")
+                        else:
+                            # Some conditions remain - update to remaining only
+                            if len(remaining_conditions) == 1:
+                                post.metadata["waiting_for"] = remaining_conditions[0]
+                            else:
+                                post.metadata["waiting_for"] = remaining_conditions
+                            changes_made.append(
+                                f"dependency {completed_id} resolved (still waiting)"
+                            )
 
-            if all_deps_done and "cleared waiting_for" not in changes_made:
-                changes_made.append("now ready")
+                # Check if task is now fully unblocked using the existing task object
+                # Update requires from the modified metadata
+                task_requires = list(post.metadata.get("requires") or []) + list(
+                    post.metadata.get("depends") or []
+                )
 
-            # Save changes if any were made
+                # Check if all dependencies are satisfied
+                all_deps_done = True
+                for dep_name in task_requires:
+                    # A URL gate must be known closed before a state transition;
+                    # absent or unknown cache entries cannot prove it resolved.
+                    if isinstance(dep_name, str) and dep_name.startswith(("http://", "https://")):
+                        cached = (issue_cache or {}).get(dep_name)
+                        if not cached or cached.get("state") != "CLOSED":
+                            all_deps_done = False
+                            break
+                        continue
+                    dep_task = all_tasks_dict.get(dep_name)
+                    if dep_task and _fresh_state(dep_task) not in ["done", "cancelled"]:
+                        all_deps_done = False
+                        break
+                    elif dep_task is None:
+                        # Unknown dependency - assume still blocked
+                        all_deps_done = False
+                        break
+
+                if (
+                    all_deps_done
+                    and not post.metadata.get("waiting_for")
+                    and "cleared waiting_for" not in changes_made
+                ):
+                    changes_made.append("now ready")
+
+                # Resolving the last blocker releases a waiting task to todo,
+                # even if waiting_for cleared on an earlier completion. A wait:
+                # date or probe: has its own release path.
+                if (
+                    not post.metadata.get("waiting_for")
+                    and post.metadata.get("state") == "waiting"
+                    and all_deps_done
+                    and not post.metadata.get("wait")
+                    and not post.metadata.get("probe")
+                ):
+                    post.metadata["state"] = "todo"
+                    for field in ("wait_kind", "recheck_after"):
+                        post.metadata.pop(field, None)
+                    changes_made.append("moved to todo")
+
+                return [
+                    ("set", key, post.metadata.get(key))
+                    for key in before.keys() | post.metadata.keys()
+                    if before.get(key) != post.metadata.get(key)
+                ]
+
+            try:
+                mutate_task(
+                    task.path, prepare=prepare, expected_state=task.state, completion_effects=False
+                )
+            except (TransitionError, OSError):
+                continue
             if changes_made:
-                with open(task_path, "w") as f:
-                    f.write(frontmatter.dumps(post))
                 unblocked.append((task.name, ", ".join(changes_made)))
 
     return unblocked
@@ -219,29 +275,32 @@ def check_fan_in_completion(
     if parent_task.state in ["done", "cancelled"]:
         return None
 
-    # Check if all spawned subtasks are done
-    spawned_tasks = parent_task.spawned_tasks
-    if not spawned_tasks:
+    from gptodo.lifecycle import mutate_task, TransitionError
+
+    def prepare(post):
+        if post.metadata.get("state") in ("done", "cancelled"):
+            raise TransitionError("Parent is already terminal")
+        spawned = post.metadata.get("spawned_tasks", [])
+        if not spawned:
+            raise TransitionError("No spawned children")
+        # Missing children fail closed. A stale loaded child cannot prove done.
+        fresh_tasks = load_tasks(tasks_dir)
+        fresh_lookup = {
+            **{task.id: task for task in fresh_tasks},
+            **{task.name: task for task in fresh_tasks},
+        }
+        for child_id in spawned:
+            child = fresh_lookup.get(child_id)
+            if child is None or _fresh_state(child) not in ("done", "cancelled"):
+                raise TransitionError(f"Unfinished or missing child: {child_id}")
+        return [("set", "state", "done")]
+
+    try:
+        result = mutate_task(parent_task.path, prepare=prepare, expected_state=parent_task.state)
+    except (TransitionError, OSError):
         return None
-
-    remaining = []
-    for subtask_id in spawned_tasks:
-        subtask = all_tasks_dict.get(subtask_id)
-        if subtask and subtask.state not in ["done", "cancelled"]:
-            remaining.append(subtask_id)
-
-    if remaining:
-        # Not all subtasks are done yet
+    if result.effective_state != "done":
         return None
-
-    # All subtasks are done! Mark parent as done
-    parent_path = parent_task.path
-    post = frontmatter.load(parent_path)
-    post.metadata["state"] = "done"
-
-    with open(parent_path, "w") as f:
-        f.write(frontmatter.dumps(post))
-
     return (parent_task.id, "all subtasks done (fan-in complete)")
 
 

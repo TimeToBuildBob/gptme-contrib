@@ -13,16 +13,32 @@ import logging
 import os
 import shlex
 import subprocess
+import time
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
+
+from gptodo._auth import DEFAULT_MAX_BYTES, is_auth_death
 
 logger = logging.getLogger(__name__)
 
 # Directory for session state files
 SESSIONS_DIR = "state/sessions"
+
+SessionStatus = Literal["running", "completed", "failed", "auth_failed", "killed"]
+SESSION_STATUSES: tuple[str, ...] = get_args(SessionStatus)
+# Terminal statuses are eligible for cleanup-sessions once older than the cutoff.
+TERMINAL_SESSION_STATUSES: frozenset[str] = frozenset(
+    status for status in SESSION_STATUSES if status != "running"
+)
+
+# 401 / auth-death retry policy for the ``claude`` backend foreground path.
+# A transient CC 401 (OAuth blip) is usually self-healing; one retry after a
+# short backoff recovers the vast majority of cases without burning the attempt.
+_AUTH_RETRY_BACKOFF_SECS = 5
+_AUTH_RETRY_MAX = 1
 
 
 @dataclass
@@ -34,7 +50,7 @@ class AgentSession:
     agent_type: Literal["general", "explore", "plan", "execute"]
     backend: Literal["gptme", "claude", "codex"]
     started: str
-    status: Literal["running", "completed", "failed", "killed"]
+    status: SessionStatus
     tmux_session: str | None = None
     output_file: str | None = None
     error: str | None = None
@@ -204,6 +220,18 @@ def spawn_agent(
         )
         logger.info(f"Coordination enabled: agent={agent_id}, db={coord_db_path}")
 
+    # Dispatch lineage: read the caller's session ID from the environment so
+    # the child can record a parent_session_id in its session-records row.
+    # CC_SESSION_ID is set by Claude Code; AGENT_SESSION_ID is the neutral
+    # protocol name and BOB_SESSION_ID the legacy alias for generic runs (e.g.
+    # gptme or Codex).  None is cleared by clear_keys because these are
+    # internal dispatch signals, not API credentials.
+    _parent_session_id = (
+        os.environ.get("CC_SESSION_ID")
+        or os.environ.get("AGENT_SESSION_ID")
+        or os.environ.get("BOB_SESSION_ID")
+    )
+
     session_id = f"agent_{uuid.uuid4().hex[:8]}"
     sessions_dir = get_sessions_dir(workspace)
     output_file = sessions_dir / f"{session_id}.output"
@@ -290,6 +318,29 @@ def spawn_agent(
         if coord_db_path:
             env_exports.append(f"export COORDINATION_DB={shlex.quote(coord_db_path)}")
 
+        # Inject dispatch lineage vars — always, regardless of clear_keys.
+        # Both spellings are exported: AGENT_* is the neutral protocol name
+        # (read first by consumers), BOB_* stays the working legacy alias.
+        # Writing both keeps them from disagreeing when a child inherits an
+        # AGENT_* value from its parent. AGENT_SESSION_ID identifies this child
+        # so a nested spawn can use it as its immediate parent;
+        # AGENT_PARENT_SESSION_ID identifies this child's caller (and may be
+        # absent for standalone gptodo CLI invocations).
+        env_exports.extend(
+            [
+                f"export AGENT_SESSION_ID={shlex.quote(session_id)}",
+                "export AGENT_DISPATCH_KIND=gptodo-spawn",
+                f"export BOB_SESSION_ID={shlex.quote(session_id)}",
+                "export BOB_DISPATCH_KIND=gptodo-spawn",
+            ]
+        )
+        if _parent_session_id:
+            env_exports.append(f"export AGENT_PARENT_SESSION_ID={shlex.quote(_parent_session_id)}")
+            env_exports.append(f"export BOB_PARENT_SESSION_ID={shlex.quote(_parent_session_id)}")
+        else:
+            # Do not leak an inherited grandparent ID into a standalone spawn.
+            env_unsets.extend(["AGENT_PARENT_SESSION_ID", "BOB_PARENT_SESSION_ID"])
+
         # Build env setup: unsets first (if any), then exports
         env_commands = []
         if env_unsets:
@@ -364,6 +415,25 @@ def spawn_agent(
             env = os.environ.copy()
         env["COORDINATION_DB"] = coord_db_path
 
+    # Inject dispatch lineage vars — always, regardless of clear_keys.
+    # These are internal dispatch signals; they must override whatever the
+    # *parent* process inherited. Both spellings are written so a child that
+    # prefers the neutral name still sees this spawn's ids.
+    if env is None:
+        env = os.environ.copy()
+    env["AGENT_SESSION_ID"] = session_id
+    env["AGENT_DISPATCH_KIND"] = "gptodo-spawn"
+    env["BOB_SESSION_ID"] = session_id
+    env["BOB_DISPATCH_KIND"] = "gptodo-spawn"
+    if _parent_session_id:
+        env["AGENT_PARENT_SESSION_ID"] = _parent_session_id
+        env["BOB_PARENT_SESSION_ID"] = _parent_session_id
+    else:
+        # Do not leak an inherited grandparent ID into a standalone spawn.
+        env.pop("AGENT_PARENT_SESSION_ID", None)
+        env.pop("BOB_PARENT_SESSION_ID", None)
+
+    combined_output = ""
     try:
         result = subprocess.run(
             cmd,
@@ -374,18 +444,62 @@ def spawn_agent(
             env=env,
         )
 
-        # Save output
-        output_file.write_text(result.stdout + "\n" + result.stderr)
+        combined_output = result.stdout + "\n" + result.stderr
 
-        session.status = "completed" if result.returncode == 0 else "failed"
+        # 401 retry — foreground ``claude`` backend only.
+        # A transient OAuth blip produces a tiny output with an auth signature.
+        # Retry once after a short backoff; only mark failed if retry also fails.
+        # ``codex`` and ``gptme`` are excluded: gptme has its own auth layer,
+        # and Codex 401s are not the CC OAuth-blip this policy exists for.
+        retried_401 = False
+        if result.returncode != 0 and backend == "claude":
+            if is_auth_death(combined_output):
+                # Persist first-attempt output *before* sleep/retry. If the
+                # retry raises TimeoutExpired (or any other exception), the
+                # except path must not discard a complete first result.
+                output_file.write_text(combined_output)
+                logger.warning(
+                    "spawn_agent: transient 401 detected on first attempt; retrying in %ds …",
+                    _AUTH_RETRY_BACKOFF_SECS,
+                )
+                time.sleep(_AUTH_RETRY_BACKOFF_SECS)
+                result = subprocess.run(
+                    cmd,
+                    cwd=workspace,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout if timeout > 0 else None,
+                    env=env,
+                )
+                combined_output = result.stdout + "\n" + result.stderr
+                retried_401 = True
+
+        # Save output
+        output_file.write_text(combined_output)
+
         session.completed_at = datetime.now(timezone.utc).isoformat()
-        if result.returncode != 0:
-            session.error = f"Exit code: {result.returncode}"
+        if result.returncode == 0:
+            session.status = "completed"
+        else:
+            # Only the claude retry policy classifies as auth_failed. Other
+            # backends report a plain "failed" with the exit code so nothing
+            # downstream is surprised by a status they never opted into.
+            if backend == "claude" and is_auth_death(combined_output):
+                session.status = "auth_failed"
+                retry_note = " (retried once)" if retried_401 else ""
+                session.error = f"auth-death: transient 401{retry_note}"
+            else:
+                session.status = "failed"
+                session.error = f"Exit code: {result.returncode}"
 
     except subprocess.TimeoutExpired:
+        if combined_output:
+            output_file.write_text(combined_output)
         session.status = "failed"
         session.error = f"Timeout after {timeout}s"
     except Exception as e:
+        if combined_output:
+            output_file.write_text(combined_output)
         session.status = "failed"
         session.error = str(e)
 
@@ -426,8 +540,15 @@ def check_session(session_id: str, workspace: Path | None = None) -> AgentSessio
                     session.status = "failed"
                     session.error = "Timed out"
                 elif "EXIT_CODE=" in output:
-                    session.status = "failed"
-                    session.error = "Non-zero exit code"
+                    # Classify: tiny claude output with auth signature →
+                    # auth_failed. gptme/codex keep a plain "failed" — they
+                    # are not the CC OAuth-blip this status exists for.
+                    if session.backend == "claude" and is_auth_death(output, DEFAULT_MAX_BYTES):
+                        session.status = "auth_failed"
+                        session.error = "auth-death: transient 401"
+                    else:
+                        session.status = "failed"
+                        session.error = "Non-zero exit code"
 
             save_session(session, workspace)
 
@@ -509,7 +630,7 @@ def cleanup_sessions(
 
     # Phase 2: Remove old terminated sessions
     for session in sessions:
-        if session.status in ("completed", "failed", "killed"):
+        if session.status in TERMINAL_SESSION_STATUSES:
             started = datetime.fromisoformat(session.started.replace("Z", "+00:00"))
             if started.timestamp() < cutoff:
                 # Remove session file

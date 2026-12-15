@@ -7,7 +7,24 @@ from pathlib import Path
 
 import pytest
 
-from gptme_sessions.record import HARM_CATEGORY_LABELS, SessionRecord, normalize_model
+from gptme_sessions.record import (
+    HARM_CATEGORY_LABELS,
+    SessionRecord,
+    normalize_git_summary,
+    normalize_model,
+    trajectory_revision_for,
+)
+
+
+def test_trajectory_revision_for_encodes_stat_identity(tmp_path: Path) -> None:
+    """Revision encodes device/inode/size/mtime and is None for missing paths."""
+    path = tmp_path / "session.jsonl"
+    path.write_text("{}\n")
+    revision = trajectory_revision_for(path)
+    assert revision is not None
+    stat = path.stat()
+    assert revision == f"{stat.st_dev}:{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    assert trajectory_revision_for(tmp_path / "missing.jsonl") is None
 
 
 def test_context_tier_default():
@@ -31,6 +48,88 @@ def test_context_tier_roundtrip():
 
     r2 = SessionRecord.from_dict(d)
     assert r2.context_tier == "massive"
+
+
+def test_git_summary_roundtrip_excludes_shared_worktree_dirt():
+    """The bounded Git contract retains attribution, not global dirt."""
+    record = SessionRecord(
+        git_summary={
+            "head": "abc1234",
+            "branch": "master",
+            "attribution": "session",
+            "commits": ["abc1234 feat: ship", 123],
+            "files_changed": 2,
+            "insertions": 12,
+            "deletions": 3,
+            "sibling_commits": 4,
+            "shipped_class": "internal_code",
+            "owned_residue": ["journal/session.md", 123],
+            "dirty": True,
+        }
+    )
+
+    restored = SessionRecord.from_dict(json.loads(record.to_json()))
+
+    assert restored.git_summary == {
+        "attribution": "session",
+        "commits": ["abc1234 feat: ship"],
+        "head": "abc1234",
+        "branch": "master",
+        "shipped_class": "internal_code",
+        "files_changed": 2,
+        "insertions": 12,
+        "deletions": 3,
+        "sibling_commits": 4,
+        "owned_residue": ["journal/session.md"],
+    }
+    assert "dirty" not in restored.git_summary
+
+
+def test_normalize_git_summary_rejects_unbounded_or_invalid_values():
+    assert normalize_git_summary("not-a-mapping") is None
+    assert normalize_git_summary({"dirty": True, "insertions": -2}) == {"insertions": 0}
+
+
+def test_provider_cost_and_stop_reason_roundtrip():
+    """Observed route metadata survives dict and JSONL serialization."""
+    record = SessionRecord(
+        harness="pi",
+        provider="openai-codex",
+        model="gpt-5.6-luna",
+        stop_reason="stop",
+        cost_usd=0.0,
+    )
+
+    as_dict = record.to_dict()
+    assert as_dict["provider"] == "openai-codex"
+    assert as_dict["stop_reason"] == "stop"
+    assert as_dict["cost_usd"] == 0.0
+
+    restored = SessionRecord.from_dict(json.loads(record.to_json()))
+    assert restored.provider == "openai-codex"
+    assert restored.model == "gpt-5.6-luna"
+    assert restored.stop_reason == "stop"
+    assert restored.cost_usd == 0.0
+
+
+def test_route_metadata_does_not_shift_existing_positional_fields():
+    """Additive fields must not change the established constructor prefix."""
+    record = SessionRecord(
+        "session-id",
+        "2026-08-31T12:00:00+00:00",
+        None,
+        None,
+        "session-name",
+        "/workspace",
+        "codex",
+        "gpt-5.4",
+        "large",
+    )
+
+    assert record.harness == "codex"
+    assert record.model == "gpt-5.4"
+    assert record.context_tier == "large"
+    assert record.provider is None
 
 
 def test_deliverable_details_roundtrip():
@@ -607,6 +706,739 @@ def test_populate_span_aggregates_path_fallback_no_false_positive(tmp_path: Path
     r = SessionRecord(harness="unknown", trajectory_path=str(p))
     assert r.populate_span_aggregates() is False
     assert r.span_aggregates is None
+
+
+# -- step_types field + populate_step_types helper ----------------------------
+
+
+def _record_with_spans(
+    *,
+    total_spans: int = 20,
+    error_spans: int = 0,
+    retry_depth: int = 0,
+    tool_counts: dict | None = None,
+    commits: int = 0,
+    files: int = 0,
+) -> SessionRecord:
+    """Build a record and populate step_types from synthetic aggregates."""
+    details = [{"kind": "commit", "value": f"sha{i}"} for i in range(commits)]
+    details.extend({"kind": "file", "value": f"f{i}.py"} for i in range(files))
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": total_spans,
+            "error_spans": error_spans,
+            "error_rate": error_spans / max(total_spans, 1),
+            "tool_counts": tool_counts or {"Bash": total_spans},
+            "retry_depth": retry_depth,
+        },
+        deliverable_details=details,
+    )
+    r.populate_step_types()
+    return r
+
+
+def test_step_types_default_is_none():
+    """step_types defaults to None (not yet computed)."""
+    assert SessionRecord().step_types is None
+
+
+def test_step_types_roundtrip():
+    """step_types survives to_dict/from_dict round-trip."""
+    r = SessionRecord(session_id="st-rt", step_types=["bash_dominant", "multi_commit"])
+    d = r.to_dict()
+    assert d["step_types"] == ["bash_dominant", "multi_commit"]
+    assert SessionRecord.from_dict(d).step_types == d["step_types"]
+
+
+@pytest.mark.parametrize(
+    "commits,expected",
+    [
+        (0, "no_commit"),
+        (1, "single_commit"),
+        (2, "multi_commit"),
+        (3, "multi_commit"),
+        (5, "multi_commit"),
+    ],
+)
+def test_step_types_commit_cardinality(commits: int, expected: str):
+    """Delivery labels partition all commit counts — two commits is multi_commit.
+
+    Regression for gptme/gptme-contrib#1562 Greptile P1: `>= 3` left
+    two-commit sessions with no delivery label.
+    """
+    labels = _record_with_spans(commits=commits).step_types or []
+    delivery = {"no_commit", "single_commit", "multi_commit"}
+    assert expected in labels
+    assert len(delivery.intersection(labels)) == 1
+
+
+def test_step_types_mixed_deliverables():
+    """Commits plus file artifacts get mixed_deliverables alongside cardinality."""
+    labels = _record_with_spans(commits=1, files=1).step_types or []
+    assert "single_commit" in labels
+    assert "mixed_deliverables" in labels
+
+
+def test_step_types_two_commits_not_mixed_without_files():
+    """Two commits with no file artifacts is multi_commit only, not mixed."""
+    labels = _record_with_spans(commits=2, files=0).step_types or []
+    assert "multi_commit" in labels
+    assert "mixed_deliverables" not in labels
+
+
+def test_populate_span_aggregates_also_populates_step_types(tmp_path: Path):
+    """populate_span_aggregates derives step_types after writing aggregates."""
+    p = _write_cc_trajectory(tmp_path)
+    r = SessionRecord(harness="claude-code", trajectory_path=str(p))
+    assert r.populate_span_aggregates() is True
+    assert r.step_types is not None
+    assert "bash_dominant" in r.step_types
+    assert "no_commit" in r.step_types
+    assert "shallow_session" in r.step_types
+
+
+@pytest.mark.parametrize(
+    "tool_counts,expected",
+    [
+        ({"exec_command": 10}, "bash_dominant"),
+        ({"apply_patch": 5, "Bash": 5}, "edit_focused"),
+        ({"TodoWrite": 3, "Bash": 7}, "task_op_heavy"),
+        ({"Task": 1, "Bash": 9}, "agent_spawner"),
+        ({"write_stdin": 10}, "bash_dominant"),
+        ({"write": 5, "Bash": 5}, "edit_focused"),
+        ({"edit": 5, "Bash": 5}, "edit_focused"),
+    ],
+)
+def test_step_types_cross_harness_aliases(tool_counts: dict, expected: str):
+    """Codex/CC tool names normalize onto Bash/Edit/TaskOp/Agent labels.
+
+    Regression for gptme/gptme-contrib#1564 Greptile P1: aliases only covered
+    gptme names, so exec_command/apply_patch/TodoWrite/Task never contributed.
+    CC Task is the subagent tool → Agent, not TaskOp.
+    """
+    labels = _record_with_spans(total_spans=10, tool_counts=tool_counts).step_types or []
+    assert expected in labels
+
+
+@pytest.mark.parametrize("kind", ["git_commit", "merge_commit", "pull_request"])
+def test_step_types_commit_bearing_kinds(kind: str):
+    """git_commit/merge_commit/pull_request count as commit-bearing delivery.
+
+    Regression for gptme/gptme-contrib#1564 Greptile P1: only the literal
+    ``commit`` kind was counted, so those producers stamped no_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[{"kind": kind, "value": "x"}],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "no_commit" not in labels
+    assert "single_commit" in labels
+
+
+def test_step_types_deduplicates_same_commit_across_producers():
+    """Short/full SHA variants for one commit count as one logical delivery."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "git_commit",
+                "value": "48225d823 fix(cli): pass model alias",
+            },
+            {
+                "kind": "commit",
+                "value": "48225d823eba894164b90290cb7a6d2ecfaf3508",
+            },
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/3646",
+                "evidence": {"commit_sha": "48225d823eba894164b90290cb7a6d2ecfaf3508"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+
+
+def test_step_types_pr_only_is_single_commit():
+    """A PR without commit details still represents one commit-bearing delivery."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/3646",
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "no_commit" not in labels
+
+
+def test_step_types_two_distinct_commits_plus_pr_is_multi():
+    """PR metadata must not collapse two distinct commit identities."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {"kind": "commit", "value": "1111111 first"},
+            {"kind": "git_commit", "value": "2222222 second"},
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/3646",
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_commit_message_hex_does_not_override_sha():
+    """Hex tokens in the commit message must not become the identity.
+
+    Regression for gptme/gptme-contrib#1565 Greptile P1: unanchored
+    ``search()`` picked the first 7+ hex token, collapsing two distinct
+    SHAs that shared a message token into single_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {"kind": "commit", "value": "fix: revert deadbeef123 (aaa1111)"},
+            {"kind": "commit", "value": "fix: revert deadbeef123 (bbb2222)"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_trailing_sha_not_overridden_by_leading_message_token():
+    """Trajectory ``hex-token message (sha)`` must keep the trailing SHA.
+
+    Regression for gptme/gptme-contrib#1565 Greptile P1 (round 3): leading-SHA
+    precedence treated a hex token at the start of a trajectory commit message
+    as identity, collapsing two distinct trailing SHAs into single_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {"kind": "commit", "value": "deadbeef123 fix: revert (aaa1111)"},
+            {"kind": "commit", "value": "deadbeef123 fix: revert (bbb2222)"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_grok_and_trajectory_same_sha_is_single():
+    """Grok leading SHA and trajectory trailing SHA for one hash are one delivery.
+
+    Kind-aware parsing is load-bearing: a global leading-SHA or trailing-SHA
+    rule would disagree across producers and stamp multi_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "git_commit",
+                "value": "aaa1111 fix: revert change (deadbeef)",
+            },
+            {"kind": "commit", "value": "deadbeef123 fix: revert change (aaa1111)"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+
+
+def test_step_types_grok_leading_sha_not_overridden_by_message_paren():
+    """Grok ``sha message (hex)`` must keep the leading SHA as identity.
+
+    Regression for gptme/gptme-contrib#1565 Greptile P1 (round 2): preferring
+    trailing parenthetical SHA made ``abc1234 fix: revert change (deadbeef)``
+    disagree with caller evidence ``abc1234``, stamping multi_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "git_commit",
+                "value": "abc1234 fix: revert change (deadbeef)",
+            },
+            {"kind": "commit", "value": "abc1234"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+
+
+def test_step_types_pr_url_and_text_same_pr_is_single():
+    """URL and merge evidence for ``PR #N`` are one delivery.
+
+    Regression for gptme/gptme-contrib#1565 Greptile P1 (round 2): when
+    merge-SHA resolution fails, ``owner/repo#N`` and ``#N`` were counted
+    as two deliveries.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/42",
+            },
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+
+
+def test_step_types_unqualified_pr_without_merge_evidence_stays_distinct():
+    """An unqualified PR must not absorb a qualified cross-repo PR."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/42",
+            },
+            {"kind": "pull_request", "value": "PR #42"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_same_number_qualified_cross_repo_prs_stay_distinct():
+    """gh_pr_merge evidence must not merge two qualified cross-repo PRs."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/org-a/repo-a/pull/42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/org-b/repo-b/pull/42",
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_two_pr_only_is_multi():
+    """Distinct PR-only deliveries keep their cardinality.
+
+    Regression for gptme/gptme-contrib#1565 Greptile P1: the no-commit
+    fallback hardcoded commit_count=1, collapsing two PRs into
+    single_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/3646",
+            },
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme-contrib/pull/1565",
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_pr_merge_pair_is_single_commit():
+    """A PR and its merge commit are one logical delivery.
+
+    Regression for gptme/gptme-contrib#1564 Greptile P1: `gh pr merge`
+    records both kinds, so entry-based counting stamped multi_commit.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+    assert "no_commit" not in labels
+
+
+def test_step_types_pr_merge_pair_plus_commit_is_multi():
+    """A PR merge plus a separate commit is still multi_commit."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {"kind": "commit", "value": "sha0"},
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_pr_metadata_does_not_inflate_matching_commit():
+    """A PR explicitly tied to a commit remains one logical delivery."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/org/repo/pull/99",
+                "evidence": {"commit_sha": "abc1234"},
+            },
+            {"kind": "merge_commit", "value": "merge-commit (abc1234)"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels
+    assert "multi_commit" not in labels
+
+
+def test_step_types_unpaired_pr_plus_commit_is_multi():
+    """A PR without matching commit or merge evidence is count-bearing."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {"kind": "commit", "value": "abc1234"},
+            {"kind": "pull_request", "value": "https://github.com/org/repo/pull/99"},
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_two_gh_pr_merge_one_commit_is_multi():
+    """Two PRs merged via gh pr merge with only one merge_commit recorded.
+
+    Regression for gptme/gptme-contrib#1599 AI review P1: the old any()-based
+    skip dropped ALL gh_pr_merge PR entries when any merge_commit with
+    gh_pr_merge evidence existed, so 2 PRs + 1 merge_commit → single_commit.
+    The budget counter (skip at most N, where N = number of merge_commits)
+    lets the second PR count as a distinct delivery.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "pull_request",
+                "value": "merge PR #43",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels, f"expected multi_commit, got {labels}"
+    assert "single_commit" not in labels
+
+
+def test_step_types_duplicate_gh_pr_merge_commits_do_not_double_budget():
+    """Duplicate producer records for one merge commit buy one PR pairing."""
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "pull_request",
+                "value": "merge PR #43",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels
+    assert "single_commit" not in labels
+
+
+def test_step_types_gh_pr_merge_url_and_text_and_commit_is_single():
+    """A qualified URL, gh_pr_merge text, and its merge_commit are one delivery.
+
+    Regression for gptme/gptme-contrib#1599 AI review P1 (round 2): the
+    budget skip ran before PR-identity aliasing, so an unaliased qualified
+    URL for the same PR number was counted separately from the (budget-
+    skipped) gh_pr_merge text, over-counting a single merged PR as two
+    deliveries.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "https://github.com/gptme/gptme/pull/42",
+            },
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "single_commit" in labels, f"expected single_commit, got {labels}"
+    assert "multi_commit" not in labels
+
+
+def test_step_types_two_gh_pr_merge_prs_one_sha_paired_is_multi():
+    """Two merged PRs, one commit recorded, one explicitly sha-paired.
+
+    Regression for gptme/gptme-contrib#1599 AI review P1 (round 2): the sha
+    match and the gh_pr_merge budget both drew from the same commit without
+    tracking that it had already been spent, so the sha-paired PR's commit
+    could *also* pay for the other, unrelated gh_pr_merge PR — undercounting
+    two real deliveries as one.
+    """
+    r = SessionRecord(
+        session_id="step-types",
+        span_aggregates={
+            "total_spans": 20,
+            "error_spans": 0,
+            "tool_counts": {"Bash": 20},
+            "retry_depth": 0,
+        },
+        deliverable_details=[
+            {
+                "kind": "pull_request",
+                "value": "merge PR #42",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+            {
+                "kind": "pull_request",
+                "value": "merge PR #43",
+                "evidence": {"action": "gh_pr_merge", "commit_sha": "abc1234"},
+            },
+            {
+                "kind": "merge_commit",
+                "value": "merge-commit (abc1234)",
+                "evidence": {"action": "gh_pr_merge"},
+            },
+        ],
+    )
+    r.populate_step_types()
+    labels = r.step_types or []
+    assert "multi_commit" in labels, f"expected multi_commit, got {labels}"
+    assert "single_commit" not in labels
+
+
+def test_step_types_zero_spans_not_shallow():
+    """Zero completed spans must not be coerced into an observed shallow_session.
+
+    Regression for gptme/gptme-contrib#1564 Greptile P1: ``max(total or 1, 1)``
+    turned absent tool evidence into total_spans=1 and stamped shallow_session.
+    """
+    labels = _record_with_spans(total_spans=0, tool_counts={}).step_types or []
+    assert "shallow_session" not in labels
+    assert "deep_session" not in labels
+
+
+def test_populate_span_aggregates_codex_normalizes_exec_command(tmp_path: Path):
+    """Codex exec_command spans classify as bash_dominant after aliasing."""
+    p = _write_codex_trajectory(tmp_path)
+    r = SessionRecord(harness="codex", trajectory_path=str(p))
+    assert r.populate_span_aggregates() is True
+    assert r.step_types is not None
+    assert "bash_dominant" in r.step_types
 
 
 # --- harm_category tests ---

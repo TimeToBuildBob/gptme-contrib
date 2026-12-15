@@ -1,5 +1,8 @@
 .PHONY: install test typecheck format publish
 
+export MYPY_CACHE_DIR ?= $(shell git rev-parse --show-toplevel)/.mypy_cache
+export RUFF_CACHE_DIR ?= $(shell git rev-parse --show-toplevel)/.ruff_cache
+
 install:  ## Install the package in development mode
 	uv pip install -e .
 
@@ -7,7 +10,7 @@ test:  ## Run tests for this package
 	uv run --with pytest --with pytest-cov pytest tests/ -v
 
 typecheck:  ## Run mypy for this package (relaxed for initial upstream)
-	uv run --with mypy --with types-requests --with types-Markdown mypy -p gptmail \
+	uv run --with mypy --with types-PyYAML --with types-requests --with types-Markdown mypy -p gptmail \
 		--ignore-missing-imports \
 		--disable-error-code=var-annotated \
 		--disable-error-code=no-untyped-def \

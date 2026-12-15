@@ -33,6 +33,7 @@ from gptme_dashboard.generate import (
     read_agent_urls,
     read_workspace_config,
     render_markdown_to_html,
+    scan_community_plugins,
     scan_journals,
     scan_lessons,
     scan_packages,
@@ -241,6 +242,51 @@ def test_parse_frontmatter_no_frontmatter(tmp_path: Path):
     fm, body = parse_frontmatter(f)
     assert fm == {}
     assert "Just a Title" in body
+
+
+def test_parse_frontmatter_dashes_inside_value(tmp_path: Path):
+    """A `---` inside a frontmatter value must not end the block."""
+    f = tmp_path / "test.md"
+    f.write_text("---\ntitle: a---b\nstatus: active\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {"title": "a---b", "status": "active"}
+    assert body == "# Body"
+
+
+def test_parse_frontmatter_unclosed_returns_text(tmp_path: Path):
+    """An unclosed frontmatter block yields no metadata and the raw text."""
+    f = tmp_path / "test.md"
+    f.write_text("---\nstatus: active\n# no closing fence\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {}
+    assert "no closing fence" in body
+
+
+def test_parse_frontmatter_bom_and_crlf(tmp_path: Path):
+    """A UTF-8 BOM and CRLF line endings still parse as frontmatter."""
+    f = tmp_path / "test.md"
+    f.write_bytes("\ufeff---\r\nstatus: active\r\n---\r\n# Body\r\n".encode())
+    fm, body = parse_frontmatter(f)
+    assert fm == {"status": "active"}
+    assert body == "# Body"
+
+
+def test_parse_frontmatter_invalid_yaml_keeps_body(tmp_path: Path):
+    """Invalid YAML yields no metadata but the body after the fence survives."""
+    f = tmp_path / "test.md"
+    f.write_text("---\nkey: [unclosed\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {}
+    assert body == "# Body"
+
+
+def test_parse_frontmatter_empty_block(tmp_path: Path):
+    """An empty frontmatter block yields no metadata and the body."""
+    f = tmp_path / "test.md"
+    f.write_text("---\n---\n# Body\n")
+    fm, body = parse_frontmatter(f)
+    assert fm == {}
+    assert body == "# Body"
 
 
 def test_parse_frontmatter_keywords_as_list(tmp_path: Path):
@@ -592,7 +638,7 @@ def test_generate_empty_workspace(tmp_path: Path):
 def test_render_markdown_to_html():
     """Test basic markdown rendering."""
     result = render_markdown_to_html("# Hello\n\nWorld")
-    assert "<h1>" in result
+    assert '<h1 id="hello">' in result
     assert "Hello" in result
     assert "<p>" in result
 
@@ -2200,6 +2246,33 @@ def test_scan_tasks_gptodo_path(tmp_path: Path):
     assert t["path"] == "tasks/my-task.md"
 
 
+def test_scan_tasks_gptodo_path_dashes_inside_value(tmp_path: Path):
+    """A `---` inside a frontmatter value must not leak into the gptodo-path body."""
+    pytest.importorskip("gptodo")
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "dashy.md").write_text(
+        "---\nnext_action: a---b\nstate: active\n---\n# Dashy Task\n\nBody text.\n"
+    )
+    tasks = scan_tasks(tmp_path)
+    assert len(tasks) == 1
+    assert tasks[0]["title"] == "Dashy Task"
+    assert "state: active" not in tasks[0]["body"]
+
+
+def test_scan_tasks_gptodo_path_horizontal_rule_in_body(tmp_path: Path):
+    """A `---` horizontal rule in the body must not change the extracted title."""
+    pytest.importorskip("gptodo")
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "ruled.md").write_text(
+        "---\nstate: active\n---\n# Ruled Task\n\nIntro.\n\n---\n\nAfter the rule.\n"
+    )
+    tasks = scan_tasks(tmp_path)
+    assert len(tasks) == 1
+    assert tasks[0]["title"] == "Ruled Task"
+
+
 def test_generate_html_includes_tasks(workspace: Path, tmp_path: Path):
     """Generated HTML includes task section when tasks exist."""
     tasks_dir = workspace / "tasks"
@@ -2621,6 +2694,56 @@ def test_scan_tasks_gptodo_path_includes_body(tmp_path: Path):
     assert "page_url" in tasks[0]
     assert tasks[0]["page_url"] == "tasks/my-task.html"
     assert "Do something" in tasks[0]["body"]
+
+
+# ---------------------------------------------------------------------------
+# scan_community_plugins tests
+# ---------------------------------------------------------------------------
+
+
+def test_scan_community_plugins_missing(tmp_path: Path):
+    """Missing index file degrades to an empty list."""
+    assert scan_community_plugins(tmp_path) == []
+
+
+def test_scan_community_plugins_docs_path(tmp_path: Path):
+    """Canonical generated path is docs/community_plugins.json."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "community_plugins.json").write_text(
+        json.dumps({"entries": [{"name": "owner/repo", "type": "plugin"}]})
+    )
+    result = scan_community_plugins(tmp_path)
+    assert result == [{"name": "owner/repo", "type": "plugin"}]
+
+
+def test_scan_community_plugins_root_fallback(tmp_path: Path):
+    """Pre-#1449 root path still works for older workspaces."""
+    (tmp_path / "community_plugins.json").write_text(
+        json.dumps({"entries": [{"name": "legacy/root"}]})
+    )
+    result = scan_community_plugins(tmp_path)
+    assert result == [{"name": "legacy/root"}]
+
+
+def test_scan_community_plugins_docs_wins_over_root(tmp_path: Path):
+    """docs/ is canonical when both paths exist."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "community_plugins.json").write_text(json.dumps({"entries": [{"name": "docs/copy"}]}))
+    (tmp_path / "community_plugins.json").write_text(
+        json.dumps({"entries": [{"name": "root/copy"}]})
+    )
+    result = scan_community_plugins(tmp_path)
+    assert result == [{"name": "docs/copy"}]
+
+
+def test_scan_community_plugins_invalid_json(tmp_path: Path):
+    """Corrupt JSON degrades to an empty list instead of raising."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "community_plugins.json").write_text("{not json")
+    assert scan_community_plugins(tmp_path) == []
 
 
 # ---------------------------------------------------------------------------
@@ -3811,6 +3934,35 @@ def test_task_detail_shows_created_and_depends(workspace: Path, tmp_path: Path):
     assert "Depends on" in page
 
 
+@pytest.mark.parametrize("github_url", ["https://github.com/example/agent", ""])
+def test_task_dependency_links_only_target_existing_pages(
+    workspace: Path, tmp_path: Path, github_url: str
+):
+    """Archived and missing dependencies must not invent static detail pages."""
+    tasks = workspace / "tasks"
+    tasks.mkdir()
+    (tasks / "consumer.md").write_text(
+        "---\nstate: active\ndepends: [live, archived, missing]\n---\n# Consumer\n"
+    )
+    (tasks / "live.md").write_text("---\nstate: done\n---\n# Live\n")
+    archive = tasks / "archive"
+    archive.mkdir()
+    (archive / "archived.md").write_text("---\nstate: done\n---\n# Archived\n")
+    output = tmp_path / "site"
+    with patch("gptme_dashboard.generate.detect_github_url", return_value=github_url):
+        generate(workspace, output)
+    page = (output / "tasks/consumer.html").read_text()
+    assert 'href="../tasks/live.html"' in page
+    assert (output / "tasks/live.html").is_file()
+    assert 'href="../tasks/archived.html"' not in page
+    assert 'href="../tasks/missing.html"' not in page
+    assert "archived" in page and "missing" in page
+    if github_url:
+        assert f'href="{github_url}/blob/HEAD/tasks/archive/archived.md"' in page
+    else:
+        assert ">archived</a>" not in page
+
+
 def test_task_detail_shows_waiting_since(workspace: Path, tmp_path: Path):
     """Task detail page shows waiting_since when task is in waiting state."""
     tasks_dir = workspace / "tasks"
@@ -3973,20 +4125,18 @@ def test_static_search_js_present(workspace: Path, tmp_path: Path):
 
 
 def test_static_search_initdynamic_sets_api_flag(workspace: Path, tmp_path: Path):
-    """initDynamic's catch block must set _apiAvailable=false then await _loadStaticSearchIndex."""
+    """initDynamic's catch block must switch to static mode without loading data."""
     output = tmp_path / "site"
     generate(workspace, output)
     html = (output / "index.html").read_text()
+    body = _extract_js_function(html, "initDynamic")
 
-    # Verify the catch block inside initDynamic (identified by its comment) contains both
-    # assignments — not just that the strings appear somewhere in the file.
-    catch_block = re.compile(
-        r"catch\s*\(e\)\s*\{[^}]*No backend[^}]*_apiAvailable\s*=\s*false[^}]*await\s+_loadStaticSearchIndex\(\)",
+    assert re.search(
+        r"catch\s*\(e\)\s*\{[^}]*No backend[^}]*_apiAvailable\s*=\s*false",
+        body,
         re.DOTALL,
-    )
-    assert catch_block.search(
-        html
-    ), "initDynamic catch block must set _apiAvailable=false and await _loadStaticSearchIndex()"
+    ), "initDynamic catch block must set _apiAvailable=false"
+    assert "_loadStaticSearchIndex" not in body
 
 
 def test_search_button_always_present(workspace: Path, tmp_path: Path):
@@ -3995,20 +4145,6 @@ def test_search_button_always_present(workspace: Path, tmp_path: Path):
     generate(workspace, output)
     html = (output / "index.html").read_text()
     assert 'id="search-btn"' in html, "Search button must always be in the HTML"
-
-
-def test_static_search_initdynamic_awaits_load(workspace: Path, tmp_path: Path):
-    """_loadStaticSearchIndex must be awaited in BOTH failure paths of initDynamic."""
-    output = tmp_path / "site"
-    generate(workspace, output)
-    html = (output / "index.html").read_text()
-    # Both the !resp.ok and catch branches in initDynamic must await the loader —
-    # a single occurrence would mean one branch was missed.
-    count = html.count("await _loadStaticSearchIndex()")
-    assert count >= 2, (
-        f"initDynamic must await _loadStaticSearchIndex() in BOTH failure branches "
-        f"(!resp.ok and catch), found only {count} occurrence(s)"
-    )
 
 
 def test_static_search_haystack_includes_source(workspace: Path, tmp_path: Path):
@@ -4054,17 +4190,48 @@ def test_static_search_broken_url_guard(workspace: Path, tmp_path: Path):
 
 
 def test_static_search_failed_load_sentinel(workspace: Path, tmp_path: Path):
-    """runSearch must show a user-visible error when data.json load fails (_staticSearchIndex===false)."""
+    """runSearch must retry and show a user-visible message when data.json load fails (_staticSearchIndex===false)."""
     output = tmp_path / "site"
     generate(workspace, output)
     html = (output / "index.html").read_text()
     assert (
         "_staticSearchIndex = false" in html
     ), "_loadStaticSearchIndex must set false sentinel on failure"
+    # false is now handled in the combined null||false branch that auto-retries
     assert "_staticSearchIndex === false" in html, "runSearch must branch on false sentinel"
     assert (
-        "Search unavailable" in html
-    ), "user must see an error message when static index load failed"
+        "Retrying search index" in html
+    ), "user must see a retry message when static index load failed"
+
+
+def test_static_search_failed_load_no_infinite_retry(workspace: Path, tmp_path: Path):
+    """After a failed data.json load, the .then() callback must NOT call runSearch
+    unconditionally — doing so creates an infinite retry loop because _staticSearchIndex
+    stays false and _staticSearchIndexPromise is cleared, so each runSearch call
+    re-triggers _loadStaticSearchIndex immediately.  The guard must be Array.isArray."""
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    # Find the .then() callback attached to _loadStaticSearchIndex()
+    then_idx = html.index("_loadStaticSearchIndex().then(")
+    # There must be an Array.isArray guard before runSearch inside that callback
+    close_then_idx = html.index("});", then_idx)
+    callback_body = html[then_idx:close_then_idx]
+    assert "Array.isArray(_staticSearchIndex)" in callback_body, (
+        "The .then() callback after _loadStaticSearchIndex() must guard runSearch "
+        "with Array.isArray(_staticSearchIndex) to prevent infinite retry loops when "
+        "the fetch fails (sets _staticSearchIndex=false and clears the promise)."
+    )
+    # Also verify there is an else branch for the failure case (=== false) that
+    # shows a definitive error message so the user isn't stuck on "Retrying…" forever.
+    assert "_staticSearchIndex === false" in callback_body, (
+        "The .then() callback must handle the failure case (_staticSearchIndex === false) "
+        "with a definitive error message, not just silence after the retry fails."
+    )
+    assert "Search unavailable" in callback_body, (
+        "The .then() failure branch must display 'Search unavailable' so the user knows "
+        "the retry also failed (not 'Retrying…' indefinitely)."
+    )
 
 
 def test_static_search_selfheal_retrigger(workspace: Path, tmp_path: Path):
@@ -4086,12 +4253,7 @@ def test_static_search_selfheal_retrigger(workspace: Path, tmp_path: Path):
 
 
 def test_static_search_null_static_index_shows_loading(workspace: Path, tmp_path: Path):
-    """runSearch must show 'Loading' when _apiAvailable===false but _staticSearchIndex===null.
-
-    Race window: _apiAvailable is set to false synchronously before _loadStaticSearchIndex
-    resolves. A 250 ms debounce can fire runSearch into the _apiAvailable===false branch
-    while the index is still null, producing misleading "No results".
-    """
+    """runSearch must show 'Loading' while the lazy static index loads."""
     output = tmp_path / "site"
     generate(workspace, output)
     html = (output / "index.html").read_text()
@@ -4169,3 +4331,1092 @@ def test_generate_json_has_page_field(workspace: Path):
         assert isinstance(
             plugin["has_page"], bool
         ), f"has_page must be a bool, got {type(plugin['has_page'])}"
+
+
+def test_static_data_json_fetch_is_relative(workspace: Path, tmp_path: Path):
+    """The data.json fetch in static mode must use a relative URL ('./data.json').
+
+    When the dashboard is deployed under a subpath (e.g. /dashboard/), an
+    absolute '/data.json' fetch hits the wrong path and returns 404 — breaking
+    static search entirely. The fetch must be page-relative so it resolves to
+    '/dashboard/data.json' when served under /dashboard/.
+    """
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    # Must use page-relative fetch, not root-absolute
+    assert "fetch('./data.json')" in html, (
+        "Static data.json fetch must use './data.json' (page-relative) not '/data.json' "
+        "to work when the dashboard is deployed under a subpath like /dashboard/"
+    )
+    assert (
+        "fetch('/data.json')" not in html
+    ), "Root-absolute '/data.json' fetch breaks when served under a subpath"
+
+
+def test_static_search_urls_are_relative(workspace: Path, tmp_path: Path):
+    """Search result URLs built by _buildClientIndex must be page-relative.
+
+    When the dashboard is at /dashboard/index.html, search result links like
+    '/lessons/…' navigate to the root instead of '/dashboard/lessons/…'.
+    The pageUrl() helper must return relative paths (no leading '/') so that
+    clicking a result navigates correctly within the deployed subpath.
+    """
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    # pageUrl must not prepend '/' — should be e.g. 'lessons/…', not '/lessons/…'
+    build_idx = html.index("_buildClientIndex")
+    page_url_idx = html.index("pageUrl", build_idx)
+    # The definition: look for the pattern with or without leading slash
+    snippet = html[page_url_idx : page_url_idx + 120]
+    assert "'/' +" not in snippet, (
+        "pageUrl() must not prepend '/' to page_url — it produces root-absolute URLs "
+        "that break navigation when the dashboard is served under a subpath"
+    )
+
+
+def _extract_js_function(html: str, name: str) -> str:
+    """Extract a complete JS function definition by brace-counting.
+
+    More robust than slicing to the first newline — works even if the function
+    body spans multiple lines (e.g. after a template reformatting).
+    """
+    start = html.index(f"function {name}")
+    depth = 0
+    for i, ch in enumerate(html[start:], start=start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return html[start : i + 1]
+    raise ValueError(f"Unclosed function {name!r} found in HTML")
+
+
+def test_static_search_initdynamic_does_not_load_index(workspace: Path, tmp_path: Path):
+    """initDynamic must NOT load the static index — data.json is deferred to search intent.
+
+    Both failure paths (``!resp.ok`` and ``catch``) still have to flip
+    ``_apiAvailable`` to false so runSearch takes the client-side branch, but
+    neither may pull data.json: it is multi-MB on real workspaces and would be
+    paid by every visitor who never searches.
+    """
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    body = _extract_js_function(html, "initDynamic")
+
+    assert "_loadStaticSearchIndex" not in body, (
+        "initDynamic must not load the static search index at page load; "
+        "openSearch()/runSearch() load it on first user intent"
+    )
+    assert body.count("_apiAvailable = false") >= 2, (
+        "both initDynamic failure branches (!resp.ok and catch) must set "
+        "_apiAvailable = false so runSearch uses the client-side index"
+    )
+
+
+def test_static_safeurl_rejects_protocol_relative(workspace: Path, tmp_path: Path):
+    """safeUrl relative-path fallback must not admit protocol-relative URLs.
+
+    Allowing ``lessons/foo`` is required for subpath deploys, but ``//evil.com``
+    is a different origin (browsers resolve it against the current scheme).
+    The relative branch must reject any string that starts with ``/``.
+    Leading C0/space is trimmed first so ``  //evil.com`` cannot skip that
+    check, and a leading backslash is rejected (``\\evil.com``).
+    """
+    import shutil
+    import subprocess
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    snippet = _extract_js_function(html, "safeUrl")
+    assert "s[0] !== '/'" in snippet, (
+        "safeUrl relative-path fallback must reject strings starting with '/' "
+        "so protocol-relative '//host' cannot bypass the sanitizer"
+    )
+    assert "\\u0000-\\u0020" in snippet, (
+        "safeUrl must trim leading C0 controls and space before the first-char "
+        "check so padded protocol-relative URLs cannot bypass it"
+    )
+    assert (
+        "s[0] !== '\\\\'" in snippet
+    ), "safeUrl relative-path fallback must reject a leading backslash"
+
+    node = shutil.which("node")
+    if node is None:
+        return
+    cases = {
+        "https://ok.example/a": "https://ok.example/a",
+        "/lessons/foo": "/lessons/foo",
+        "lessons/foo": "lessons/foo",
+        "./data.json": "./data.json",
+        "../x": "../x",
+        "//evil.com": "#",
+        "//evil.com/phish": "#",
+        "  //evil.com": "#",
+        "\\evil.com": "#",
+        "  lessons/foo": "lessons/foo",
+        "javascript:alert(1)": "#",
+        "data:text/html,x": "#",
+        "": "#",
+    }
+    script = (
+        snippet
+        + "\nconst cases = "
+        + json.dumps(cases)
+        + (
+            ";\nfor (const [input, expected] of Object.entries(cases)) {\n"
+            "  const got = safeUrl(input);\n"
+            "  if (got !== expected) {\n"
+            "    console.error(JSON.stringify({input, expected, got}));\n"
+            "    process.exit(1);\n"
+            "  }\n"
+            "}\n"
+        )
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_static_esc_escapes_attribute_quotes(workspace: Path, tmp_path: Path):
+    """esc() output is interpolated into attribute values, so it must escape quotes.
+
+    The search results build ``'<a href="' + esc(url) + '">'`` where ``url`` comes
+    from a workspace file path, and the services table builds
+    ``data-service="' + esc(s.name) + '"``. A ``"`` in either value previously
+    closed the attribute (``textContent``/``innerHTML`` escapes only ``& < >``),
+    letting a crafted filename inject an event handler.
+    """
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side esc()")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    snippet = _extract_js_function(html, "esc")
+    cases = {
+        'x" onfocus="alert(1)" autofocus x="': "x&quot; onfocus=&quot;alert(1)&quot; autofocus x=&quot;",
+        "it's": "it&#39;s",
+        "<b>&amp;</b>": "&lt;b&gt;&amp;amp;&lt;/b&gt;",
+        "plain": "plain",
+    }
+    script = (
+        snippet
+        + "\nconst cases = "
+        + json.dumps(cases)
+        + (
+            ";\nfor (const [input, expected] of Object.entries(cases)) {\n"
+            "  const got = esc(input);\n"
+            "  if (got !== expected) {\n"
+            "    console.error(JSON.stringify({input, expected, got}));\n"
+            "    process.exit(1);\n"
+            "  }\n"
+            "}\n"
+            "for (const v of [null, undefined]) {\n"
+            "  if (esc(v) !== '') { console.error('esc(' + v + ') = ' + esc(v)); process.exit(1); }\n"
+            "}\n"
+            "if (esc(42) !== '42') { console.error('esc(42) = ' + esc(42)); process.exit(1); }\n"
+        )
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_service_restart_handler_preserves_literal_name(workspace: Path, tmp_path: Path):
+    """HTML entity decoding must not turn a service name into handler code."""
+    import shutil
+    import subprocess
+    from html.parser import HTMLParser
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to run the client-side service renderer")
+    output = tmp_path / "site"
+    generate(workspace, output)
+    html = (output / "index.html").read_text()
+    names = [
+        "normal.service",
+        "a&quot;);alert(1);//",
+        "a&#34;);alert(1);//",
+        "a&#x22;);alert(1);//",
+        "quotes\"'&<tag>\\.service",
+    ]
+    script = (
+        _extract_js_function(html, "esc")
+        + "\nasync "
+        + _extract_js_function(html, "loadServiceHealth")
+        + "\nconst names = "
+        + json.dumps(names)
+        + """;
+const _restartToken = 'test-token';
+const tbody = {innerHTML: ''};
+const document = {
+  querySelector: () => tbody,
+  getElementById: () => null,
+};
+const fetch = async () => ({ok: true, json: async () => ({
+  services: names.map(name => ({name, health: 'healthy', active: 'active'})),
+})});
+const hide = () => { throw new Error('unexpected hidden health table'); };
+const show = () => {};
+const formatUptime = () => '';
+const formatMemory = () => '';
+loadServiceHealth().then(() => console.log(JSON.stringify(tbody.innerHTML)));
+"""
+    )
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    handlers = []
+
+    class Buttons(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "button" and attrs.get("class") == "restart-btn":
+                handlers.append(attrs["onclick"])
+
+    Buttons().feed(json.loads(result.stdout))
+    assert len(handlers) == len(names)
+    execute = (
+        "const calls = []; const restartService = name => calls.push(name);\n"
+        + "for (const handler of "
+        + json.dumps(handlers)
+        + ") { new Function('restartService', handler)(restartService); }\n"
+        + "console.log(JSON.stringify(calls));"
+    )
+    result = subprocess.run([node, "-e", execute], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == names
+
+
+def test_narrow_viewport_containment_css_present(workspace: Path, tmp_path: Path):
+    """Generated pages must carry the narrow-viewport containment block.
+
+    Wide tables are the dominant source of horizontal page overflow: without
+    this block a single wide row widens `body` and the whole document scrolls
+    sideways at phone widths (measured 762px document width in a 390px
+    viewport before the fix).
+    """
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    for page in ("index.html", "lessons/workflow/test-lesson.html"):
+        html = (output / page).read_text()
+        assert "@media (max-width: 700px)" in html, f"{page}: missing narrow-viewport block"
+        narrow = html.split("@media (max-width: 700px)", 1)[1][:600]
+        assert "display: block" in narrow, f"{page}: table not made a scroll container"
+        assert "overflow-x: auto" in narrow, f"{page}: table missing horizontal scroll"
+        # It must be the LAST media block in the stylesheet, otherwise a
+        # per-page rule emitted by `extra_style` can override the containment.
+        style = html.split("</style>", 1)[0]
+        assert style.rindex("@media (") == style.rindex(
+            "@media (max-width: 700px)"
+        ), f"{page}: containment block must come last in the stylesheet"
+
+
+def test_no_horizontal_overflow_at_390px(workspace: Path, tmp_path: Path):
+    """A 390px viewport must not scroll the document horizontally.
+
+    Real browser measurement; skipped when playwright is unavailable (it is not
+    a package dependency). Serves the site under a `/dashboard/` prefix so this
+    also covers the subpath deployment shape.
+    """
+    import functools
+    import http.server
+    import socketserver
+    import threading
+
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    prefix = "/dashboard/"
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def translate_path(self, path: str) -> str:
+            clean = path.split("?", 1)[0].split("#", 1)[0]
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) - 1 :]
+            return str(output) + clean
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    socketserver.TCPServer.allow_reuse_address = True
+    server = socketserver.TCPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(output))
+    )
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch()
+            except Exception as exc:  # no browser binaries installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            for name in ("index.html", "lessons/workflow/test-lesson.html"):
+                page.goto(f"http://127.0.0.1:{port}{prefix}{name}", wait_until="load")
+                width = page.evaluate(
+                    "() => [document.documentElement.scrollWidth,"
+                    " document.documentElement.clientWidth]"
+                )
+                assert width[0] <= width[1], (
+                    f"{name}: document scrolls horizontally at 390px "
+                    f"(scrollWidth={width[0]}, viewport={width[1]})"
+                )
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_static_search_served_under_dashboard_subpath(workspace: Path, tmp_path: Path):
+    """Serve a generated site under /dashboard/, search a known task, follow the result.
+
+    Proves the static-search contract for subpath deploys:
+    - page-relative ``./data.json`` resolves to ``/dashboard/data.json`` (200)
+    - root ``/data.json`` is not requested and 404s if probed
+    - client search finds a known task
+    - the result href resolves under ``/dashboard/`` and returns 200
+    """
+    import http.server
+    import shutil
+    import socketserver
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+    from urllib.parse import unquote, urlparse
+
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "zebra-unique-task-alpha.md").write_text(
+        textwrap.dedent(
+            """\
+            ---
+            state: active
+            created: 2026-03-01
+            ---
+            # ZebraUniqueTaskAlpha
+
+            Searchable fixture for subpath static search.
+            """
+        )
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+    generate_json(workspace, output)
+    site_root = output.resolve()
+    assert (site_root / "data.json").is_file()
+    assert (site_root / "tasks" / "zebra-unique-task-alpha.html").is_file()
+
+    html = (site_root / "index.html").read_text()
+    assert "fetch('./data.json')" in html
+    assert "fetch('/data.json')" not in html
+
+    recorded: list[str] = []
+
+    class SubpathHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            path = unquote(urlparse(self.path).path)
+            recorded.append(path)
+            if path == "/data.json":
+                self.send_error(404, "root data.json must not be used under /dashboard/")
+                return
+            prefix = "/dashboard/"
+            if path == "/dashboard":
+                path = prefix
+            if not path.startswith(prefix):
+                self.send_error(404)
+                return
+            rel = path[len(prefix) :]
+            if rel == "" or rel.endswith("/"):
+                rel += "index.html"
+            target = (site_root / rel).resolve()
+            try:
+                target.relative_to(site_root)
+            except ValueError:
+                self.send_error(403)
+                return
+            if not target.is_file():
+                self.send_error(404)
+                return
+            data = target.read_bytes()
+            content_type = "application/octet-stream"
+            if target.suffix == ".html":
+                content_type = "text/html; charset=utf-8"
+            elif target.suffix == ".json":
+                content_type = "application/json"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), SubpathHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        origin = f"http://127.0.0.1:{port}"
+        page_url = f"{origin}/dashboard/index.html"
+
+        with urllib.request.urlopen(page_url, timeout=5) as resp:
+            assert resp.status == 200
+        with urllib.request.urlopen(f"{origin}/dashboard/data.json", timeout=5) as resp:
+            assert resp.status == 200
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(f"{origin}/data.json", timeout=5)
+        assert err.value.code == 404
+
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("node is required to resolve relative URLs and run client search")
+
+        fn_start = html.index("function _buildClientIndex")
+        load_marker = "async function _loadStaticSearchIndex"
+        fn_end = (
+            html.index(load_marker)
+            if load_marker in html
+            else html.index("function _loadStaticSearchIndex")
+        )
+        client_js = html[fn_start:fn_end]
+        safe_js = _extract_js_function(html, "safeUrl")
+
+        script = f"""
+{safe_js}
+var _staticSearchIndex = null;
+{client_js}
+const pageUrl = {json.dumps(page_url)};
+const dataUrl = new URL('./data.json', pageUrl).href;
+if (dataUrl !== {json.dumps(origin + "/dashboard/data.json")}) {{
+  console.error(JSON.stringify({{dataUrl}}));
+  process.exit(2);
+}}
+const rootDataUrl = new URL('/data.json', pageUrl).href;
+fetch(dataUrl).then(async (resp) => {{
+  if (!resp.ok) {{
+    console.error('data.json status ' + resp.status);
+    process.exit(3);
+  }}
+  const data = await resp.json();
+  _staticSearchIndex = _buildClientIndex(data);
+  const {{results, total}} = _clientSearch('ZebraUniqueTaskAlpha', 'task', 20);
+  if (!total || !results.length) {{
+    console.error(JSON.stringify({{total, results}}));
+    process.exit(4);
+  }}
+  const href = safeUrl(results[0].url);
+  const resolved = new URL(href, pageUrl).href;
+  if (!resolved.startsWith({json.dumps(origin + "/dashboard/")})) {{
+    console.error(JSON.stringify({{href, resolved}}));
+    process.exit(5);
+  }}
+  const page = await fetch(resolved);
+  if (!page.ok) {{
+    console.error('result status ' + page.status + ' ' + resolved);
+    process.exit(6);
+  }}
+  const body = await page.text();
+  if (!body.includes('ZebraUniqueTaskAlpha')) {{
+    console.error('result page missing task title');
+    process.exit(7);
+  }}
+  // Confirm the root-absolute data URL is a different path than the relative fetch.
+  if (rootDataUrl === dataUrl) {{
+    console.error('relative fetch collapsed to root');
+    process.exit(8);
+  }}
+  console.log(JSON.stringify({{dataUrl, href, resolved, total}}));
+}}).catch((err) => {{
+  console.error(String(err));
+  process.exit(1);
+}});
+"""
+        result = subprocess.run(
+            [node, "-e", script], capture_output=True, text=True, check=False, timeout=15
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        assert payload["dataUrl"] == f"{origin}/dashboard/data.json"
+        assert payload["resolved"].startswith(f"{origin}/dashboard/")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert "/data.json" in recorded  # the explicit 404 probe in this test
+    assert recorded.count("/data.json") == 1, recorded
+    assert "/dashboard/data.json" in recorded
+    assert any(p.endswith("zebra-unique-task-alpha.html") for p in recorded), recorded
+
+
+# --- Body link rewriting and heading anchors (subpath-safe nested links) ---
+
+
+def test_slugify_heading_matches_github_style():
+    from gptme_dashboard.generate import slugify_heading
+
+    assert slugify_heading("Why this work") == "why-this-work"
+    assert slugify_heading("Done when?!") == "done-when"
+    assert slugify_heading("Phase 1 — the plan") == "phase-1--the-plan"
+    assert slugify_heading("") == ""
+
+
+def test_headings_get_anchor_ids_with_dedup():
+    from gptme_dashboard.generate import render_markdown_to_html
+
+    html_out = render_markdown_to_html("# Top\n\n## Work\n\ntext\n\n## Work\n\nmore\n")
+    assert '<h1 id="top">' in html_out
+    assert '<h2 id="work">' in html_out
+    assert '<h2 id="work-1">' in html_out
+
+
+def test_in_page_fragment_link_resolves_to_generated_heading():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[jump](#work)\n\n## Work\n\nbody\n",
+        source_path="tasks/a.md",
+        page_map={},
+        root_prefix="../",
+    )
+    assert 'href="#work"' in html_out
+    assert 'id="work"' in html_out
+
+
+def test_relative_md_link_rewritten_to_generated_page():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "See [other](other-task.md) and [lesson](../lessons/workflow/foo.md).",
+        source_path="tasks/my-task.md",
+        page_map={
+            "tasks/other-task.md": "tasks/other-task.html",
+            "lessons/workflow/foo.md": "lessons/workflow/foo.html",
+        },
+        root_prefix="../",
+    )
+    assert 'href="../tasks/other-task.html"' in html_out
+    assert 'href="../lessons/workflow/foo.html"' in html_out
+    assert ".md" not in html_out
+
+
+def test_relative_link_fragment_is_preserved():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[other](other-task.md#work)",
+        source_path="tasks/my-task.md",
+        page_map={"tasks/other-task.md": "tasks/other-task.html"},
+        root_prefix="../",
+    )
+    assert 'href="../tasks/other-task.html#work"' in html_out
+
+
+def test_unmapped_relative_link_falls_back_to_github_source():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[core](../ABOUT.md)",
+        source_path="tasks/my-task.md",
+        page_map={},
+        root_prefix="../",
+        gh_repo_url="https://github.com/ErikBjare/bob",
+    )
+    assert 'href="https://github.com/ErikBjare/bob/blob/HEAD/ABOUT.md"' in html_out
+
+
+def test_unmapped_relative_link_kept_when_no_github_url():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[core](../ABOUT.md)",
+        source_path="tasks/my-task.md",
+        page_map={},
+        root_prefix="../",
+    )
+    assert 'href="../ABOUT.md"' in html_out
+
+
+def test_external_and_absolute_links_are_untouched():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[a](https://example.com/x.md) [b](mailto:x@y.z) [c](/root/x.md) [d](//cdn/x.md)",
+        source_path="tasks/my-task.md",
+        page_map={},
+        root_prefix="../",
+        gh_repo_url="https://github.com/ErikBjare/bob",
+    )
+    assert 'href="https://example.com/x.md"' in html_out
+    assert 'href="mailto:x@y.z"' in html_out
+    assert 'href="/root/x.md"' in html_out
+    assert 'href="//cdn/x.md"' in html_out
+
+
+def test_link_escaping_out_of_workspace_is_untouched():
+    from gptme_dashboard.generate import render_body_html
+
+    html_out = render_body_html(
+        "[up](../../outside.md)",
+        source_path="tasks/my-task.md",
+        page_map={},
+        root_prefix="../",
+        gh_repo_url="https://github.com/ErikBjare/bob",
+    )
+    assert 'href="../../outside.md"' in html_out
+
+
+def test_build_page_map_covers_item_kinds(workspace: Path):
+    from gptme_dashboard.generate import build_page_map, collect_workspace_data
+
+    page_map = build_page_map(collect_workspace_data(workspace))
+    assert page_map["lessons/workflow/test-lesson.md"] == "lessons/workflow/test-lesson.html"
+    # every mapped page url is a generated .html path, never a raw source file
+    assert all(url.endswith(".html") for url in page_map.values())
+
+
+def test_generated_task_page_has_no_dead_md_links(workspace: Path, tmp_path: Path):
+    """End-to-end: a task body linking a sibling task renders a working page link."""
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir(exist_ok=True)
+    (tasks_dir / "linked-task.md").write_text(
+        textwrap.dedent("""\
+        ---
+        state: active
+        ---
+        # Linked Task
+
+        Target.
+        """)
+    )
+    (tasks_dir / "linking-task.md").write_text(
+        textwrap.dedent("""\
+        ---
+        state: active
+        ---
+        # Linking Task
+
+        See [the other](linked-task.md) and jump to [Work](#work).
+
+        ## Work
+
+        body
+        """)
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    page = (output / "tasks" / "linking-task.html").read_text()
+    assert 'href="../tasks/linked-task.html"' in page
+    assert 'href="linked-task.md"' not in page
+    assert 'id="work"' in page
+    assert (output / "tasks" / "linked-task.html").exists()
+
+
+def test_source_repo_url_recovers_submodule_repo():
+    from gptme_dashboard.generate import source_repo_url
+
+    assert (
+        source_repo_url({"gh_url": "https://github.com/gptme/gptme-contrib/blob/HEAD/lessons/a.md"})
+        == "https://github.com/gptme/gptme-contrib"
+    )
+    assert (
+        source_repo_url({"gh_url": "https://github.com/gptme/gptme-contrib/tree/HEAD/skills/x"})
+        == "https://github.com/gptme/gptme-contrib"
+    )
+    assert source_repo_url({}) == ""
+
+
+def test_readme_body_links_are_retargeted_on_index(workspace: Path, tmp_path: Path):
+    """The index README body is a workspace body too — its links must resolve."""
+    (workspace / "README.md").write_text(
+        "# Home\n\nSee [the lesson](lessons/workflow/test-lesson.md).\n"
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    index = (output / "index.html").read_text()
+    assert 'href="lessons/workflow/test-lesson.html"' in index
+    assert 'href="lessons/workflow/test-lesson.md"' not in index
+
+
+def test_percent_encoded_absolute_link_is_not_rewritten():
+    """``%2F...`` decodes to an absolute path; it must not escape source_dir.
+
+    posixpath.join drops the left operand when the right one is absolute, so
+    without a post-unquote check this produced links like
+    ``https://github.com/o/r/blob/HEAD//etc/passwd``.
+    """
+    from gptme_dashboard.generate import rewrite_body_links
+
+    out = rewrite_body_links(
+        '<a href="%2Fetc%2Fpasswd">x</a>',
+        source_path="tasks/a.md",
+        page_map={},
+        root_prefix="../",
+        gh_repo_url="https://github.com/o/r",
+    )
+    assert out == '<a href="%2Fetc%2Fpasswd">x</a>'
+
+
+def test_percent_encoded_scheme_link_is_not_rewritten():
+    """``https%3A//evil`` decodes to a scheme URL and must be left alone."""
+    from gptme_dashboard.generate import rewrite_body_links
+
+    out = rewrite_body_links(
+        '<a href="https%3A%2F%2Fevil.example/x">x</a>',
+        source_path="tasks/a.md",
+        page_map={},
+        root_prefix="../",
+        gh_repo_url="https://github.com/o/r",
+    )
+    assert out == '<a href="https%3A%2F%2Fevil.example/x">x</a>'
+
+
+def test_percent_encoded_relative_link_still_rewrites():
+    """Legitimate percent-encoding (a space in a filename) must still resolve."""
+    from gptme_dashboard.generate import rewrite_body_links
+
+    out = rewrite_body_links(
+        '<a href="my%20task.md">x</a>',
+        source_path="tasks/a.md",
+        page_map={"tasks/my task.md": "tasks/my-task.html"},
+        root_prefix="../",
+    )
+    assert 'href="../tasks/my-task.html"' in out
+
+
+# ---------------------------------------------------------------------------
+# Payload bounding — omit_terminal_tasks
+# ---------------------------------------------------------------------------
+
+
+def _make_task(tmp_path: Path, name: str, state: str) -> None:
+    """Write a minimal task file with the given state."""
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir(exist_ok=True)
+    (tasks_dir / f"{name}.md").write_text(
+        textwrap.dedent(f"""\
+        ---
+        state: {state}
+        created: 2026-01-01T00:00:00+00:00
+        next_action: "do the thing"
+        waiting_for: "someone"
+        ---
+        # {name.replace("-", " ").title()}
+        """)
+    )
+
+
+def test_terminal_tasks_excluded_by_default(tmp_path: Path) -> None:
+    """collect_workspace_data omits done/cancelled from tasks_index by default.
+
+    data["tasks"] still contains all tasks (for detail page generation);
+    data["tasks_index"] is the filtered set for the index listing.
+    """
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "done-task", "done")
+    _make_task(tmp_path, "cancelled-task", "cancelled")
+    _make_task(tmp_path, "waiting-task", "waiting")
+
+    data = collect_workspace_data(tmp_path, omit_terminal_tasks=True)
+    # tasks_index is the filtered set shown in the index listing
+    index_states = {t["state"] for t in data["tasks_index"]}
+    assert "done" not in index_states, "done tasks must be omitted from tasks_index"
+    assert "cancelled" not in index_states, "cancelled tasks must be omitted from tasks_index"
+    assert "active" in index_states, "active tasks must be included"
+    assert "waiting" in index_states, "waiting tasks must be included"
+    # data["tasks"] must still contain ALL tasks for detail page generation
+    all_states = {t["state"] for t in data["tasks"]}
+    assert "done" in all_states, "done tasks must remain in data['tasks'] for detail pages"
+    assert "cancelled" in all_states, "cancelled tasks must remain in data['tasks']"
+
+
+def test_terminal_tasks_included_when_requested(tmp_path: Path) -> None:
+    """omit_terminal_tasks=False: tasks_index == tasks (all tasks)."""
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "done-task", "done")
+
+    data = collect_workspace_data(tmp_path, omit_terminal_tasks=False)
+    # When not filtering, tasks_index and tasks should be identical
+    assert len(data["tasks_index"]) == len(data["tasks"])
+    states = {t["state"] for t in data["tasks_index"]}
+    assert "done" in states
+    assert "active" in states
+
+
+def test_stats_total_tasks_all_reflects_unfiltered_count(tmp_path: Path) -> None:
+    """stats.total_tasks_all always equals the full task count before filtering."""
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "done-task", "done")
+    _make_task(tmp_path, "cancelled-task", "cancelled")
+
+    data = collect_workspace_data(tmp_path, omit_terminal_tasks=True)
+    assert data["stats"]["total_tasks_all"] == 3
+    assert data["stats"]["total_tasks"] == 1  # only active (in tasks_index)
+    assert data["stats"]["tasks_filtered"] is True
+    assert len(data["tasks_index"]) == 1  # only active
+    assert len(data["tasks"]) == 3  # all tasks still in data["tasks"]
+
+
+def test_stats_tasks_filtered_false_when_not_omitted(tmp_path: Path) -> None:
+    """stats.tasks_filtered is False when omit_terminal_tasks=False."""
+    _make_task(tmp_path, "done-task", "done")
+
+    data = collect_workspace_data(tmp_path, omit_terminal_tasks=False)
+    assert data["stats"]["tasks_filtered"] is False
+    assert data["stats"]["total_tasks_all"] == data["stats"]["total_tasks"]
+
+
+def test_generate_json_strips_verbose_task_fields(tmp_path: Path) -> None:
+    """data.json task entries omit next_action, waiting_for, depends."""
+    _make_task(tmp_path, "active-task", "active")
+
+    json_str = generate_json(tmp_path)
+    tasks = json.loads(json_str)["tasks"]
+    assert tasks, "should have at least one task"
+    task = tasks[0]
+    assert "next_action" not in task, "next_action must be stripped from task JSON"
+    assert "waiting_for" not in task, "waiting_for must be stripped from task JSON"
+    assert "depends" not in task, "depends must be stripped from task JSON"
+    # core fields must remain
+    assert "title" in task
+    assert "state" in task
+    assert "page_url" in task
+
+
+def test_generate_json_omits_terminal_tasks_by_default(tmp_path: Path) -> None:
+    """generate_json excludes done/cancelled tasks from data.json by default."""
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "done-task", "done")
+
+    json_str = generate_json(tmp_path)
+    tasks = json.loads(json_str)["tasks"]
+    states = {t["state"] for t in tasks}
+    assert "done" not in states
+    assert "active" in states
+
+
+def test_index_html_shows_filtered_task_count_note(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """index.html shows 'N of M' note when terminal tasks are filtered."""
+    out = tmp_path_factory.mktemp("site")
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "done-task", "done")
+
+    generate(tmp_path, out)
+    html = (out / "index.html").read_text()
+    # Should contain indication that tasks are filtered
+    assert "of 2" in html, "index.html must show filtered count note (N of M)"
+
+
+def test_index_html_no_filter_note_when_all_nonterminal(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """index.html does not show filter note when all tasks are non-terminal."""
+    out = tmp_path_factory.mktemp("site")
+    _make_task(tmp_path, "active-task", "active")
+    _make_task(tmp_path, "backlog-task", "backlog")
+
+    generate(tmp_path, out)
+    html = (out / "index.html").read_text()
+    # No terminal tasks → no filter note paragraph (the CSS class may still exist in <style>)
+    assert '<p class="filter-note">' not in html
+
+
+def test_generate_writes_tasks_index_page(workspace: Path, tmp_path: Path):
+    """The 'Browse all N tasks' link target (tasks/index.html) is generated.
+
+    The dashboard index omits terminal tasks from its listing and links to
+    tasks/ instead; without this page that link is a broken static target.
+    """
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "build-feature.md").write_text(
+        "---\nstate: active\npriority: high\ncreated: 2026-03-01\n---\n# Build Feature\n"
+    )
+    (tasks_dir / "old-thing.md").write_text(
+        "---\nstate: done\ncreated: 2026-01-01\n---\n# Old Thing\n"
+    )
+    (tasks_dir / "custom-state-a.md").write_text(
+        "---\nstate: in progress?!\ncreated: 2026-02-01\n---\n# Alpha Custom State\n"
+    )
+    (tasks_dir / "other-custom-state.md").write_text(
+        "---\nstate: in-progress\ncreated: 2026-02-01\n---\n# Beta Custom State\n"
+    )
+    (tasks_dir / "custom-state-z.md").write_text(
+        "---\nstate: in progress?!\ncreated: 2026-02-01\n---\n# Gamma Custom State\n"
+    )
+    (tasks_dir / "suffix-collision.md").write_text(
+        "---\nstate: in-progress-1\ncreated: 2026-02-01\n---\n# Suffix Collision State\n"
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    index_html = (output / "index.html").read_text()
+    assert 'href="tasks/"' in index_html, "index should link to the full task listing"
+
+    tasks_index = output / "tasks" / "index.html"
+    assert tasks_index.exists()
+    html = tasks_index.read_text()
+    # Terminal tasks are excluded from the dashboard listing but must appear here.
+    assert "Old Thing" in html
+    assert "Build Feature" in html
+    assert html.count('href="#state-in-progress"') == 1
+    assert html.count('id="state-in-progress"') == 1
+    assert html.count('href="#state-in-progress-1"') == 1
+    assert html.count('id="state-in-progress-1"') == 1
+    assert html.count('href="#state-in-progress-1-1"') == 1
+    assert html.count('id="state-in-progress-1-1"') == 1
+    assert 'id="state-in progress?!"' not in html
+    in_progress_section = html.split('id="state-in-progress"', 1)[1].split("</section>", 1)[0]
+    assert "Alpha Custom State" in in_progress_section
+    assert "Gamma Custom State" in in_progress_section
+    # Links are root-relative from tasks/, i.e. one level up then back down.
+    assert 'href="../tasks/old-thing.html"' in html
+    assert (output / "tasks" / "old-thing.html").exists()
+
+
+def test_generate_skips_tasks_index_without_tasks(workspace: Path, tmp_path: Path):
+    """No tasks means no tasks/ directory to index."""
+    output = tmp_path / "site"
+    generate(workspace, output)
+    assert not (output / "tasks" / "index.html").exists()
+
+
+def test_tasks_index_not_overwritten_by_index_task(workspace: Path, tmp_path: Path):
+    """A task named index.md must not overwrite the tasks/index.html listing.
+
+    task_page_path("index") == "tasks/index.html", which collides with the
+    tasks index listing page.  scan_tasks must skip index.md (like readme.md)
+    so the listing page is never clobbered.
+    """
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir()
+    (tasks_dir / "index.md").write_text(
+        "---\nstate: active\ncreated: 2026-01-01\n---\n# Index Task\n"
+    )
+    (tasks_dir / "normal-task.md").write_text(
+        "---\nstate: active\ncreated: 2026-01-01\n---\n# Normal Task\n"
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+
+    tasks_index = output / "tasks" / "index.html"
+    assert tasks_index.exists(), "tasks/index.html must exist"
+    html = tasks_index.read_text()
+    # The listing page must contain the normal task, not the index task's detail.
+    assert "Normal Task" in html
+    # The tasks listing page must not be overwritten by the index.md detail page.
+    # If it were, it would be a plain detail page lacking the state-group nav.
+    assert "Index Task" not in html, (
+        "tasks/index.html was overwritten by index.md detail page — "
+        "scan_tasks must exclude index.md"
+    )
+
+
+def test_static_index_not_fetched_until_user_searches(workspace: Path, tmp_path: Path):
+    """data.json must not be fetched during page load on a static deploy.
+
+    It is multi-MB on real workspaces (3.2 MB / 790 KiB gzipped for Bob's), so
+    fetching it eagerly blows the cold-load transfer budget for every visitor
+    who never searches. It must load on first search intent instead, and search
+    must still work once it lands.
+    """
+    import functools
+    import http.server
+    import socketserver
+    import threading
+
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+
+    tasks_dir = workspace / "tasks"
+    tasks_dir.mkdir(exist_ok=True)
+    (tasks_dir / "zebra-lazy-index-fixture.md").write_text(
+        textwrap.dedent(
+            """\
+            ---
+            state: active
+            created: 2026-03-01
+            ---
+            # ZebraLazyIndexFixture
+
+            Searchable fixture for the lazy static-index test.
+            """
+        )
+    )
+
+    output = tmp_path / "site"
+    generate(workspace, output)
+    generate_json(workspace, output)
+
+    prefix = "/dashboard/"
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def translate_path(self, path: str) -> str:
+            clean = path.split("?", 1)[0].split("#", 1)[0]
+            if clean.startswith(prefix):
+                clean = clean[len(prefix) - 1 :]
+            return str(output) + clean
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    socketserver.TCPServer.allow_reuse_address = True
+    server = socketserver.TCPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(output))
+    )
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch()
+            except Exception as exc:  # no browser binaries installed
+                pytest.skip(f"chromium unavailable: {exc}")
+            page = browser.new_page()
+            requested: list[str] = []
+            page.on("request", lambda r: requested.append(r.url))
+
+            page.goto(f"http://127.0.0.1:{port}{prefix}index.html", wait_until="load")
+            # Give initDynamic()'s /api/status probe time to fail and settle.
+            page.wait_for_timeout(1500)
+
+            assert not [u for u in requested if u.endswith("data.json")], (
+                "data.json was fetched during page load; it must be deferred until "
+                f"the user searches (requests: {requested})"
+            )
+
+            # First search intent must pull the index in and then find the fixture.
+            page.evaluate("() => openSearch()")
+            page.fill("#global-search-input", "ZebraLazyIndexFixture")
+            page.wait_for_selector("#search-results-area a", state="attached", timeout=15000)
+
+            assert [
+                u for u in requested if u.endswith("data.json")
+            ], f"data.json was never fetched on search intent (requests: {requested})"
+            href = page.get_attribute("#search-results-area a", "href")
+            assert href and "zebra-lazy-index-fixture" in href, href
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -24,14 +24,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import posixpath
 import sqlite3
 import subprocess
 import sys
+import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
+
+if __package__:
+    from . import cache_metadata
+else:
+    import cache_metadata  # type: ignore[no-redef,import-not-found]
 
 # ---------------------------------------------------------------------------
 # Language mapping
@@ -84,7 +92,9 @@ _GRAMMAR_MODULES: dict[str, str] = {
 
 _SOURCE_EXTENSIONS: tuple[str, ...] = tuple(_LANG_MAP.keys())
 _NOISE_PATH_PARTS: frozenset[str] = frozenset(
-    {"__pycache__", "node_modules", ".git", "target", "vendor"}
+    # ``venv`` is not dot-prefixed, so it needs the explicit entry: a virtualenv
+    # in the repo would otherwise be indexed as project source.
+    {"__pycache__", "node_modules", ".git", "target", "vendor", "venv"}
 )
 
 
@@ -301,6 +311,7 @@ class SymbolIndex:
 
     entries: dict[str, list[IndexEntry]] = field(default_factory=dict)
     imports: dict[str, list[ImportInfo]] = field(default_factory=dict)
+    started_at: str = field(default_factory=cache_metadata.generation_time)
 
     def lookup(self, name: str) -> list[IndexEntry]:
         """Return all definitions of ``name`` across the index."""
@@ -331,22 +342,36 @@ def _iter_source_files(directory: Path) -> list[Path]:
     git_dir = directory / ".git"
     if git_dir.exists() and git_dir.is_dir():
         try:
-            all_files: set[Path] = set()
-            for pattern in (f"*{ext}" for ext in _SOURCE_EXTENSIONS):
-                result = subprocess.run(
-                    ["git", "ls-files", pattern],
-                    cwd=directory,
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if result.returncode == 0 and result.stdout.strip():
-                    all_files.update(
-                        directory / p for p in result.stdout.strip().split("\n") if p
-                    )
-            if all_files:
+            # -z: NUL-separated, unquoted paths (non-ASCII names stay intact).
+            # --others --exclude-standard: include new files not yet added.
+            result = subprocess.run(
+                [
+                    "git",
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    *(f"*{ext}" for ext in _SOURCE_EXTENSIONS),
+                ],
+                cwd=directory,
+                capture_output=True,
+                timeout=15,
+            )
+            if result.returncode == 0:
+                # Raw bytes: os.fsdecode maps names that are not valid in the
+                # filesystem encoding to the same str Path/os.listdir would.
+                listed = {
+                    directory / os.fsdecode(p) for p in result.stdout.split(b"\0") if p
+                }
+                # The index can still list files deleted from the worktree.
+                # An empty result is authoritative: falling back to rglob
+                # would pick up files git ignores.
                 return sorted(
-                    fp for fp in all_files if not _is_noise_path(fp, directory)
+                    fp
+                    for fp in listed
+                    if fp.is_file() and not _is_noise_path(fp, directory)
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
@@ -354,6 +379,8 @@ def _iter_source_files(directory: Path) -> list[Path]:
     files: list[Path] = []
     for fp in sorted(directory.rglob("*")):
         if not fp.suffix:
+            continue
+        if not fp.is_file():  # dangling symlinks, dirs named like files
             continue
         if _detect_language(fp) is None:
             continue
@@ -383,9 +410,17 @@ def _db_path(directory: str) -> str:
     in the filename, and appends the directory basename for readability.
     """
     raw = str(Path(directory).resolve())
-    h = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    h = hashlib.sha256(os.fsencode(raw)).hexdigest()[:16]
     name = Path(raw).name or "root"
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        name = "fsbytes"
     return str(_ensure_state_dir() / f"index_{name}_{h}.db")
+
+
+# See SqliteIndexCache.is_fresh: git-style racily-clean window.
+_RACY_WINDOW_S = 2.0
 
 
 def _file_mtime(path: Path) -> float:
@@ -394,6 +429,35 @@ def _file_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+def _parent_resolved(path: Path) -> str:
+    return str(path.parent.resolve() / path.name)
+
+
+# SQLite TEXT must be valid UTF-8, but a path that is not valid in the
+# filesystem encoding is a ``str`` holding lone surrogates (os.fsdecode), which
+# sqlite3 refuses to encode. Such values are stored as ``_DB_ESCAPE`` + the hex
+# of their filesystem bytes, so every path round-trips exactly.
+_DB_ESCAPE = "\x00fsbytes:"
+
+
+def _db_text(value: str) -> str:
+    """Return ``value`` in a form SQLite TEXT can store and ``_from_db_text`` reverses."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return _DB_ESCAPE + os.fsencode(value).hex()
+    if value.startswith(_DB_ESCAPE):
+        # A real value that looks like an escape: escape it too, so decoding is unambiguous.
+        return _DB_ESCAPE + os.fsencode(value).hex()
+    return value
+
+
+def _from_db_text(value: str) -> str:
+    if value.startswith(_DB_ESCAPE):
+        return os.fsdecode(bytes.fromhex(value[len(_DB_ESCAPE) :]))
+    return value
 
 
 class SqliteIndexCache:
@@ -412,7 +476,7 @@ class SqliteIndexCache:
 
     def __init__(self, directory: str):
         self.db_path = _db_path(directory)
-        self._directory = str(Path(directory).resolve())
+        self._directory = _db_text(str(Path(directory).resolve()))
         self._conn: sqlite3.Connection | None = None
 
     def _connect(self) -> sqlite3.Connection:
@@ -484,7 +548,11 @@ class SqliteIndexCache:
         Returns True if:
         - The database has entries for this directory
         - All indexed files still exist and have the same mtime
-        - No new supported source files exist in the directory
+        - No indexed file is "racily clean" (mtime within ``_RACY_WINDOW_S``
+          of, or after, the last save): an edit in the same timestamp tick as
+          the previous write keeps the mtime, and files are edited in place or
+          by atomic replace, so neither size nor inode alone would catch it.
+        - The discovered source set still matches the cached file set
         """
         conn = self._connect()
         self._init_schema()
@@ -496,7 +564,7 @@ class SqliteIndexCache:
         if count == 0:
             return False
 
-        dir_path = Path(self._directory)
+        dir_path = Path(_from_db_text(self._directory))
         if not dir_path.is_dir():
             return False
 
@@ -504,24 +572,55 @@ class SqliteIndexCache:
             "SELECT filepath, mtime FROM file_mtimes WHERE directory = ?",
             (self._directory,),
         ).fetchall()
-        tracked = {row[0]: row[1] for row in rows}
+        tracked = {_from_db_text(row[0]): row[1] for row in rows}
 
+        saved_at = cache_metadata.index_started_at(conn)
+        if saved_at is None:
+            return False
+        racy_threshold = saved_at - _RACY_WINDOW_S
         for filepath, cached_mtime in tracked.items():
             fp = Path(filepath)
             if not fp.exists():
                 return False
-            if _file_mtime(fp) != cached_mtime:
+            mtime = _file_mtime(fp)
+            if mtime != cached_mtime:
+                return False
+            if _RACY_WINDOW_S > 0 and mtime >= racy_threshold:
                 return False
 
-        # Check that no new supported source files appeared
-        for fp in _iter_source_files(dir_path):
-            if str(fp.resolve()) not in tracked:
-                return False
+        # Detect additions and removals, including files newly excluded by gitignore.
+        # The index may have been built through a symlink or `..`, so compare with
+        # the parent resolved; the last component stays as is, so a symlinked
+        # source file is still its own entry.
+        discovered = {_parent_resolved(fp) for fp in _iter_source_files(dir_path)}
+        if discovered != {_parent_resolved(Path(fp)) for fp in tracked}:
+            return False
 
         return True
 
-    def save(self, index: SymbolIndex) -> None:
-        """Persist a SymbolIndex to SQLite."""
+    def generation(self) -> str | None:
+        """Return the token of the last ``save()``, or None if never saved.
+
+        Every save writes a fresh token, so a reader can tell that another
+        process replaced the index even when the file mtimes it checks are
+        unchanged since then. Include ``last_updated`` even when a token exists:
+        older writers update that timestamp but leave an existing token intact.
+        Databases written before tokens existed use the timestamp alone.
+        """
+        conn = self._connect()
+        self._init_schema()
+        metadata = dict(
+            conn.execute(
+                "SELECT key, value FROM metadata "
+                "WHERE key IN ('index_generation', 'last_updated')"
+            ).fetchall()
+        )
+        token = metadata.get("index_generation")
+        last_updated = metadata.get("last_updated")
+        return f"{token}:{last_updated}" if token else last_updated
+
+    def save(self, index: SymbolIndex) -> str:
+        """Persist a SymbolIndex to SQLite and return its generation token."""
         conn = self._connect()
         self._init_schema()
 
@@ -538,11 +637,11 @@ class SqliteIndexCache:
                     (
                         entry.name,
                         entry.kind,
-                        entry.file,
+                        _db_text(entry.file),
                         entry.start_line,
                         entry.end_line,
                         entry.parent_class,
-                        entry.module_path,
+                        _db_text(entry.module_path),
                         self._directory,
                     ),
                 )
@@ -554,7 +653,7 @@ class SqliteIndexCache:
                     """INSERT INTO imports (file, name, module, is_from, alias, directory)
                        VALUES (?, ?, ?, ?, ?, ?)""",
                     (
-                        imp.file,
+                        _db_text(imp.file),
                         imp.name,
                         imp.module,
                         1 if imp.is_from else 0,
@@ -568,24 +667,35 @@ class SqliteIndexCache:
             fp = Path(fp_str)
             conn.execute(
                 "INSERT OR REPLACE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",
-                (fp_str, _file_mtime(fp), self._directory),
+                (_db_text(fp_str), _file_mtime(fp), self._directory),
             )
 
         # Also track all supported source files to detect new files on freshness check
-        dir_path = Path(self._directory)
+        dir_path = Path(_from_db_text(self._directory))
         for fp in _iter_source_files(dir_path):
-            fp_str = str(fp.resolve())
+            fp_str = str(fp)
             if fp_str not in seen_files:
                 conn.execute(
                     "INSERT OR IGNORE INTO file_mtimes (filepath, mtime, directory) VALUES (?, ?, ?)",
-                    (fp_str, _file_mtime(fp), self._directory),
+                    (_db_text(fp_str), _file_mtime(fp), self._directory),
                 )
 
         conn.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-            ("last_updated", datetime.now(timezone.utc).isoformat()),
+            ("index_started_at", index.started_at),
+        )
+        last_updated = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("last_updated", last_updated),
+        )
+        generation = uuid.uuid4().hex
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("index_generation", generation),
         )
         conn.commit()
+        return f"{generation}:{last_updated}"
 
     def load(self) -> SymbolIndex | None:
         """Load a persisted SymbolIndex from SQLite, or None if empty or stale."""
@@ -608,11 +718,11 @@ class SqliteIndexCache:
             entry = IndexEntry(
                 name=str(name),
                 kind=str(kind),
-                file=str(file),
+                file=_from_db_text(str(file)),
                 start_line=int(start_line),
                 end_line=int(end_line),
                 parent_class=str(parent_class) if parent_class else None,
-                module_path=str(module_path) if module_path else "",
+                module_path=_from_db_text(str(module_path)) if module_path else "",
             )
             entries.setdefault(str(name), []).append(entry)
 
@@ -623,8 +733,9 @@ class SqliteIndexCache:
             (self._directory,),
         ).fetchall()
         for file, name, module, is_from, alias in imp_rows:
+            file = _from_db_text(str(file))
             imp = ImportInfo(
-                file=str(file),
+                file=file,
                 name=str(name),
                 module=str(module) if module else None,
                 is_from=bool(is_from),
@@ -632,7 +743,11 @@ class SqliteIndexCache:
             )
             imports.setdefault(str(file), []).append(imp)
 
-        return SymbolIndex(entries=entries, imports=imports)
+        return SymbolIndex(
+            entries=entries,
+            imports=imports,
+            started_at=cache_metadata.require_started_at(conn),
+        )
 
     def close(self) -> None:
         """Close the SQLite connection."""
@@ -3340,6 +3455,129 @@ def _resolve_imported_symbol(
     return None
 
 
+def _import_modules_for_call(call: str, file_imports: list[ImportInfo]) -> list[str]:
+    """Return the modules a call's leading name may have been imported from.
+
+    ``from beta import helper; helper()`` and ``import beta; beta.helper()``
+    both give ``["beta"]``. Module strings are returned as written in the
+    source, most specific first.
+    """
+    head = call.split(".")[0]
+    dotted = "." in call
+    # ``import pkg.alpha`` and ``import pkg.beta`` both bind ``pkg``.
+    for imp in sorted(file_imports, key=lambda i: not call.startswith(f"{i.module}.")):
+        if not imp.module:
+            continue
+        if imp.is_from and local_binding(imp) == head:
+            if not dotted:
+                return [imp.module]
+            # ``from pkg import sub; sub.f()``: ``sub`` is either a submodule
+            # or an object defined in ``pkg``.
+            separator = "" if imp.module.endswith(".") else "."
+            return [f"{imp.module}{separator}{imp.name}", imp.module]
+        if (
+            not imp.is_from
+            and dotted
+            and head in (local_binding(imp), imp.module.split(".")[0])
+        ):
+            # ``import pkg.alpha`` binds ``pkg``: ``pkg.f()`` is not in ``alpha``.
+            if (
+                head != imp.alias
+                and imp.module.startswith(f"{head}.")
+                and not call.startswith(f"{imp.module}.")
+            ):
+                return [head]
+            return [imp.module]
+    return []
+
+
+_JS_LANGS = ("javascript", "typescript", "tsx")
+# Languages where a bare call in a method means the class's own method first.
+_IMPLICIT_THIS_LANGS = ("java", "csharp", "cpp", "kotlin", "ruby", "swift")
+# File stems that stand for their directory when imported.
+_PACKAGE_STEMS = {"python": "__init__", "rust": "mod"} | dict.fromkeys(
+    _JS_LANGS, "index"
+)
+
+
+def _import_matches(
+    candidates: list[Symbol], module: str, importer: Path, directory: Path
+) -> list[Symbol]:
+    """Return the candidates defined in ``module`` as imported by ``importer``.
+
+    ``module`` is the source-level import string, so its syntax depends on the
+    importer's language: ``./beta`` (JS/TS), ``..beta`` (Python),
+    ``crate::beta`` (Rust), ``github.com/org/repo/beta`` (Go, a directory).
+    """
+    lang = _detect_language(importer)
+
+    def relative_parts(path: Path) -> list[str]:
+        if path.is_relative_to(directory):
+            path = path.relative_to(directory)
+        return list(path.with_suffix("").parts)
+
+    def file_parts(symbol: Symbol) -> list[str]:
+        parts = relative_parts(Path(symbol.file))
+        stem = _PACKAGE_STEMS.get(_detect_language(Path(symbol.file)) or "")
+        return parts[:-1] if parts and parts[-1] == stem else parts
+
+    here = relative_parts(importer)[:-1]
+    target: list[str] | None = None  # set for relative imports: exact match
+    if lang in _JS_LANGS and module.startswith("."):
+        joined = posixpath.normpath(posixpath.join(*here, module))
+        target = [] if joined == "." else joined.split("/")
+    elif lang == "python" and module.startswith("."):
+        rest = module.lstrip(".")
+        up = len(module) - len(rest) - 1
+        if up > len(here):
+            return []
+        target = here[: len(here) - up] + (rest.split(".") if rest else [])
+
+    if lang in _JS_LANGS and _LANG_MAP.get(Path(module).suffix) in _JS_LANGS:
+        # ``./beta.js`` names ``beta.ts``; ``./user.service`` keeps its dot.
+        suffix = Path(module).suffix[1:]
+        if target:
+            target[-1] = target[-1].removesuffix(f".{suffix}")
+        else:
+            module = module.removesuffix(f".{suffix}")
+
+    if target is not None:
+        if lang in _JS_LANGS and target and target[-1] == "index":
+            target.pop()
+        return [c for c in candidates if file_parts(c) == target]
+
+    if "::" in module:
+        wanted = module.split("::")
+    elif "/" in module or "\\" in module:
+        wanted = module.replace("\\", "/").split("/")
+    else:
+        wanted = module.split(".")
+    while wanted and wanted[0] in ("", "crate", "self", "super", "@", "~"):
+        wanted = wanted[1:]
+    if not wanted:
+        return []
+
+    if lang != "go":
+        matches = [c for c in candidates if file_parts(c)[-len(wanted) :] == wanted]
+        if matches or lang != "kotlin":
+            # An exact module beats a deeper one that only ends the same way.
+            return sorted(matches, key=lambda c: len(file_parts(c)))
+
+    # Go and Kotlin import a package, which is a directory. The import path
+    # may carry a repository or root-package prefix: the longest shared tail wins.
+    def shared_tail(symbol: Symbol) -> int:
+        package = relative_parts(Path(symbol.file))[:-1]
+        count = 0
+        for ours, theirs in zip(reversed(package), reversed(wanted)):
+            if ours != theirs:
+                break
+            count += 1
+        return count
+
+    best = max(map(shared_tail, candidates), default=0)
+    return [c for c in candidates if best and shared_tail(c) == best]
+
+
 def build_cross_file_call_graph(
     index: SymbolIndex,
     directory: Path,
@@ -3360,7 +3598,8 @@ def build_cross_file_call_graph(
         for entry in entries:
             seen_files.add(entry.file)
 
-    for file_path in seen_files:
+    # Sorted so graph construction does not depend on set iteration order.
+    for file_path in sorted(seen_files):
         fp = Path(file_path)
         if fp.exists():
             result = parse_file(fp)
@@ -3372,15 +3611,58 @@ def build_cross_file_call_graph(
                 file_symbols.setdefault(file_path, []).append(sym)
 
     known_names = {s.name for s in all_symbols}
-    # Build name → qualified ID map for cross-file resolution.
-    # When multiple files define the same bare name, the first entry is
-    # the default (one-to-many names are rare and the index handles them
-    # separately via ``index.lookup()``).
-    name_to_qid: dict[str, str] = {}
-    for sym in all_symbols:
-        qid = sym.qualified_id()
-        if sym.name not in name_to_qid:
-            name_to_qid[sym.name] = qid
+    # Bare name → every definition with that name, in a deterministic order.
+    # Same-named symbols in different files stay separate graph nodes.
+    defs_by_name: dict[str, list[Symbol]] = defaultdict(list)
+    for sym in sorted(all_symbols, key=lambda s: s.qualified_id()):
+        defs_by_name[sym.name].append(sym)
+
+    def _qid_for(
+        name: str,
+        file_path: str,
+        modules: list[str],
+        caller_class: str | None = None,
+        owner: str | None = None,
+    ) -> str:
+        """Pick the definition a call to ``name`` from ``file_path`` refers to.
+
+        Methods of ``owner`` (the ``Type`` in ``Type::name``), when there are
+        any, are the only candidates.
+        Order: the only definition; the caller's own method (implicit-``this``
+        languages); a definition in an imported module (``modules``); a
+        same-file definition (top-level, then the caller's class); otherwise
+        the first definition in qualified-ID order.
+        """
+        candidates = defs_by_name.get(name)
+        if not candidates:
+            return name
+        if owner:
+            # Rust generic impls record ``Foo<T>`` as the class.
+            bare = owner.split("<")[0]
+            owned = [
+                c for c in candidates if (c.parent_class or "").split("<")[0] == bare
+            ]
+            candidates = owned or candidates
+        if len(candidates) == 1:
+            return candidates[0].qualified_id()
+        same_file = [c for c in candidates if c.file == file_path]
+        own = [c for c in same_file if caller_class and c.parent_class == caller_class]
+        if own and _detect_language(Path(file_path)) in _IMPLICIT_THIS_LANGS:
+            return own[0].qualified_id()
+        for module in modules:
+            imported = _import_matches(candidates, module, Path(file_path), directory)
+            if imported:
+                # An import names a top-level symbol, not a method.
+                return min(
+                    imported, key=lambda c: c.parent_class is not None
+                ).qualified_id()
+        if same_file:
+            return min(
+                same_file,
+                key=lambda c: (c.parent_class is not None, c not in own),
+            ).qualified_id()
+        return candidates[0].qualified_id()
+
     # All qualified IDs — used for precise Rust path-qualified resolution.
     known_qids = {sym.qualified_id() for sym in all_symbols}
 
@@ -3392,11 +3674,12 @@ def build_cross_file_call_graph(
         for sym in symbols:
             if sym.kind == "class":
                 continue
-            resolved_calls: set[str] = set()
+            qid_calls: set[str] = set()
             for call in sym.calls:
                 if call in known_names:
-                    # Local or same-file call
-                    resolved_calls.add(call)
+                    # Bare call: an imported name or a same-file definition.
+                    modules = _import_modules_for_call(call, imports)
+                    qid_calls.add(_qid_for(call, file_path, modules, sym.parent_class))
                 else:
                     # Try import resolution for both dotted (``mod.func``)
                     # and plain (``alias_local``) calls. Plain calls matter for
@@ -3404,7 +3687,8 @@ def build_cross_file_call_graph(
                     # in ``known_names`` but resolution maps it back to ``f``.
                     resolved = _resolve_imported_symbol(call, imports, directory)
                     if resolved and resolved in known_names:
-                        resolved_calls.add(resolved)
+                        modules = _import_modules_for_call(call, imports)
+                        qid_calls.add(_qid_for(resolved, file_path, modules))
                     elif "::" in call:
                         # Rust path-qualified call: ``crate::module::fn()`` or
                         # ``super::util::parse()`` — no explicit ``use`` import.
@@ -3419,25 +3703,130 @@ def build_cross_file_call_graph(
                             f"{parts[-2]}::{last_segment}" if len(parts) >= 2 else None
                         )
                         if candidate_qid and candidate_qid in known_qids:
-                            resolved_calls.add(candidate_qid)
+                            qid_calls.add(candidate_qid)
                         elif last_segment in known_names:
-                            resolved_calls.add(last_segment)
+                            # ``parts[-2]`` is a module or a type.
+                            owner = (
+                                sym.parent_class if parts[-2] == "Self" else parts[-2]
+                            )
+                            modules = [
+                                "::".join(parts[:-1]),
+                                "::".join(parts[:-2]),
+                                *_import_modules_for_call(parts[0], imports),
+                            ]
+                            qid_calls.add(
+                                _qid_for(last_segment, file_path, modules, owner=owner)
+                            )
                     # else: external builtin/library — ignore
-            qid = name_to_qid.get(sym.name, sym.qualified_id())
-            qid_calls = {name_to_qid.get(c, c) for c in resolved_calls}
-            callees[qid] = qid_calls
+            qid = sym.qualified_id()
+            callees.setdefault(qid, set()).update(qid_calls)
             for called in qid_calls:
                 callers[called].add(qid)
 
     return callees, callers
 
 
+def _split_symbol_ref(name: str) -> tuple[str | None, str | None, str]:
+    """Split a user-supplied symbol reference into its parts.
+
+    Returns ``(module_path, parent_class, bare_name)``:
+
+    - ``app::Server.start`` → ``("app", "Server", "start")``
+    - ``Server.start`` → ``(None, "Server", "start")``
+    - ``::helper`` → ``("", None, "helper")``
+    - ``helper`` → ``(None, None, "helper")``
+    """
+    module: str | None = None
+    local = name
+    if "::" in name:
+        module, _, local = name.rpartition("::")
+    parent, dot, bare = local.rpartition(".")
+    return module, (parent if dot and parent else None), bare
+
+
+def _module_matches(ref_module: str | None, item_module: str) -> bool:
+    """Return True when a reference's module part is compatible with an item's.
+
+    An absent/empty reference module or an unknown item module (single-file
+    parses leave ``module_path`` empty) matches anything; otherwise the module
+    must be equal or a dotted suffix (``app`` matches ``src.app``).
+    """
+    if not ref_module or not item_module:
+        return True
+    return item_module == ref_module or item_module.endswith("." + ref_module)
+
+
+_SymbolLike = TypeVar("_SymbolLike", Symbol, IndexEntry)
+
+
+def _filter_by_symbol_ref(items: list[_SymbolLike], name: str) -> list[_SymbolLike]:
+    """Return the items (Symbols or IndexEntries) a symbol reference denotes.
+
+    ``name`` may be a bare name (``start``), ``Class.method``, or a qualified
+    ID (``module::name`` / ``module::Class.method``). Bare names match on
+    name alone, so a bare method name resolves to the method; ``module::name``
+    is the qualified-ID form of a top-level symbol, so it does not match
+    methods.
+    """
+    module, parent, bare = _split_symbol_ref(name)
+    return [
+        item
+        for item in items
+        if item.name == bare
+        and (
+            item.parent_class == parent
+            if parent is not None or module is not None
+            else True
+        )
+        and _module_matches(module, item.module_path)
+    ]
+
+
+def find_symbols(symbols: list[Symbol], name: str) -> list[Symbol]:
+    """Return parsed symbols matching a bare name, ``Class.method``, or qualified ID.
+
+    Exact name matches win; otherwise qualified references are reduced to
+    their bare name and filtered by class and module.
+    """
+    exact = [s for s in symbols if s.name == name]
+    return exact or _filter_by_symbol_ref(symbols, name)
+
+
+def find_symbol(symbols: list[Symbol], name: str) -> Symbol | None:
+    """Find a parsed symbol by bare name, ``Class.method``, or qualified ID.
+
+    Keeps the historical last-definition-wins behaviour of the CLI's
+    ``{s.name: s}`` lookup.
+    """
+    matches = find_symbols(symbols, name)
+    return matches[-1] if matches else None
+
+
+def lookup_index_entries(index: SymbolIndex, name: str) -> list[IndexEntry]:
+    """Look up index entries by bare name, ``Class.method``, or qualified ID.
+
+    ``SymbolIndex`` is keyed by bare name, so ``index.lookup("app::Server.start")``
+    finds nothing; this strips the ``module::Class.`` prefix for the lookup and
+    filters the candidates by class and module.
+    """
+    if index.has(name):
+        return index.lookup(name)
+    _module, _parent, bare = _split_symbol_ref(name)
+    if bare == name:
+        return []
+    return _filter_by_symbol_ref(index.lookup(bare), name)
+
+
 def _resolve_graph_key(name: str, graph: dict[str, set[str]]) -> str | None:
-    """Resolve a user-provided bare name to a qualified graph key.
+    """Resolve a user-provided symbol reference to a qualified graph key.
 
     Tries exact match first, then ``::name`` (common for symbols from
     temp/single files with empty module_path), then scans all keys
-    for a ``::name`` suffix.
+    for a ``::name`` suffix (handles ``Class.method`` too). A bare name that
+    matches no top-level symbol falls back to a method key ending in
+    ``.name`` (``start`` → ``app::Server.start``). A qualified ID whose module
+    is a dotted suffix of the key's module (``app::f`` → ``src.app::f``) also
+    resolves.
     Returns the resolved key or None.
     """
     if name in graph:
@@ -3449,6 +3838,20 @@ def _resolve_graph_key(name: str, graph: dict[str, set[str]]) -> str | None:
     for key in graph:
         if key.endswith("::" + name):
             return key
+    module, parent, bare = _split_symbol_ref(name)
+    if module is None and parent is None:
+        # Bare method name: match the ``Class.method`` local part of a key.
+        for key in graph:
+            if key.rpartition("::")[2].endswith("." + bare):
+                return key
+    elif module is not None:
+        # Qualified ID relative to a different index root (or ``::name`` from
+        # a single-file graph looked up in a cross-file one).
+        local = f"{parent}.{bare}" if parent else bare
+        for key in graph:
+            key_module, _, key_local = key.rpartition("::")
+            if key_local == local and _module_matches(module, key_module):
+                return key
     return None
 
 
@@ -3900,11 +4303,104 @@ def main():
         help="Maximum symbols per file (default: 12)",
     )
 
+    p_search = sub.add_parser(
+        "search",
+        help="Search indexed symbols by concept/query (local-first lexical search)",
+    )
+    p_search.add_argument("query", help="Natural-language search query")
+    p_search.add_argument(
+        "--backend",
+        default="lexical",
+        choices=["lexical"],
+        help="Search backend (default: lexical; semantic coming in Phase 2)",
+    )
+    p_search.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Maximum results (default: 10)",
+    )
+    p_search.add_argument(
+        "--json",
+        action="store_true",
+        help="Output as JSON",
+    )
+
     args = parser.parse_args()
     filepath = Path(args.file)
 
     if not filepath.exists():
         sys.exit(f"File not found: {filepath}")
+
+    if args.command == "search":
+        search_dir = (
+            Path(args.directory)
+            if args.directory
+            else (filepath if filepath.is_dir() else filepath.parent)
+        )
+        if not search_dir.is_dir():
+            sys.exit(f"Directory not found: {search_dir}")
+
+        # Build index
+        index_dir = search_dir
+        cache = SqliteIndexCache(str(index_dir))
+        cached = cache.load()
+        if cached is not None:
+            search_index = cached
+        else:
+            search_index = build_index(index_dir)
+            cache.save(search_index)
+        cache.close()
+
+        if not search_index or not search_index.all_names():
+            sys.exit("No symbols found in directory")
+
+        # Extract search documents
+        from gptme_codegraph.search import (
+            LexicalScorer,
+            extract_search_documents,
+        )
+
+        docs = extract_search_documents(search_index, index_dir)
+        scorer = LexicalScorer()
+        scorer.index(docs)
+        results = scorer.search(args.query, limit=args.limit)
+
+        if args.json:
+            print(
+                format_json(
+                    {
+                        "directory": str(index_dir),
+                        "query": args.query,
+                        "backend": "lexical",
+                        "results": [
+                            {
+                                "score": r.score,
+                                "qualified_id": r.qualified_id,
+                                "name": r.name,
+                                "kind": r.kind,
+                                "file": r.file,
+                                "start_line": r.start_line,
+                                "end_line": r.end_line,
+                                "parent_class": r.parent_class,
+                                "why": r.why,
+                            }
+                            for r in results
+                        ],
+                    }
+                )
+            )
+        else:
+            print(f"Search results for '{args.query}' (lexical, {len(results)} found):")
+            print()
+            for r in results:
+                qual = f" ({r.parent_class})" if r.parent_class else ""
+                print(f"  {r.score:.4f}  {r.kind} {r.name}{qual}")
+                print(f"        {r.file}:L{r.start_line}-L{r.end_line}")
+                if r.why:
+                    print(f"        matched: {r.why}")
+                print()
+        return
 
     if args.command == "map":
         map_dir = (
@@ -3940,8 +4436,6 @@ def main():
             print("No symbols found.")
         return
 
-    name_map = {s.name: s for s in symbols}
-
     # Cross-file index: build if --directory is given
     index: SymbolIndex | None = None
     if args.directory is not None:
@@ -3969,12 +4463,19 @@ def main():
         callees_graph, callers_graph = build_call_graph(symbols)
 
     # Helper: resolve a symbol locally or from the cross-file index
+    # Accepts bare names, ``Class.method`` and qualified IDs such as
+    # ``app::Server.start`` (the form graph keys and callers/callees use).
     def resolve(name: str) -> Symbol | None:
-        found = name_map.get(name)
-        if found is not None:
-            return found
-        if index is not None and index.has(name):
-            entry = index.lookup(name)[0]
+        entries = lookup_index_entries(index, name) if index is not None else []
+        # Local symbols carry no module path, so with an index present a
+        # module-qualified ID resolves only through the index (which honours
+        # its module part).
+        if index is None or "::" not in name:
+            found = find_symbol(symbols, name)
+            if found is not None:
+                return found
+        if entries:
+            entry = entries[0]
             return Symbol(
                 name=entry.name,
                 kind=entry.kind,
@@ -3984,6 +4485,12 @@ def main():
                 parent_class=entry.parent_class,
             )
         return None
+
+    # Cross-file definitions of the queried symbol (qualified names included).
+    query = getattr(args, "name", None)
+    def_entries = (
+        lookup_index_entries(index, query) if index is not None and query else []
+    )
 
     if args.command == "parse":
         if args.json:
@@ -3995,8 +4502,8 @@ def main():
         found = resolve(args.name)
         if not found:
             sys.exit(f"Symbol not found: {args.name}")
-        if index is not None and index.has(args.name):
-            entries = index.lookup(args.name)
+        if def_entries:
+            entries = def_entries
             cross_file_info = f"\n  Defined in {len(entries)} file(s):" + "".join(
                 f"\n    {e.file}:L{e.start_line}" for e in entries[:10]
             )
@@ -4006,10 +4513,9 @@ def main():
         callers = sorted(callers_graph.get(resolved_key, set())) if resolved_key else []
         if args.json:
             output: dict = {"symbol": args.name, "callers": callers}
-            if index and index.has(args.name):
+            if def_entries:
                 output["definitions"] = [
-                    {"file": e.file, "line": e.start_line}
-                    for e in index.lookup(args.name)
+                    {"file": e.file, "line": e.start_line} for e in def_entries
                 ]
             print(format_json(output))
         else:
@@ -4036,10 +4542,9 @@ def main():
         callees = sorted(callees_graph.get(resolved_key, set())) if resolved_key else []
         if args.json:
             output = {"symbol": args.name, "callees": callees}
-            if index and index.has(args.name):
+            if def_entries:
                 output["definitions"] = [
-                    {"file": e.file, "line": e.start_line}
-                    for e in index.lookup(args.name)
+                    {"file": e.file, "line": e.start_line} for e in def_entries
                 ]
             print(format_json(output))
         else:
@@ -4142,21 +4647,17 @@ def main():
         if not found:
             sys.exit(f"Symbol not found: {args.name}")
         if args.json:
-            if (
-                index
-                and index.has(args.name)
-                and (not found or found.file != str(filepath))
-            ):
+            if def_entries and (not found or found.file != str(filepath)):
                 all_defs = [
                     {
-                        "name": args.name,
+                        "name": e.name,
                         "kind": e.kind,
                         "file": e.file,
                         "start_line": e.start_line,
                         "end_line": e.end_line,
                         "parent_class": e.parent_class,
                     }
-                    for e in index.lookup(args.name)
+                    for e in def_entries
                 ]
                 print(format_json(all_defs if len(all_defs) > 1 else all_defs[0]))
             else:
@@ -4169,8 +4670,8 @@ def main():
             )
             if found.docstring:
                 print(f"  {found.docstring[:200]}")
-            if index and index.has(args.name):
-                entries = [e for e in index.lookup(args.name) if e.file != found.file]
+            if def_entries:
+                entries = [e for e in def_entries if e.file != found.file]
                 if entries:
                     print(f"\n  Also defined in {len(entries)} other file(s):")
                     for e in entries[:10]:
@@ -4180,8 +4681,8 @@ def main():
         found = resolve(args.name)
         if not found:
             sys.exit(f"Symbol not found: {args.name}")
-        if index is not None and index.has(args.name):
-            entries = index.lookup(args.name)
+        if def_entries:
+            entries = def_entries
             cross_file_info = f"\n  Defined in {len(entries)} file(s):" + "".join(
                 f"\n    {e.file}:L{e.start_line}" for e in entries[:10]
             )
@@ -4194,10 +4695,9 @@ def main():
                 "symbol": args.name,
                 "references": callers,
             }
-            if index and index.has(args.name):
+            if def_entries:
                 output["definitions"] = [
-                    {"file": e.file, "line": e.start_line}
-                    for e in index.lookup(args.name)
+                    {"file": e.file, "line": e.start_line} for e in def_entries
                 ]
             print(format_json(output))
         else:

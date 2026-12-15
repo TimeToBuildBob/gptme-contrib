@@ -70,6 +70,24 @@ TWITTER_ACCESS_SECRET=your_access_secret
 
 2. Configure interaction parameters in `config/config.yml`
 
+## Outbound secret gate
+
+Raw `twitter.py post` requires the workspace `redact` scanner. Missing or broken
+scanner support refuses publication; `--force` overrides only duplicate detection.
+The CLI scans before URL requests/OAuth and again at `_post_now`, checking all
+rendered thread segments before the first `create_tweet` call. A forbidden later
+segment therefore cannot leave a partially published thread. Clean text and reply/
+quote targets are passed unchanged. Scanner errors do not echo content or exception
+payloads. Block metadata goes to `AGENT_WORKSPACE` (legacy `BOB_WORKSPACE`, otherwise
+the current directory) under `state/outbound-redact-blocks.jsonl`.
+
+This uses `gptmail.communication_utils.outbound_redact.guard_outbound` with
+`require_scanner=True`; existing optional callers retain their compatibility
+policy. Install/provide the workspace scanner in the same Python environment as
+the CLI before using raw posting. This is deterministic wrapper defense in depth,
+not protection against a same-user process with direct API credentials. No live
+publication is required to run the recording-client tests.
+
 ## Usage
 
 ### Command Line Usage
@@ -86,6 +104,12 @@ TWITTER_ACCESS_SECRET=your_access_secret
 
 # Review drafts
 ./workflow.py review
+
+# List drafts auto() parked in review/ (prints the ids approve/reject take)
+./workflow.py list
+
+# Review the parked drafts interactively (reuses their saved score)
+./workflow.py review --status review
 
 # Post approved tweets
 ./workflow.py post
@@ -239,3 +263,21 @@ Logs are stored in:
 - `twitter.log` - Basic operations
 - `twitter_error.log` - Error details
 - `twitter_llm.log` - LLM interactions
+
+### Writing-style review
+
+The existing reviewer must return an explicit `Natural writing style` decision
+before automatic approval. Its prompt includes the authored main post and thread
+follow-ups, plus advisory signals from `gptme_sessions.smell` when available.
+Standalone installs still supply word and em-dash counts. Quoted conversation
+text does not contribute to those counts. Short-post density is not a threshold:
+an occasional meaningful dash is allowed; mechanical punctuation replacement
+and a blanket dash ban are not the policy.
+
+Both normal review and trusted-user automatic replies use this same pass. A
+failed or missing decision stays in the existing review queue. Previously scored
+approvals must be reviewed under the current policy before publication; saving
+or moving a draft preserves its original score binding. The two queued publishers
+return stale scored approvals to `new/` for fresh review. Explicit manual approval
+of an unscored draft retains its existing behavior. Public-safety, duplicate,
+read-budget and spend-cap gates still apply.

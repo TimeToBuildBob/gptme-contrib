@@ -13,12 +13,20 @@ so a watcher problem never breaks the agent session it observes.
 from __future__ import annotations
 
 import argparse
+import http.client
 import socket
+import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
 from .client import AWClient, AWClientError, Event, utc_now_iso
 from . import core
+
+
+# Errors a watcher run may hit that must not break the observed session.
+# ``http.client.HTTPException`` (BadStatusLine, InvalidURL, IncompleteRead) is
+# not wrapped by urllib, so it needs naming next to ``OSError``.
+_NON_FATAL = (AWClientError, OSError, ValueError, sqlite3.Error, http.client.HTTPException)
 
 
 def _hostname(explicit: str | None) -> str:
@@ -88,18 +96,11 @@ def cmd_emit_end(args: argparse.Namespace) -> int:
     if state and state.get("start"):
         start = state["start"]
         duration = (_parse_iso(end) - _parse_iso(start)).total_seconds()
-        # Drop the zero-duration placeholder so we end with one clean block.
-        if state.get("event_id") is not None:
-            if not client.delete_event(state.get("bucket_id", bid), state["event_id"]):
-                print(
-                    f"warning: failed to delete placeholder event {state['event_id']} "
-                    f"from {state.get('bucket_id', bid)} — timeline may contain duplicate block",
-                    file=sys.stderr,
-                )
     else:
         # No recorded start (crash / hook gap): fall back to provided duration.
-        start = end
+        # The block ends now, so it starts `duration` seconds earlier.
         duration = float(args.duration or 0.0)
+        start = (_parse_iso(end) - timedelta(seconds=max(duration, 0.0))).isoformat()
 
     # Merge saved start metadata with any fields supplied at emit-end time.
     # CLI args at emit-end take precedence (allows corrections), outcome appended.
@@ -113,6 +114,18 @@ def cmd_emit_end(args: argparse.Namespace) -> int:
     # pulsetime=0 forces a fresh event (the outcome field differs from any prior
     # block anyway); heartbeat returns the id for logging where POST does not.
     event_id = client.heartbeat(bid, event, pulsetime=0.0)
+    # Drop the zero-duration placeholder only once the final event is stored, so
+    # a failed final post leaves the session marked. When the data is unchanged
+    # the heartbeat merges into the placeholder itself; keep that event.
+    placeholder = state.get("event_id") if state else None
+    if placeholder is not None and placeholder != event_id:
+        placeholder_bucket = state.get("bucket_id", bid) if state else bid
+        if not client.delete_event(placeholder_bucket, placeholder):
+            print(
+                f"warning: failed to delete placeholder event {placeholder} "
+                f"from {placeholder_bucket} — timeline may contain duplicate block",
+                file=sys.stderr,
+            )
     if sid:
         core.clear_state(sid)
     print(
@@ -137,10 +150,7 @@ def cmd_emit_activity(args: argparse.Namespace) -> int:
         data=core.activity_data(vars(args)),
     )
     event_id = client.heartbeat(bid, event, pulsetime=float(args.pulsetime))
-    print(
-        f"activity emitted: {bid} event_id={event_id} "
-        f"tool={args.tool} duration_ms={duration_ms}"
-    )
+    print(f"activity emitted: {bid} event_id={event_id} tool={args.tool} duration_ms={duration_ms}")
     return 0
 
 
@@ -162,6 +172,57 @@ def cmd_tail_codex(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tail_claude_code(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from . import cc_tailer
+
+    client = AWClient(args.server)
+    host = _hostname(args.hostname)
+    # A scanned transcript is named after its session, so its file stem is the
+    # owner to filter copied rows by. An explicit --file has no such guarantee:
+    # filtering it by name would drop every row of a renamed or copied file.
+    explicit = Path(args.file) if args.file else None
+    files = [explicit] if explicit else cc_tailer.transcripts()
+    if not files:
+        print("no Claude Code transcripts found", file=sys.stderr)
+        return 0
+    total = 0
+    failed = False
+    for path in files:
+        owner = None if explicit else path.stem
+        try:
+            total += cc_tailer.emit_file(client, host, path, gap_s=args.gap, owner=owner)
+        except _NON_FATAL as exc:
+            failed = True
+            print(f"aw-watcher-agent: {path}: {exc}", file=sys.stderr)
+    print(
+        f"claude-code sessions emitted: {core.bucket_id(host)} "
+        f"events={total} transcripts={len(files)}"
+    )
+    return int(failed and args.strict)
+
+
+def _checked_span(value: float, unit: str) -> None:
+    """Reject a span that cannot be subtracted from now (inf, nan, huge)."""
+    try:
+        datetime.now(timezone.utc) - timedelta(**{unit: max(value, 0)})
+    except (OverflowError, ValueError):
+        raise argparse.ArgumentTypeError(f"duration out of range: {value!r}") from None
+
+
+def _duration_seconds(text: str) -> float:
+    value = float(text)
+    _checked_span(value, "seconds")
+    return value
+
+
+def _duration_ms(text: str) -> int:
+    value = int(text)
+    _checked_span(value, "milliseconds")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="aw-watcher-agent", description=__doc__)
     parser.add_argument("--strict", action="store_true", help="exit non-zero on errors")
@@ -179,7 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_end = sub.add_parser("emit-end", help="record session end with outcome")
     _add_session_args(p_end)
     p_end.add_argument("--outcome", help="productive / blocked / noop")
-    p_end.add_argument("--duration", type=float, help="fallback duration (s) if no start state")
+    p_end.add_argument(
+        "--duration", type=_duration_seconds, help="fallback duration (s) if no start state"
+    )
     p_end.set_defaults(func=cmd_emit_end)
 
     p_activity = sub.add_parser("emit-activity", help="record one tool activity heartbeat")
@@ -193,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_activity.add_argument(
         "--duration-ms",
         dest="duration_ms",
-        type=int,
+        type=_duration_ms,
         default=0,
         help="tool duration in milliseconds",
     )
@@ -221,6 +284,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_tail.add_argument("--server", default=core_default_server())
     p_tail.set_defaults(func=cmd_tail_codex)
 
+    p_cc = sub.add_parser(
+        "tail-claude-code",
+        help="emit session working blocks from Claude Code transcripts (no hooks needed)",
+    )
+    p_cc.add_argument(
+        "--file", help="transcript JSONL to process (default: all under ~/.claude/projects)"
+    )
+    p_cc.add_argument(
+        "--gap",
+        type=float,
+        default=15 * 60,
+        help="idle gap in seconds that splits a session into blocks (default: 900)",
+    )
+    p_cc.add_argument("--hostname")
+    p_cc.add_argument("--server", default=core_default_server())
+    p_cc.set_defaults(func=cmd_tail_claude_code)
+
     return parser
 
 
@@ -229,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (AWClientError, OSError, ValueError) as exc:
+    except _NON_FATAL as exc:
         msg = f"aw-watcher-agent: {exc}"
         if args.strict:
             print(msg, file=sys.stderr)

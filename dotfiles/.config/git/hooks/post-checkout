@@ -16,6 +16,108 @@ if [ "$is_branch_checkout" != "1" ]; then
     exit 0
 fi
 
+# Auto-symlink node_modules in linked git worktrees to prevent --no-verify bypass.
+# Proper worktree detection via git-common-dir vs git-dir (works for all git versions).
+#
+# WHAT YOU ARE TRADING: the worktree's node_modules is a REAL directory whose
+# entries (packages, `.bin`, `@scope` dirs) are symlinks into the ONE node_modules
+# in the main checkout. Reads — lint/format hooks resolving binaries — hit the
+# shared tree, which is what this exists for: a fresh worktree has NO node_modules
+# at all, which fails those hooks with exit 127 and sends the worker to
+# `--no-verify`, i.e. no hooks whatsoever.
+#
+# Why per-entry links and not one symlink to the whole tree: an installer
+# (`npm ci`, `npm install`) rm-rf's node_modules before rebuilding. Through a
+# single directory symlink that follows the link and EMPTIES THE MAIN CHECKOUT's
+# dependencies (aw-webui 2026-09-25, gptme 2026-10-02: ~400 MB gone each time, and
+# every sibling worktree's hooks fail with exit 127). Removing a directory of
+# per-entry links deletes only the links. `.cache` and `.vite` are deliberately
+# NOT linked, so tool caches stay worktree-local instead of racing in the main
+# checkout. Writes INTO a linked package (a postinstall, a patch) still land in
+# the shared tree, so installers remain unwelcome here.
+#
+# An installer still replaces this directory of links with a real tree and
+# leaves the main checkout alone, but a lockfile mismatch is not a reason to
+# run one — format/lint binaries already resolve through the links. An
+# existing real node_modules is left alone by the loop below, so a worktree that
+# has done this stays opted out across checkouts. Legacy worktrees that already
+# hold a whole-directory symlink keep it; `rm` it and re-run the hook to upgrade.
+#
+# ORDERING IS LOAD-BEARING: this runs BEFORE the branch-base validation below,
+# which returns `exit 0` on detached HEAD, on master/main, and when origin has
+# no default branch. Placing the symlinking after those guards makes it a
+# silent no-op for `git worktree add --detach <path> <ref>` (and for
+# `git worktree add <path> origin/master`, which is also detached) — measured:
+# a detached worktree got no symlink at all, which is exactly the case that
+# sends a worker back to --no-verify. It is also independent of the `git fetch
+# origin` below, so worktree setup does not wait on the network.
+_gw_git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+_gw_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if [ -n "$_gw_git_dir" ] && [ "$_gw_git_dir" != "$_gw_common_dir" ]; then
+    _gw_main_root=$(realpath "$_gw_common_dir/.." 2>/dev/null || true)
+    _gw_wt_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    # `<common-dir>/..` is the main CHECKOUT only when the shared git dir is a
+    # `.git` inside one. Off a BARE repo (`/srv/repo.git`) it is that repo's
+    # parent directory instead — an unrelated tree. Requiring a `.git` there
+    # (a dir normally, a file when the main checkout is itself submoduled)
+    # stops two things: symlinking a *sibling project's* node_modules into the
+    # worktree, and running `find` across something like /home/bob on every
+    # single checkout.
+    if [ ! -e "$_gw_main_root/.git" ]; then
+        _gw_main_root=""
+    fi
+    if [ -n "$_gw_main_root" ] && [ -n "$_gw_wt_root" ] && [ "$_gw_main_root" != "$_gw_wt_root" ]; then
+        while IFS= read -r -d '' _gw_base; do
+            _gw_rel="${_gw_base#"$_gw_main_root"/}"
+            _gw_target="$_gw_wt_root/$_gw_rel"
+            _gw_parent=$(dirname "$_gw_target")
+            [ -d "$_gw_parent" ] || continue
+            if [ -L "$_gw_target" ] && [ ! -d "$_gw_target" ]; then
+                rm "$_gw_target"  # broken symlink: rebuild below
+                echo "[git-worktree] Fixed broken symlink $_gw_rel"
+            fi
+            if [ ! -e "$_gw_target" ]; then
+                mkdir "$_gw_target"
+                for _gw_entry in "$_gw_base"/* "$_gw_base"/.[!.]*; do
+                    [ -e "$_gw_entry" ] || [ -L "$_gw_entry" ] || continue
+                    case "${_gw_entry##*/}" in .cache | .vite) continue ;; esac
+                    ln -s "$_gw_entry" "$_gw_target/${_gw_entry##*/}"
+                done
+                echo "[git-worktree] Linked $_gw_rel entries from $_gw_base"
+            fi
+            # Linked packages come from the main checkout's install. When the
+            # lockfiles differ they can lack packages this branch declares
+            # (aw-webui 2026-10-20: a July checkout missing
+            # @unicode/unicode-13.0.0 failed four Jest tests per worktree).
+            # Keep the links so format/lint hooks still run. Do not invite a
+            # full npm ci: one PM slot following that sentence extracted 885 MB
+            # in 60 s onto bob-ct200 (gptme-cloud#1175, 2026-10-21).
+            _gw_lock="$(dirname "$_gw_rel")/package-lock.json"
+            if [ -n "$(find "$_gw_target" -maxdepth 1 -type l -print -quit 2>/dev/null)" ]; then
+                if [ -f "$_gw_main_root/$_gw_lock" ] && [ -f "$_gw_wt_root/$_gw_lock" ] \
+                    && ! cmp -s "$_gw_main_root/$_gw_lock" "$_gw_wt_root/$_gw_lock"; then
+                    echo "[git-worktree] WARNING: $_gw_lock differs from $_gw_main_root; linked $_gw_rel may be stale for tests. Keep the links for format/lint hooks. Do not run a full install unless a test fails for a package this lockfile added."
+                fi
+                # An interrupted install leaves empty package dirs and npm
+                # `.<name>-XXXXXXXX` staging dirs in the donor, and every
+                # linked worktree inherits the hole (2026-10-26: no @jest/core
+                # and no rollup native across aw-webui worktrees). Name the
+                # cause instead of letting each session rediscover it.
+                # Match relative paths so glob/regex characters in the checkout
+                # path cannot alter the selection or the displayed examples.
+                _gw_rot=$(cd "$_gw_base" && find . -mindepth 1 -maxdepth 2 -type d \
+                    \( -path './@*/*' -o -not -path './*/*' \) \
+                    \( \( -empty -not -name '.*' \) -o -name '.*-????????' \) \
+                    -print 2>/dev/null | sed 's|^\./||')
+                if [ -n "$_gw_rot" ]; then
+                    echo "[git-worktree] WARNING: donor $_gw_base has $(printf '%s\n' "$_gw_rot" | wc -l) empty or half-installed package dir(s), e.g. $(printf '%s\n' "$_gw_rot" | head -3 | paste -sd ' ' -). Linked worktrees inherit them. Repair the donor, not the worktree: install its lockfile in a sibling dir on the same filesystem, then swap it in with two mv renames."
+                fi
+            fi
+        done < <(find "$_gw_main_root" -maxdepth 3 -type d -name node_modules \
+                 -not -path "*/node_modules/*" -print0 2>/dev/null)
+    fi
+fi
+
 # Get current branch
 current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 if [ -z "$current_branch" ] || [ "$current_branch" = "HEAD" ]; then

@@ -27,7 +27,7 @@ from datetime import date, datetime, timezone
 
 from gptodo.utils import parse_wait
 from pathlib import Path
-from typing import List
+from typing import List, cast
 
 import click
 
@@ -130,6 +130,25 @@ class Task:
         return "\n".join(lines)
 
 
+def _gq_task_is_frontier(task_id: str, metadata: dict) -> bool:
+    """Return True when a task belongs to the frontier pool.
+
+    Mirrors the detection logic in scripts/claim-cascade-task.py so
+    generate-queue pool filtering is consistent with the claim gate.
+    """
+    # Explicit frontmatter field wins over all implicit signals.
+    pool = metadata.get("pool")
+    if pool is not None:
+        return bool(pool == "frontier")
+    # Back-compat implicit signals (no explicit pool field in frontmatter).
+    if task_id.lower().startswith("frontier-"):
+        return True
+    tags = metadata.get("tags", []) or []
+    if "frontier" in tags:
+        return True
+    return False
+
+
 class QueueGenerator:
     """Generate work queue from task files and GitHub issues."""
 
@@ -141,6 +160,8 @@ class QueueGenerator:
         tasks_dir: str = "tasks",
         state_dir: str = "state",
         user: str | None = None,
+        pool_filter: str | None = None,
+        exclude_pool: str | None = None,
     ):
         self.workspace = workspace_path
         self.github_username = github_username
@@ -148,6 +169,8 @@ class QueueGenerator:
         self.state_dir = self.workspace / state_dir
         self.journal_dir = self.workspace / journal_dir
         self.user = user  # Filter tasks by assigned_to field
+        self.pool_filter = pool_filter  # Only include tasks in this pool
+        self.exclude_pool = exclude_pool  # Exclude tasks in this pool
 
         # Output filename includes user if specified
         if user:
@@ -218,9 +241,18 @@ class QueueGenerator:
                     if assigned_to != self.user and assigned_to != "both":
                         continue
 
+                # Apply pool filter
+                if self.pool_filter is not None or self.exclude_pool is not None:
+                    is_frontier = _gq_task_is_frontier(task_file.stem, post.metadata)
+                    effective_pool = "frontier" if is_frontier else "general"
+                    if self.pool_filter is not None and effective_pool != self.pool_filter:
+                        continue
+                    if self.exclude_pool is not None and effective_pool == self.exclude_pool:
+                        continue
+
                 # Filter by priority (high or urgent only) - skip if filtering by user
                 # When filtering by user, include all priorities to show their full queue
-                priority = post.metadata.get("priority", "medium")
+                priority = cast(str, post.metadata.get("priority", "medium"))
                 if not self.user and priority not in ("high", "urgent"):
                     continue
 
@@ -232,7 +264,7 @@ class QueueGenerator:
                         title = line[2:].strip()
                         break
 
-                # Read dependency fields (requires is canonical, depends is deprecated alias)
+                # Read dependency fields (depends and requires are both accepted)
                 requires_list = post.metadata.get("requires", []) or post.metadata.get(
                     "depends", []
                 )
@@ -394,7 +426,7 @@ class QueueGenerator:
                 continue
             try:
                 post = frontmatter.load(task_file)
-                all_task_states[task_file.stem] = post.metadata.get("state", "new")
+                all_task_states[task_file.stem] = cast(str, post.metadata.get("state", "new"))
             except Exception:
                 continue
 
@@ -406,7 +438,7 @@ class QueueGenerator:
             for task_file in archive_dir.glob("*.md"):
                 try:
                     post = frontmatter.load(task_file)
-                    all_task_states[task_file.stem] = post.metadata.get("state", "done")
+                    all_task_states[task_file.stem] = cast(str, post.metadata.get("state", "done"))
                 except Exception:
                     continue
 
@@ -616,6 +648,18 @@ class QueueGenerator:
     default="state",
     help="State directory name (default: state)",
 )
+@click.option(
+    "--pool",
+    "pool_filter",
+    default=None,
+    help="Only include tasks in this pool (e.g. 'frontier', 'general')",
+)
+@click.option(
+    "--exclude-pool",
+    "exclude_pool",
+    default=None,
+    help="Exclude tasks in this pool (e.g. '--exclude-pool frontier')",
+)
 def generate_queue(
     workspace: Path,
     github_username: str | None,
@@ -623,6 +667,8 @@ def generate_queue(
     journal_dir: str,
     tasks_dir: str,
     state_dir: str,
+    pool_filter: str | None,
+    exclude_pool: str | None,
 ) -> None:
     """Generate work queue from task files and GitHub issues."""
     # Get GitHub username if not provided
@@ -637,6 +683,8 @@ def generate_queue(
         tasks_dir=tasks_dir,
         state_dir=state_dir,
         user=user,
+        pool_filter=pool_filter,
+        exclude_pool=exclude_pool,
     )
 
     generator.generate()

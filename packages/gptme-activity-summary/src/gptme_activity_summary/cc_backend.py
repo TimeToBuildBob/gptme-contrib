@@ -8,44 +8,290 @@ This provides better quality summaries and saves tokens in the main gptme sessio
 import json
 import logging
 import re
+import shlex
 import subprocess
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from gptme_activity_summary.gptme_backend import call_gptme
+from gptme_activity_summary.traces import create_trace_dir
 
 logger = logging.getLogger(__name__)
 
 # Retry configuration for empty CC responses (nesting detection, transient failures)
 _MAX_RETRIES = 3
 _RETRY_DELAY_S = 5
+# The subscription fallback handles much larger prompts than ordinary Claude
+# calls. A 391 KiB daily summary took 259 seconds on this route after exceeding
+# 180 seconds under load. Keep a separate
+# floor so a caller's shorter Claude timeout does not starve the fallback.
+_GPTME_FALLBACK_TIMEOUT_S = 360
+
+# Prompt size bounds. A fanout day can produce hundreds of journal entries
+# (journal/2026-11-24: 600 files / 2.4 MB), which pushed the daily prompt past
+# the 1M-token ceiling and failed every run with "prompt is too long". Bound the
+# combined entry text and the reference context so the prompt stays well under
+# the window regardless of journal volume.
+# ~600k chars is ~150k tokens, leaving ample headroom for the prompt template.
+DAILY_ENTRY_CHAR_BUDGET = 600_000
+DAILY_CONTEXT_CHAR_BUDGET = 200_000
 
 
-def call_claude_code(prompt: str, timeout: int = 120, max_retries: int = _MAX_RETRIES) -> str:
+def _truncation_marker(omitted: int, total: int) -> str:
+    return (
+        f"\n\n[... truncated: {omitted:,} of {total:,} characters omitted "
+        f"from this entry to fit the summary prompt budget ...]"
+    )
+
+
+# Upper bound on a marker's length (12-digit counts), reserved from the share so
+# the bounded output never exceeds the budget because of marker text.
+_MARKER_RESERVE = len(_truncation_marker(10**12, 10**12))
+
+# How each entry is rendered into the daily prompt. Shared with
+# ``summarize_daily_with_cc`` so the budget accounting cannot drift from the
+# actual join: the header and separator count against the budget too.
+_ENTRY_HEADER_TEMPLATE = "### Entry: {name}\n\n"
+_ENTRY_SEPARATOR = "\n\n---\n\n"
+
+
+def _entry_overhead(path: Path) -> int:
+    """Rendered characters an entry costs beyond its own content."""
+    return len(_ENTRY_HEADER_TEMPLATE.format(name=path.name)) + len(_ENTRY_SEPARATOR)
+
+
+# Upper bound on the aggregate marker emitted when entries have to be omitted.
+_AGGREGATE_MARKER_RESERVE = len(
+    f"\n\n[... {10**6:,} entries, {10**12:,} characters omitted "
+    f"from this summary prompt budget ...]"
+)
+
+
+def _bound_text(text: str, budget: int, label: str) -> str:
+    """Truncate ``text`` to at most ``budget`` characters with a marker."""
+    if len(text) <= budget:
+        return text
+    logger.warning(
+        "%s is %d chars; truncating to %d to keep the prompt bounded",
+        label,
+        len(text),
+        budget,
+    )
+    keep = max(0, budget - _MARKER_RESERVE)
+    marker = _truncation_marker(len(text) - keep, len(text))
+    if len(marker) > budget - keep:
+        # Budget is smaller than a meaningful marker. Truncate plainly rather
+        # than emit a clipped marker fragment that misstates what was omitted.
+        return text[:budget]
+    return text[:keep] + marker
+
+
+def _bound_entries(entries: list[tuple[Path, str]], budget: int) -> list[tuple[Path, str]]:
+    """Bound the rendered combined entry text to at most ``budget`` characters.
+
+    The budget covers the rendered size — the ``### Entry:`` header and the
+    separator count too, not just the journal text — so the assembled prompt
+    stays under the ceiling however many entries the day produced.
+
+    Short entries are kept whole; leftover budget is redistributed across the
+    remaining (oversized) entries so no capacity is wasted. Every oversized
+    entry keeps its head — which carries the heading, outcome and category —
+    followed by an explicit truncation marker, so the model knows the content
+    is partial rather than silently missing.
+
+    The per-entry share can shrink below the marker length when the entry count
+    is very large (``budget / _MARKER_RESERVE`` entries, ~5k at 600k). No
+    per-entry representation fits then: whole entries are kept greedily and the
+    remainder is omitted from the returned list, accounted for by one aggregate
+    marker. Omitting them is deliberate — returning an empty body would read as
+    a journal entry that genuinely had nothing in it.
     """
-    Call Claude Code CLI with a prompt, retrying on empty responses.
+    overhead = [_entry_overhead(path) for path, _ in entries]
+    max_overhead = max(overhead, default=0)
+    total = sum(len(content) + oh for (_, content), oh in zip(entries, overhead))
+    if total <= budget:
+        return entries
+
+    bounded: dict[int, str] = {}
+    remaining = list(range(len(entries)))
+    # Set aside room for the aggregate marker, and for the header of the entry
+    # carrying it, before handing out any budget. Both the short-entry pass and
+    # the greedy pass below would otherwise be free to spend it.
+    remaining_budget = budget - _AGGREGATE_MARKER_RESERVE - max_overhead
+    while remaining:
+        share = remaining_budget // len(remaining)
+        small = [i for i in remaining if len(entries[i][1]) + overhead[i] <= share]
+        if small:
+            for i in small:
+                bounded[i] = entries[i][1]
+                remaining_budget -= len(entries[i][1]) + overhead[i]
+                remaining.remove(i)
+            continue
+        if share - max_overhead > _MARKER_RESERVE:
+            keep = share - max_overhead - _MARKER_RESERVE
+            for i in remaining:
+                content = entries[i][1]
+                bounded[i] = content[:keep] + _truncation_marker(len(content) - keep, len(content))
+        else:
+            # Degenerate: not even a truncation marker fits an equal share.
+            # Keep whole entries greedily while they fit, then account for the
+            # omitted tail with one aggregate marker in the room set aside above.
+            dropped: list[int] = []
+            for i in remaining:
+                content = entries[i][1]
+                if len(content) + overhead[i] <= remaining_budget:
+                    bounded[i] = content
+                    remaining_budget -= len(content) + overhead[i]
+                else:
+                    dropped.append(i)
+            # A negative balance means the budget cannot even hold the marker:
+            # emit nothing rather than a clipped fragment.
+            if dropped and remaining_budget >= 0:
+                omitted_chars = sum(len(entries[i][1]) for i in dropped)
+                bounded[dropped[0]] = (
+                    f"\n\n[... {len(dropped):,} entries, {omitted_chars:,} characters "
+                    f"omitted from this summary prompt budget ...]"
+                )
+        break
+
+    bounded_entries = [(entries[i][0], bounded[i]) for i in range(len(entries)) if i in bounded]
+    logger.warning(
+        "Daily entries total %d chars; bounded to %d (budget %d)",
+        total,
+        sum(len(content) + _entry_overhead(path) for path, content in bounded_entries),
+        budget,
+    )
+    return bounded_entries
+
+
+# Truly permanent subscription failures — quota resets require waiting until
+# the next billing period; org blocks require admin action. Retrying the same
+# slot is futile. Keep prefixes narrow so transient errors use the normal retry path.
+_PERMANENT_SUBSCRIPTION_FAILURE_MARKERS = (
+    "you've hit your weekly limit",
+    "you've reached your fable limit",
+    "your organization has disabled claude subscription access",
+    "claude code can't use your claude subscription",
+)
+
+# OAuth session expiry is distinct from permanent failures: the session CAN be
+# refreshed via /login. In automated contexts that cannot re-authenticate
+# interactively, retrying the same slot is still futile — but the distinction
+# is preserved so callers that can trigger re-auth may catch
+# ClaudeAuthExpiredError specifically rather than being forced into the
+# ClaudeQuotaExhaustedError path.
+_AUTH_FAILURE_MARKERS = ("failed to authenticate: oauth session expired",)
+
+# Combined set used for skip-retry detection.
+_ALL_SKIP_RETRY_MARKERS = _PERMANENT_SUBSCRIPTION_FAILURE_MARKERS + _AUTH_FAILURE_MARKERS
+
+# Every structured summary produced by this module has one of these narrative
+# fields. Requiring one prevents a JSON-shaped provider error from being treated
+# as a successful summary and silently filled out with empty defaults.
+_SUMMARY_NARRATIVE_KEYS = ("narrative", "month_narrative")
+
+
+class ClaudeQuotaExhaustedError(subprocess.CalledProcessError):
+    """The active Claude Code slot has a permanent subscription failure.
+
+    Raised immediately (without the usual retry loop) when ``claude -p`` prints
+    a known quota- or subscription-access marker, since retrying the same slot
+    is futile. The historical name is retained for compatibility.
+    Subclasses :class:`subprocess.CalledProcessError` so existing callers that
+    catch the base type keep working; callers that can switch to a different slot
+    should catch this subtype specifically.
+    """
+
+
+class ClaudeAuthExpiredError(ClaudeQuotaExhaustedError):
+    """OAuth session has expired on the active Claude Code slot.
+
+    Unlike quota exhaustion (which requires waiting for a reset period), auth
+    expiry can be resolved by re-authenticating via ``/login`` or similar.
+    Automated invocations cannot re-authenticate interactively, so retries on
+    the same slot are skipped — but callers that can trigger re-auth should
+    catch this subtype specifically and attempt recovery before falling back.
+    """
+
+
+def _try_with_credential_file(
+    cmd: list[str],
+    prompt: str,
+    cred_path: Path,
+    base_env: dict,
+    timeout: int,
+) -> subprocess.CompletedProcess:
+    """Run ``claude -p`` with a specific credential file via an isolated CLAUDE_CONFIG_DIR.
+
+    Creates a durable directory initially containing only a ``.credentials.json`` symlink
+    pointing at *cred_path*, sets ``CLAUDE_CONFIG_DIR`` to that directory, and
+    runs *cmd* (which is expected to be ``["claude", "-p", "-", ...]``).  The
+    credential symlink is removed after the call; session artifacts are retained.
+
+    This avoids mutating the shared live symlink (``~/.claude/.credentials.json``),
+    making it safe to call from concurrent sessions.
+    """
+    tmpdir = create_trace_dir("claude-slot-")
+    logger.warning("Claude fallback slot traces retained in %s", tmpdir)
+    cred_link = tmpdir / ".credentials.json"
+    try:
+        cred_link.symlink_to(cred_path.resolve())
+        slot_env = dict(base_env)
+        slot_env["CLAUDE_CONFIG_DIR"] = str(tmpdir)
+        return subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=slot_env,
+        )
+    finally:
+        cred_link.unlink(missing_ok=True)
+
+
+def call_claude_code(
+    prompt: str,
+    timeout: int = 120,
+    max_retries: int = _MAX_RETRIES,
+    diagnostic_dir: Path | None = None,
+    narrative_key: str | None = None,
+) -> str:
+    """
+    Call Claude Code CLI with a prompt, retrying on non-zero exit or empty responses.
+
+    Retries with linear backoff (delay = _RETRY_DELAY_S * attempt_number) on:
+    - Non-zero exit codes (transient CC service failures)
+    - Empty stdout responses (nesting detection or transient failures)
 
     Args:
         prompt: The prompt to send to Claude Code
         timeout: Maximum time to wait for response (seconds)
-        max_retries: Maximum number of retry attempts on empty response
+        max_retries: Maximum number of retry attempts per failure type
+        diagnostic_dir: Directory for Claude debug logs. Defaults to
+            ~/.local/state/gptme-activity-summary so failures retain diagnostics.
+        narrative_key: Expected top-level JSON key for the narrative field in
+            the response (e.g. ``"narrative"`` or ``"month_narrative"``). When
+            set, the gptme fallback accepts this exact key or any other key in
+            ``_SUMMARY_NARRATIVE_KEYS``, remapping alternate keys to
+            ``narrative_key`` before returning so the caller always finds the
+            key it expects; when ``None``, any key from
+            ``_SUMMARY_NARRATIVE_KEYS`` is accepted without remapping.
 
     Returns:
         The response text from Claude Code
 
     Raises:
         subprocess.TimeoutExpired: If the command times out
-        subprocess.CalledProcessError: If the command fails (non-zero exit)
+        subprocess.CalledProcessError: If non-zero exit persists after all retries
     """
     import os
 
     env = os.environ.copy()
-    # Allow nesting: unset all CC env vars. Historically we also passed
-    # --no-session-persistence unconditionally, but for non-nested callers that
-    # prevents CC from writing a full trajectory to ~/.claude/projects/. Only
-    # pass the flag when actually nested (CLAUDECODE set in parent env) as a
-    # belt-and-suspenders safeguard against the empty-output bug
-    # (gptme/gptme-contrib#585). See: ErikBjare/bob#681.
-    nested = bool(env.get("CLAUDECODE"))
+    # Clear parent identity and give each attempt its own persisted session.
     env.pop("CLAUDECODE", None)
     env.pop("CLAUDE_CODE_ENTRYPOINT", None)
     env.pop("CC_SESSION_ID", None)
@@ -58,13 +304,64 @@ def call_claude_code(prompt: str, timeout: int = 120, max_retries: int = _MAX_RE
     # subprocess sessions (the generic cross-agent signal).
     env["GPTME_SUBPROCESS"] = "1"
 
-    cmd = ["claude", "-p", "-"]
-    if nested:
-        cmd.append("--no-session-persistence")
+    # Fallback credential paths for permanent subscription failures. When the
+    # active slot is unavailable, call_claude_code tries each path in order via
+    # an isolated CLAUDE_CONFIG_DIR. Extract here (before the subprocess env is locked)
+    # and strip from the env so the subprocess never sees it (prevents recursion).
+    # Format: colon-separated absolute paths to credential files.
+    # Example: /home/bob/.claude/.credentials.json.alice:/home/bob/.claude/.credentials.json.erik
+    _fallback_creds_env = env.pop("GPTME_CC_FALLBACK_CREDS", "").strip()
+    _fallback_cred_paths: list[Path] = (
+        [Path(p.strip()) for p in _fallback_creds_env.split(":") if p.strip()]
+        if _fallback_creds_env
+        else []
+    )
 
-    for attempt in range(1, max_retries + 1):
+    # Optional command prefix, e.g. to route `claude` through a per-slot
+    # credential wrapper. Env var is a single string, shlex-split so callers can
+    # pass arguments (e.g. "path/to/wrapper --slot alice --"). Generic hook —
+    # nothing here is slot/credential-specific. Strip it from the child env so a
+    # wrapper that invokes this backend cannot recursively apply itself.
+    prefix_env = env.pop("GPTME_CC_CMD_PREFIX", "").strip()
+    if prefix_env:
+        try:
+            prefix = shlex.split(prefix_env)
+        except ValueError as exc:
+            raise ValueError(f"Invalid GPTME_CC_CMD_PREFIX: {exc}") from exc
+        cmd = prefix + ["claude", "-p", "-"]
+    else:
+        cmd = ["claude", "-p", "-"]
+
+    if diagnostic_dir is None:
+        try:
+            diagnostic_dir = Path.home() / ".local" / "state" / "gptme-activity-summary"
+        except RuntimeError as exc:
+            logger.debug("Cannot resolve home directory (%s); debug file disabled", exc)
+    invocation_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    attempt = 1
+    plain_retry_pending = False
+
+    while attempt <= max_retries or plain_retry_pending:
+        debug_file: Path | None = None
+        attempt_cmd = [*cmd, "--session-id", str(uuid.uuid4())]
+        # Keep the healthy path compatible with Claude versions that predate
+        # --debug-file. Enable tracing only after an actual failure triggered a
+        # retry, and make diagnostics best-effort so they cannot block Claude.
+        if attempt > 1 and diagnostic_dir is not None:
+            try:
+                diagnostic_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.debug(
+                    "Cannot create diagnostic dir %s (%s); debug file disabled",
+                    diagnostic_dir,
+                    exc,
+                )
+                diagnostic_dir = None
+            else:
+                debug_file = diagnostic_dir / f"claude-{invocation_id}-attempt-{attempt}.log"
+                attempt_cmd.extend(["--debug-file", str(debug_file)])
         result = subprocess.run(
-            cmd,
+            attempt_cmd,
             input=prompt,
             capture_output=True,
             text=True,
@@ -72,8 +369,221 @@ def call_claude_code(prompt: str, timeout: int = 120, max_retries: int = _MAX_RE
             env=env,
         )
         if result.returncode != 0:
+            # If --debug-file is not supported by this claude build, the flag itself
+            # can turn a recoverable transient failure into a permanent one. Detect
+            # by looking for the flag name in error output and disable for future retries.
+            if debug_file is not None:
+                combined_out = (result.stderr or "") + (result.stdout or "")
+                if "debug-file" in combined_out.lower():
+                    logger.debug("--debug-file appears unsupported; retrying without diagnostics")
+                    diagnostic_dir = None
+                    plain_retry_pending = True
+            combined_out = (result.stdout or "") + (result.stderr or "")
+            combined_out_lower = combined_out.lower()
+            # Subscription failures are permanent and slot-scoped: retrying the
+            # same slot is futile and just burns ~N*delay seconds + token budget.
+            # Signal them distinctly so a caller can switch slots or backends.
+            if any(marker in combined_out_lower for marker in _ALL_SKIP_RETRY_MARKERS):
+                logger.warning(
+                    "claude -p subscription unavailable (attempt %d/%d): %s",
+                    attempt,
+                    max_retries,
+                    result.stdout.strip()[:200] if result.stdout else result.stderr.strip()[:200],
+                )
+                # Attempt fallback slots (GPTME_CC_FALLBACK_CREDS) before raising.
+                last_non_subscription_error: subprocess.CalledProcessError | None = None
+                saw_empty_response = False
+                saw_fallback_auth_failure = False
+                for fb_cred in _fallback_cred_paths:
+                    if not fb_cred.exists():
+                        logger.debug("Fallback cred file %s not found, skipping", fb_cred)
+                        continue
+                    logger.info(
+                        "Active slot subscription unavailable; trying fallback slot: %s",
+                        fb_cred.name,
+                    )
+                    for fb_attempt in range(1, max_retries + 1):
+                        try:
+                            fb_result = _try_with_credential_file(
+                                [*cmd, "--session-id", str(uuid.uuid4())],
+                                prompt,
+                                fb_cred,
+                                env,
+                                timeout,
+                            )
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            logger.warning("Fallback slot %s failed to run: %s", fb_cred.name, exc)
+                            break
+                        if fb_result.returncode == 0:
+                            fb_out = (fb_result.stdout or "").strip()
+                            if fb_out:
+                                logger.info("Fallback slot %s succeeded", fb_cred.name)
+                                return fb_out
+                            saw_empty_response = True
+                            logger.warning(
+                                "Fallback slot %s returned empty response (attempt %d/%d)",
+                                fb_cred.name,
+                                fb_attempt,
+                                max_retries,
+                            )
+                            if fb_attempt < max_retries:
+                                time.sleep(_RETRY_DELAY_S * fb_attempt)
+                                continue
+                            break
+                        # Check whether this fallback slot is also unavailable.
+                        fb_combined = (fb_result.stdout or "") + (fb_result.stderr or "")
+                        fb_combined_lower = fb_combined.lower()
+                        if any(marker in fb_combined_lower for marker in _ALL_SKIP_RETRY_MARKERS):
+                            logger.warning(
+                                "Fallback slot %s also has a subscription failure",
+                                fb_cred.name,
+                            )
+                            # Track auth failures from fallback slots so the signal is not
+                            # lost when the primary slot failed with a different (quota)
+                            # error — callers catching ClaudeAuthExpiredError to trigger
+                            # re-auth must see the correct exception type.
+                            if any(marker in fb_combined_lower for marker in _AUTH_FAILURE_MARKERS):
+                                saw_fallback_auth_failure = True
+                            # Clear any prior non-subscription error so the caller receives
+                            # ClaudeQuotaExhaustedError (or ClaudeAuthExpiredError, if the
+                            # fallback also expired) rather than a stale CalledProcessError
+                            # from an earlier fallback that failed for a different reason.
+                            last_non_subscription_error = None
+                            break
+                        logger.warning(
+                            "Fallback slot %s failed (rc=%d, attempt %d/%d): stdout=%s stderr=%s",
+                            fb_cred.name,
+                            fb_result.returncode,
+                            fb_attempt,
+                            max_retries,
+                            (fb_result.stdout or "")[:200],
+                            (fb_result.stderr or "")[:200],
+                        )
+                        last_non_subscription_error = subprocess.CalledProcessError(
+                            fb_result.returncode,
+                            cmd,
+                            fb_result.stdout,
+                            fb_result.stderr,
+                        )
+                        if fb_attempt < max_retries:
+                            time.sleep(_RETRY_DELAY_S * fb_attempt)
+                            continue
+                        break
+                # All Claude slots failed (subscription failures, non-subscription
+                # errors, and/or empty responses). Before surfacing any permanent
+                # failure, try the gptme fallback so summary generation does not
+                # hard-fail on quota days (ErikBjare/bob issue: 5 auto-resolve
+                # flips in 8 days). The gptme adapter is best-effort and returns
+                # "" on any failure, so the original error path is preserved when
+                # no fallback is available.
+                #
+                # The gptme fallback is attempted BEFORE raising
+                # last_non_subscription_error so that a misconfigured fallback
+                # credential slot (e.g. stale auth, returncode=2) does not
+                # prevent gptme from producing a summary when the primary slot is
+                # subscription-exhausted.
+                gptme_response = call_gptme(prompt, timeout=max(timeout, _GPTME_FALLBACK_TIMEOUT_S))
+                if gptme_response:
+                    gptme_result = extract_json_from_response(gptme_response)
+
+                    # Check for the exact requested key first.  If an alternate
+                    # recognised key is present instead, remap it so the caller
+                    # always finds the key it asked for.  Without the remap,
+                    # accepting "narrative" when the caller wants "month_narrative"
+                    # lets the validation pass but the caller then defaults the
+                    # narrative to "" — a silent empty summary on quota days.
+                    def _is_nonempty_str(v: object) -> bool:
+                        return isinstance(v, str) and bool(v.strip())
+
+                    if narrative_key and not _is_nonempty_str(gptme_result.get(narrative_key)):
+                        for alt_key in _SUMMARY_NARRATIVE_KEYS:
+                            if alt_key != narrative_key and _is_nonempty_str(
+                                gptme_result.get(alt_key)
+                            ):
+                                gptme_result[narrative_key] = gptme_result.pop(alt_key)
+                                gptme_response = json.dumps(gptme_result)
+                                break
+                    _keys = (narrative_key,) if narrative_key else _SUMMARY_NARRATIVE_KEYS
+                    if any(_is_nonempty_str(gptme_result.get(key)) for key in _keys):
+                        logger.warning(
+                            "Claude subscriptions unavailable; gptme fallback produced a summary"
+                        )
+                        return gptme_response
+                    logger.warning(
+                        "Claude subscriptions unavailable; gptme fallback response did not "
+                        "contain a recognized summary schema; ignoring"
+                    )
+                if last_non_subscription_error is not None:
+                    # Preserve the auth-expiry signal from the primary slot even
+                    # when a fallback slot produced a non-subscription error.
+                    # Also check saw_fallback_auth_failure: if a fallback slot hit
+                    # OAuth-expiry before another fallback slot hit a non-subscription
+                    # error, the combined_out_lower only holds the primary's output
+                    # and would miss the fallback's auth marker.
+                    if (
+                        any(marker in combined_out_lower for marker in _AUTH_FAILURE_MARKERS)
+                        or saw_fallback_auth_failure
+                    ):
+                        raise ClaudeAuthExpiredError(
+                            result.returncode, attempt_cmd, result.stdout, result.stderr
+                        )
+                    raise last_non_subscription_error
+                if saw_empty_response:
+                    # Even when a fallback slot returned empty, surface the
+                    # auth-expiry signal from the primary OR any fallback slot so
+                    # callers can trigger re-auth instead of silently falling back
+                    # to empty defaults.  saw_fallback_auth_failure covers the case
+                    # where the auth marker appeared in a fallback slot's output
+                    # (combined_out_lower only holds the primary's output).
+                    if (
+                        any(marker in combined_out_lower for marker in _AUTH_FAILURE_MARKERS)
+                        or saw_fallback_auth_failure
+                    ):
+                        raise ClaudeAuthExpiredError(
+                            result.returncode, attempt_cmd, result.stdout, result.stderr
+                        )
+                    logger.error(
+                        "Fallback slots returned empty responses after %d attempts",
+                        max_retries,
+                    )
+                    return ""
+                logger.error(
+                    "Claude subscriptions unavailable and gptme fallback produced no summary; "
+                    "raising"
+                )
+                _exc_cls = (
+                    ClaudeAuthExpiredError
+                    if (
+                        any(marker in combined_out_lower for marker in _AUTH_FAILURE_MARKERS)
+                        or saw_fallback_auth_failure
+                    )
+                    else ClaudeQuotaExhaustedError
+                )
+                raise _exc_cls(result.returncode, attempt_cmd, result.stdout, result.stderr)
+            stderr_preview = result.stderr.strip()[:500] if result.stderr else "(none)"
+            stdout_preview = result.stdout.strip()[:500] if result.stdout else "(none)"
+            logger.warning(
+                "claude -p exited %d (attempt %d/%d). stderr: %s; stdout: %s; debug_file: %s",
+                result.returncode,
+                attempt,
+                max_retries,
+                stderr_preview,
+                stdout_preview,
+                debug_file,
+            )
+            if attempt < max_retries or plain_retry_pending:
+                # Retry all non-zero codes without discrimination. This addresses transient
+                # CC service failures (rate limits, temporary unavailability). Permanent errors
+                # (e.g., command-not-found, auth failure) will exhaust the retry window and
+                # then raise, which is acceptable since they're rare in normal operation.
+                time.sleep(_RETRY_DELAY_S * attempt)  # linear backoff
+                if plain_retry_pending:
+                    plain_retry_pending = False
+                else:
+                    attempt += 1
+                continue
             raise subprocess.CalledProcessError(
-                result.returncode, ["claude", "-p"], result.stdout, result.stderr
+                result.returncode, attempt_cmd, result.stdout, result.stderr
             )
 
         output = result.stdout.strip()
@@ -82,7 +592,7 @@ def call_claude_code(prompt: str, timeout: int = 120, max_retries: int = _MAX_RE
 
         # Empty response — likely nesting detection or transient failure
         logger.warning(
-            "claude -p returned empty response (attempt %d/%d). " "stderr: %s",
+            "claude -p returned empty response (attempt %d/%d). stderr: %s",
             attempt,
             max_retries,
             result.stderr.strip()[:200] if result.stderr else "(none)",
@@ -90,6 +600,9 @@ def call_claude_code(prompt: str, timeout: int = 120, max_retries: int = _MAX_RE
 
         if attempt < max_retries:
             time.sleep(_RETRY_DELAY_S * attempt)  # linear backoff
+            attempt += 1
+        else:
+            break
 
     # All retries exhausted — return empty string (callers handle gracefully)
     logger.error(
@@ -126,15 +639,32 @@ def extract_json_from_response(response: str) -> dict[str, Any]:
     except json.JSONDecodeError:
         pass
 
-    # Try to find JSON object in the response
-    json_match = re.search(r"\{[\s\S]*\}", response)
-    if json_match:
+    # Try to find JSON object in the response using raw_decode to avoid
+    # the greedy-regex trap where <think>content with {braces}</think>
+    # followed by {"narrative": "..."} causes the regex to match too broadly.
+    # raw_decode finds all valid top-level JSON objects; prefer the last one
+    # with a recognised summary key (handles preamble-then-answer patterns).
+    decoder = json.JSONDecoder()
+    pos = 0
+    json_objects: list[dict[str, Any]] = []
+    while pos < len(response):
+        start = response.find("{", pos)
+        if start == -1:
+            break
         try:
-            result = json.loads(json_match.group(0))
-            if isinstance(result, dict):
-                return result
+            obj, end = decoder.raw_decode(response, start)
+            if isinstance(obj, dict):
+                json_objects.append(obj)
+            pos = end
         except json.JSONDecodeError:
-            pass
+            pos = start + 1
+    if json_objects:
+        _narrative_keys = ("narrative", "month_narrative")
+        candidate: dict[str, Any]
+        for candidate in reversed(json_objects):
+            if any(candidate.get(k) for k in _narrative_keys):
+                return candidate
+        return json_objects[-1]
 
     # Return empty dict if no JSON found
     return {}
@@ -160,10 +690,13 @@ def summarize_journal_with_cc(
     """
     context_section = ""
     if extra_context:
+        bounded_context = _bound_text(
+            extra_context, DAILY_CONTEXT_CHAR_BUDGET, "journal extra context"
+        )
         context_section = f"""
 The following real data is available for reference. DO NOT count or estimate metrics — those are provided separately.
 
-{extra_context}
+{bounded_context}
 """
 
     prompt = f"""Analyze this journal entry from {entry_date} and extract structured information.
@@ -206,7 +739,7 @@ Journal Entry:
 
 Return ONLY the JSON, no additional text."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
     if not response:
         logger.warning("CC returned empty for journal summary (%s), using defaults", entry_date)
     result = extract_json_from_response(response)
@@ -261,17 +794,25 @@ def summarize_daily_with_cc(
             "narrative": "",
         }
 
-    # Combine all entries for the day
-    combined_content = "\n\n---\n\n".join(
-        [f"### Entry: {filepath.name}\n\n{content}" for filepath, content in entries]
+    # Combine all entries for the day, bounded so a high-volume journal day
+    # cannot overflow the model's context window.
+    bounded_entries = _bound_entries(entries, DAILY_ENTRY_CHAR_BUDGET)
+    combined_content = _ENTRY_SEPARATOR.join(
+        [
+            _ENTRY_HEADER_TEMPLATE.format(name=filepath.name) + content
+            for filepath, content in bounded_entries
+        ]
     )
 
     context_section = ""
     if extra_context:
+        bounded_context = _bound_text(
+            extra_context, DAILY_CONTEXT_CHAR_BUDGET, "daily extra context"
+        )
         context_section = f"""
 The following real data is available for reference. DO NOT count or estimate metrics — those are provided separately.
 
-{extra_context}
+{bounded_context}
 """
 
     prompt = f"""Analyze these journal entries from {target_date} and create a unified daily summary.
@@ -307,6 +848,7 @@ Guidelines:
 - external_signals: News, model releases, ecosystem developments, research findings, podcast mentions
 - Reference PRs and issues using full owner/repo#NNN format (e.g. gptme/gptme#1265) so they can be hyperlinked
 - DO NOT include a "metrics" field — metrics are tracked separately from real data
+- The FIRST non-empty assistant message must be the final JSON object with a top-level "narrative" field. Do not emit any thinking preamble or reasoning text before the JSON — output the JSON object as the very first assistant message.
 
 Journal Entries ({len(entries)} total):
 ---
@@ -315,7 +857,7 @@ Journal Entries ({len(entries)} total):
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
     if not response:
         logger.warning("CC returned empty for daily summary (%s), using defaults", target_date)
     result = extract_json_from_response(response)
@@ -386,10 +928,13 @@ def summarize_weekly_with_cc(
 
     context_section = ""
     if extra_context:
+        bounded_context = _bound_text(
+            extra_context, DAILY_CONTEXT_CHAR_BUDGET, "weekly extra context"
+        )
         context_section = f"""
 The following real data is available for reference. DO NOT count or estimate metrics — those are provided separately.
 
-{extra_context}
+{bounded_context}
 """
 
     prompt = f"""Synthesize these daily summaries into a weekly summary for {week_id}.
@@ -419,7 +964,7 @@ Daily Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
     if not response:
         logger.warning("CC returned empty for weekly summary (%s), using defaults", week_id)
     result = extract_json_from_response(response)
@@ -490,7 +1035,7 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
     if not response:
         logger.warning(
             "CC returned empty for GitHub summary (%s/%s), using defaults", username, period
@@ -558,7 +1103,7 @@ Guidelines:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="narrative")
     if not response:
         logger.warning(
             "CC returned empty for human day summary (%s/%s), using defaults", username, day
@@ -625,10 +1170,13 @@ def summarize_monthly_with_cc(
 
     context_section = ""
     if extra_context:
+        bounded_context = _bound_text(
+            extra_context, DAILY_CONTEXT_CHAR_BUDGET, "monthly extra context"
+        )
         context_section = f"""
 The following real data is available for reference. DO NOT count or estimate metrics — those are provided separately.
 
-{extra_context}
+{bounded_context}
 """
 
     prompt = f"""Synthesize these weekly summaries into a monthly summary for {month}.
@@ -659,7 +1207,7 @@ Weekly Summaries:
 
 Return ONLY the JSON."""
 
-    response = call_claude_code(prompt, timeout=timeout)
+    response = call_claude_code(prompt, timeout=timeout, narrative_key="month_narrative")
     if not response:
         logger.warning("CC returned empty for monthly summary (%s), using defaults", month)
     result = extract_json_from_response(response)

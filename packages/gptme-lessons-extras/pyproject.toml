@@ -8,12 +8,17 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
+    "gptme-agent-utils",
     "PyYAML>=6.0",
     "click>=8.0",
     "python-frontmatter>=1.0.0",
     "rich>=13.0.0",
     "gptme>=0.1.0",
 ]
+
+[project.scripts]
+lesson-loo = "gptme_lessons_extras.loo:main"
+lesson-select = "gptme_lessons_extras.selector:main"
 
 [project.optional-dependencies]
 dev = [
@@ -27,3 +32,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/gptme_lessons_extras"]
+
+[tool.uv.sources]
+gptme-agent-utils = { workspace = true }

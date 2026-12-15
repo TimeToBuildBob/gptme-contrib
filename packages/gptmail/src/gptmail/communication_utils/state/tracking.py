@@ -6,6 +6,8 @@ messages, and completion status across platforms.
 """
 
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from enum import Enum
@@ -37,6 +39,7 @@ class MessageInfo:
     error: str | None = None
     reason: str | None = None
     reply_id: str | None = None
+    channel: str | None = None
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -55,6 +58,18 @@ class MessageInfo:
         data = {k: v for k, v in data.items() if k in known}
         data["state"] = MessageState(data["state"])
         return cls(**data)
+
+
+def _write_state(state_file: Path, data: dict) -> None:
+    """Write ``data`` atomically: a crash mid-write leaves the previous file intact."""
+    fd, tmp = tempfile.mkstemp(dir=state_file.parent, prefix=f".{state_file.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, state_file)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 class ConversationTracker:
@@ -155,15 +170,14 @@ class ConversationTracker:
             if metadata:
                 data["messages"][message_id].update(metadata)
 
-            # Save updated state
-            with open(state_file, "w") as f:
-                json.dump(data, f, indent=2)
+            _write_state(state_file, data)
 
     def track_message(
         self,
         conversation_id: str,
         message_id: str,
         in_reply_to: str | None = None,
+        channel: str | None = None,
     ) -> MessageInfo:
         """
         Start tracking a new message.
@@ -172,6 +186,9 @@ class ConversationTracker:
             conversation_id: Conversation identifier
             message_id: Message identifier
             in_reply_to: Optional parent message ID
+            channel: Optional transport channel (e.g. "email", "agent") so a
+                single tracker store can serve multiple transports and answer
+                cross-channel "what do I owe a reply to" queries.
 
         Returns:
             Created MessageInfo
@@ -193,13 +210,12 @@ class ConversationTracker:
                 in_reply_to=in_reply_to,
                 state=MessageState.PENDING,
                 created_at=datetime.now().isoformat(),
+                channel=channel,
             )
 
             data["messages"][message_id] = message_info.to_dict()
 
-            # Save state
-            with open(state_file, "w") as f:
-                json.dump(data, f, indent=2)
+            _write_state(state_file, data)
 
             return message_info
 

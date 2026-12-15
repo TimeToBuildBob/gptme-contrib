@@ -24,7 +24,10 @@ dependencies = [
     "gptme",
     "gptme-sessions",
     "click>=8.0",
-    "aw-client>=0.5.0",
+    "aw-client>=0.5.8",
+    "json-repair>=0.61.0",
+    "PyYAML>=6.0",
+    "aw-core>=0.5.13",
 ]
 
 [project.urls]
@@ -45,7 +48,6 @@ test = [
 
 [project.scripts]
 gptme-activity-summary = "gptme_activity_summary.cli:main"
-summarize = "gptme_activity_summary.cli:main"  # deprecated alias
 
 [build-system]
 requires = ["hatchling"]
@@ -59,7 +61,6 @@ line-length = 100
 target-version = "py310"
 
 [tool.mypy]
-python_version = "3.10"
 check_untyped_defs = true
 warn_return_any = true
 warn_unused_configs = true

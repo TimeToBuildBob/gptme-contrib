@@ -1,0 +1,811 @@
+#!/bin/bash
+# git-safe-push-master: Publish local trunk with off-tree reconciliation.
+#
+# Synchronizes the local trunk branch using an off-tree squash + serialized push.
+# After publication, clean upstream paths may be materialized to index/worktree;
+# locally changed paths are retained. The commit flock serializes cooperating Git
+# operations, NOT ordinary editors. Quiesce other filesystem writers when running:
+# the check followed by checkout is not atomic against uncoordinated file edits.
+#
+# Trunk/remote are derived, not hardcoded (a fork whose default branch is `main`
+# works with no changes):
+#   - remote: $GIT_SAFE_REMOTE, else `origin`
+#   - trunk:  $GIT_SAFE_TRUNK, else `$REMOTE/HEAD` (git symbolic-ref), else `master`
+# The name "push-master" is kept for back-compat; it publishes whatever the
+# derived trunk is.
+#
+# Usage: git-safe-push-master [-h|--help] [--dry-run]
+#        --dry-run fetches and previews without publishing or updating local trunk.
+#        GIT_SAFE_PUSH_LOCK_TIMEOUT=30 git-safe-push-master
+#        GIT_SAFE_PUSH_TIMEOUT=60 git-safe-push-master     # bound the push itself
+#        GIT_SAFE_FETCH_TIMEOUT=30 git-safe-push-master    # bound the fetch under the lock
+#        GIT_SAFE_TRUNK=main git-safe-push-master          # override derived trunk
+#        GIT_SAFE_REMOTE=upstream git-safe-push-master     # override remote
+#
+# Exit codes:
+#   0 = success (published local commits to the remote, or already in sync)
+#   1 = conflict (merge conflict, commits remain local)
+#   2 = error (lock timeout, fetch failed, or push rejected after 3 retries)
+#
+# Push retry: the squash-push step retries up to 3 times only when the remote
+# actually advances between our rejected push and a refetch. Local hook/auth/policy
+# failures are surfaced verbatim and stop immediately; they are not remote races.
+#
+# Push bound: the lock timeout only bounds waiting for flock. A push that loses its
+# TCP connection mid-transfer never returns — it sleeps on a peer that will never
+# answer while still holding fd 9 on .git/commit.lock, so every cooperating
+# git-safe-commit in the workspace blocks behind a single dead network call.
+# GIT_SAFE_PUSH_TIMEOUT (default 300s, 0 disables) therefore wraps `git push` in
+# `timeout --signal=TERM --kill-after=5`. Close fd 9 in the push child so even a
+# surviving hook/transport cannot retain the parent's flock.
+# Interactive pushes use --foreground to retain credential-prompt TTY access;
+# that mode bounds Git itself, not its descendants (which still cannot hold fd 9).
+# A timeout preserves local commits but leaves remote publication uncertain (an acknowledgement may
+# have been lost after the ref update); inspect the remote before retrying.
+#
+# Design: never publishes a merge commit (some repository rulesets prohibit them).
+# On divergence, local commits are replayed off-tree onto the remote trunk, one by
+# one like `git rebase`, keeping each message, trailer and author. When that cannot
+# reproduce the merged tree exactly (a pick conflicts, or a local auto-sync merge
+# carries content no single commit has), the fallback is one squash commit with the
+# remote trunk as its only parent: it preserves all file content and lists the
+# subjects and Git-Session-Ids, but collapses the commit window. The local trunk is
+# updated only AFTER a successful push, which prevents merge-commit accumulation
+# from failed pushes.
+
+set -uo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: git-safe-push-master [-h|--help] [--dry-run]
+
+Publish local trunk using the shared commit lock and off-tree reconciliation.
+  -h, --help  Show this help without running git or acquiring the lock.
+  --dry-run   Take the shared commit lock, fetch and preview; never publish,
+              create a commit, or update local trunk, index or working tree.
+              Fetch updates tracking refs; merge-tree may write git objects.
+
+Environment: GIT_SAFE_REMOTE (origin), GIT_SAFE_TRUNK (remote HEAD, else master),
+             GIT_SAFE_PUSH_LOCK_TIMEOUT (60 seconds),
+             GIT_SAFE_PUSH_TIMEOUT (300 seconds per push, then 5 seconds kill
+                                    grace; 0 disables the bound),
+             GIT_SAFE_FETCH_TIMEOUT (default: the push bound; the fetch also
+                                     runs while the commit lock is held).
+Exit codes: 0 success/clean preview, 1 conflict, 2 error/invalid argument.
+EOF
+}
+
+DRY_RUN=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) DRY_RUN=1 ;;
+        *) echo "error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+GIT_DIR="$(git rev-parse --git-dir 2>/dev/null)" || {
+    echo "error: not in a git repository" >&2
+    exit 2
+}
+
+# --- Derive remote + trunk (no hardcoded `master`/`origin`). ---
+REMOTE="${GIT_SAFE_REMOTE:-origin}"
+TRUNK="${GIT_SAFE_TRUNK:-}"
+if [ -z "$TRUNK" ]; then
+    # `git symbolic-ref refs/remotes/<remote>/HEAD` yields e.g. "origin/main".
+    TRUNK="$(git symbolic-ref --short "refs/remotes/$REMOTE/HEAD" 2>/dev/null | sed "s|^$REMOTE/||")"
+fi
+[ -n "$TRUNK" ] || TRUNK="master"
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" || true
+if [ "$CURRENT_BRANCH" != "$TRUNK" ]; then
+    echo "error: git-safe-push-master only works on the trunk branch '$TRUNK' (on: $CURRENT_BRANCH)" >&2
+    echo "       set GIT_SAFE_TRUNK to override the derived trunk if this is wrong" >&2
+    exit 2
+fi
+
+LOCKFILE="$GIT_DIR/commit.lock"
+LOCK_TIMEOUT=${GIT_SAFE_PUSH_LOCK_TIMEOUT:-60}
+case "$LOCK_TIMEOUT" in
+    *[!0-9]*) echo "error: GIT_SAFE_PUSH_LOCK_TIMEOUT must be a positive integer" >&2; exit 2 ;;
+    *) [ "$LOCK_TIMEOUT" -ge 1 ] || { echo "error: GIT_SAFE_PUSH_LOCK_TIMEOUT must be >= 1" >&2; exit 2; } ;;
+esac
+
+# Bound the push itself, not just the flock wait. Without this a push whose
+# connection dies mid-transfer runs forever while holding the commit lock.
+PUSH_TIMEOUT=${GIT_SAFE_PUSH_TIMEOUT:-300}
+case "$PUSH_TIMEOUT" in
+    *[!0-9]*) echo "error: GIT_SAFE_PUSH_TIMEOUT must be a non-negative integer (0 disables)" >&2; exit 2 ;;
+esac
+# The fetch that runs under the same lock needs the same bound: a fetch whose
+# connection dies holds fd 9 exactly as a dead push does. Separate knob (default:
+# the push bound) so a slow fetch can be tuned independently; 0 disables.
+FETCH_TIMEOUT=${GIT_SAFE_FETCH_TIMEOUT:-$PUSH_TIMEOUT}
+case "$FETCH_TIMEOUT" in
+    *[!0-9]*) echo "error: GIT_SAFE_FETCH_TIMEOUT must be a non-negative integer (0 disables)" >&2; exit 2 ;;
+esac
+TIMEOUT_BIN=""
+if [ "$PUSH_TIMEOUT" -gt 0 ] || [ "$FETCH_TIMEOUT" -gt 0 ]; then
+    TIMEOUT_BIN=$(command -v timeout || command -v gtimeout || true)
+    if [ -z "$TIMEOUT_BIN" ]; then
+        echo "warning: no 'timeout'/'gtimeout' binary on PATH; running git push/fetch unbounded" >&2
+    fi
+fi
+# GNU timeout otherwise puts Git in a background process group: reads from
+# /dev/tty (e.g. SSH key passphrases) then stop with SIGTTIN. Foreground mode
+# cannot time out descendants, but closing fd 9 still prevents lock leaks.
+# Standard streams may all be redirected while /dev/tty remains available.
+TIMEOUT_OPTIONS=(--signal=TERM --kill-after=5)
+if ( : </dev/tty ) 2>/dev/null; then
+    TIMEOUT_OPTIONS+=(--foreground)
+fi
+
+# Fetch under the lock, bounded. Returns 0 on success, 1 on an ordinary failure,
+# 3 when aborted by the bound. A fetch only writes objects and tracking refs, so
+# an aborted one leaves local trunk and the working tree unchanged. The parent
+# keeps the flock; the child must not inherit it.
+fetch_trunk() {
+    local rc=0
+    if [ -n "$TIMEOUT_BIN" ] && [ "$FETCH_TIMEOUT" -gt 0 ]; then
+        "$TIMEOUT_BIN" "${TIMEOUT_OPTIONS[@]}" "$FETCH_TIMEOUT" \
+            git fetch "$REMOTE" "$TRUNK" 9>&- >/dev/null 2>&1 || rc=$?
+    else
+        git fetch "$REMOTE" "$TRUNK" 9>&- >/dev/null 2>&1 || rc=$?
+    fi
+    [ "$rc" -eq 0 ] && return 0
+    if [ -n "$TIMEOUT_BIN" ] && [ "$FETCH_TIMEOUT" -gt 0 ] \
+        && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 143 ]; }; then
+        echo "error: git fetch $REMOTE $TRUNK made no progress within ${FETCH_TIMEOUT}s (plus up to 5s kill grace); aborted." >&2
+        echo "       Lock released; local $TRUNK and the working tree are unchanged." >&2
+        return 3
+    fi
+    return 1
+}
+
+# Bring the index and worktree from BEFORE's tree to AFTER's tree after a ref move.
+# Every local ref move that changes the tree must go through this: moving the ref
+# alone leaves the old tree in the index, whose staged diff is the inverse of the
+# upstream commits (and a later scoped commit then publishes that revert).
+materialize_local() {
+    local before="$1" after="$2"
+if ! python3 - "$before" "$after" <<'PY'
+import os
+import stat
+import subprocess
+import sys
+import time
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(["git", *args], **kwargs)
+
+
+def within(path, root):
+    return path == root or path.startswith(root + b"/")
+
+
+def tree(revision):
+    entries = {}
+    for record in git("ls-tree", "-rz", revision).split(b"\0"):
+        if record:
+            metadata, path = record.split(b"\t", 1)
+            mode, _, oid = metadata.split()
+            entries[path] = (mode, oid)
+    return entries
+
+
+def restore_root(after, root, can_restore):
+    """git restore one root, waiting out sibling index.lock holders.
+
+    A sibling `git status`/`git add` holds .git/index.lock for short windows. One
+    unretried attempt used to abort the whole materialization and leave every
+    upstream-added file staged-deleted (2026-11-24 15:23Z, 7 task files).
+    """
+    deadline = time.monotonic() + float(
+        os.environ.get("GIT_SAFE_PUSH_MATERIALIZE_BUDGET_SECONDS", "60"))
+    while True:
+        # A sibling may edit/stage this root while holding index.lock. Never
+        # reuse the preservation decision from before the failed attempt.
+        if not can_restore():
+            return False
+        proc = subprocess.run(
+            ["git", "restore", "--source", after, "--staged", "--worktree",
+             "--", b":(literal)" + root], capture_output=True)
+        if proc.returncode == 0:
+            return True
+        if b"index.lock" not in proc.stderr or time.monotonic() >= deadline:
+            raise subprocess.CalledProcessError(
+                proc.returncode, proc.args, proc.stdout, proc.stderr)
+        time.sleep(0.1)
+
+
+def record_marker(entries, before, after):
+    """Append root TAB before TAB after lines to the durable marker file."""
+    marker = os.path.join(os.fsdecode(git("rev-parse", "--git-common-dir")[:-1]),
+                          "gsc-unreconciled.tsv")
+    try:
+        with open(marker, "ab") as handle:
+            for root in entries:
+                handle.write(root + b"\t" + before.encode() + b"\t" + after.encode() + b"\n")
+    except OSError as error:
+        print(f"warning: could not record unreconciled paths: {error}", file=sys.stderr)
+
+
+def phantom_deletions(old, new):
+    """Paths the ref move added that are in neither the index nor the worktree.
+
+    That is the `D ` signature: HEAD has the file, the shared index and disk do
+    not, so ready-tasks says "Task not found" and a whole-index commit deletes it.
+    """
+    indexed = {record.split(b"\t", 1)[1] for record in
+               git("ls-files", "--stage", "-z").split(b"\0") if record}
+    return sorted(path for path in new if path not in old
+                  and path not in indexed and not os.path.lexists(path))
+
+
+def main():
+    os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")[:-1]))
+    before, after = sys.argv[1:]
+    old, new = tree(before), tree(after)
+
+    changed = set(filter(None, git(
+        "diff", "--no-renames", "--name-only", "-z", before, after
+    ).split(b"\0")))
+    roots = set()
+    for path in changed:
+        # A tracked leaf in either tree can replace a directory in the other.
+        ancestors = path.split(b"/")
+        root = path
+        for length in range(1, len(ancestors)):
+            ancestor = b"/".join(ancestors[:length])
+            if ancestor in old or ancestor in new:
+                root = ancestor
+                break
+        roots.add(root)
+    roots = {root for root in roots if not any(
+        other != root and within(root, other) for other in roots
+    )}
+
+    def disk_matches(path, expected):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return not expected
+        if not expected:
+            # Includes untracked/ignored files, dangling symlinks and directories.
+            return False
+        if path in expected:
+            mode, oid = expected[path]
+            if mode == b"120000" and stat.S_ISLNK(info.st_mode):
+                actual = git("hash-object", "--stdin", input=os.readlink(path)).strip()
+            elif mode in (b"100644", b"100755") and stat.S_ISREG(info.st_mode):
+                executable = bool(info.st_mode & 0o111)
+                if executable != (mode == b"100755"):
+                    return False
+                # Raw bytes only: clean filters/line-ending normalization can
+                # hide a session edit, and running filters can have side effects.
+                actual = git("hash-object", "--no-filters", "--", path).strip()
+            else:
+                # Never traverse symlinks, submodules or special files.
+                return False
+            return actual == oid
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        children = {entry.split(b"/", 1)[0] for entry in (
+            name[len(path) + 1:] for name in expected if within(name, path)
+        )}
+        if set(os.listdir(path)) != children:
+            return False
+        return all(disk_matches(path + b"/" + child, expected) for child in children)
+
+    materialized = skipped = failed = 0
+    unreconciled = []
+    for root in sorted(roots):
+        expected = {path: entry for path, entry in old.items() if within(path, root)}
+        expected_index = {path: [(mode, oid, b"0")]
+                          for path, (mode, oid) in expected.items()}
+        unsupported = any(mode not in (b"100644", b"100755", b"120000")
+                          for entries in (old, new) for path, (mode, _) in entries.items()
+                          if within(path, root))
+        def can_restore():
+            index = {}
+            for record in git("ls-files", "--stage", "-z").split(b"\0"):
+                if record:
+                    metadata, path = record.split(b"\t", 1)
+                    mode, oid, stage = metadata.split()
+                    index.setdefault(path, []).append((mode, oid, stage))
+            flagged = {record[2:] for record in
+                       git("ls-files", "-v", "-z").split(b"\0")
+                       if record and record[:1] != b"H"}
+            actual_index = {path: entries for path, entries in index.items()
+                            if within(path, root)}
+            # An untracked symlink/file in an ancestor must not redirect checkout.
+            parts = root.split(b"/")
+            ancestors_clean = True
+            for length in range(1, len(parts)):
+                ancestor = b"/".join(parts[:length])
+                if (ancestor in index or ancestor in flagged
+                        or (os.path.lexists(ancestor)
+                            and not stat.S_ISDIR(os.lstat(ancestor).st_mode))):
+                    ancestors_clean = False
+                    break
+            return not (unsupported or actual_index != expected_index
+                        or any(within(path, root) for path in flagged)
+                        or not ancestors_clean or not disk_matches(root, expected))
+
+        try:
+            # Literal root includes all leaves of a type transition. Unlike
+            # checkout, restore also handles paths deleted from the source tree.
+            if restore_root(after, root, can_restore):
+                materialized += 1
+            else:
+                skipped += 1
+                unreconciled.append(root)
+        except (OSError, subprocess.CalledProcessError) as error:
+            failed += 1
+            detail = (getattr(error, "stderr", b"") or b"").decode(errors="replace").strip()
+            print(f"warning: materialization failed/potentially partial for "
+                  f"{os.fsdecode(root)!r}: {error} {detail}; stopping further restores",
+                  file=sys.stderr)
+            # Stderr dies with the calling session; leave a durable record of the
+            # failed root and every root left unattempted.
+            record_marker([root] + [r for r in sorted(roots) if r > root], before, after)
+            break
+    unattempted = len(roots) - materialized - skipped - failed
+    if unreconciled:
+        # A skipped path keeps the pre-update base on disk. Leave a marker the
+        # editing session's next commit can read: committing that file would
+        # publish a revert of what upstream just landed (the journal line alone
+        # never reaches that session). Format: root TAB before TAB after.
+        record_marker(unreconciled, before, after)
+    phantoms = phantom_deletions(old, new)
+    if phantoms:
+        print(f"ERROR: {len(phantoms)} file(s) published to HEAD are missing from both the "
+              f"index and the worktree (staged-deletion state: dispatch reports "
+              f"'Task not found' and a whole-index commit would delete them):",
+              file=sys.stderr)
+        for path in phantoms[:20]:
+            print(f"  {os.fsdecode(path)}", file=sys.stderr)
+        print("  Repair: git restore --source=HEAD --staged --worktree -- <path>",
+              file=sys.stderr)
+        record_marker(phantoms, before, after)
+        failed += 1
+    print(f"  Local materialization: {materialized} clean group(s) updated, "
+          f"{skipped} locally changed/unsupported skipped, {failed} failed, "
+          f"{unattempted} unattempted")
+    if skipped or failed:
+        print("warning: publication succeeded; skipped/failed local paths remain unreconciled. "
+              "Inspect disk/index before any path-scoped recovery; never reset the shared worktree.",
+              file=sys.stderr)
+    return bool(failed)
+
+
+try:
+    sys.exit(main())
+except (OSError, subprocess.CalledProcessError) as error:
+    print(f"warning: local materialization could not complete: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    echo "warning: ref moved but local materialization was incomplete; inspect disk/index separately." >&2
+fi
+}
+
+# Cleanup trap: release the lock
+trap 'exec 9>&-' EXIT
+
+# Acquire the shared commit lock (same flock as git-safe-commit)
+command -v flock >/dev/null 2>&1 || { echo "git-safe-push-master: flock not found (macOS: brew install flock; Linux: util-linux)" >&2; exit 2; }
+exec 9>"$LOCKFILE"
+if ! flock --timeout "$LOCK_TIMEOUT" 9; then
+    echo "error: timed out waiting for commit lock (${LOCK_TIMEOUT}s)" >&2
+    exit 2
+fi
+
+fetch_rc=0
+fetch_trunk || fetch_rc=$?
+if [ "$fetch_rc" -eq 3 ]; then
+    exit 2
+elif [ "$fetch_rc" -ne 0 ]; then
+    echo "error: git fetch $REMOTE $TRUNK failed" >&2
+    exit 2
+fi
+
+LOCAL_SHA=$(git rev-parse HEAD 2>/dev/null) || { echo "error: could not resolve HEAD" >&2; exit 2; }
+REMOTE_SHA=$(git rev-parse "$REMOTE/$TRUNK" 2>/dev/null) || { echo "error: could not resolve $REMOTE/$TRUNK" >&2; exit 2; }
+
+if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
+    echo "✓ Already in sync with $REMOTE/$TRUNK"
+    exit 0
+fi
+
+# Get count of local non-merge commits to report
+LOCAL_COMMIT_COUNT=$(git log --no-show-signature --no-merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
+
+if [ "$LOCAL_COMMIT_COUNT" -eq 0 ]; then
+    if git merge-base --is-ancestor "$LOCAL_SHA" "$REMOTE_SHA" 2>/dev/null; then
+        # Strictly behind: nothing to publish. Moving the ref here would leave the
+        # old tree in the index and revert upstream commits; git-safe-pull
+        # fast-forwards the ref, index and worktree together.
+        echo "✓ Nothing to publish: local $TRUNK is behind $REMOTE/$TRUNK; run git-safe-pull to fast-forward"
+        exit 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "Dry-run: would reset local trunk to $REMOTE/$TRUNK (no unpublished non-merge commits); no changes made"
+        exit 0
+    fi
+    # Only merge commits locally — accumulated from previous failed pushes; discard them
+    if git update-ref -m "git-safe-push-master: discard local-only merge commits" \
+        "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+        echo "✓ Discarded local-only merge commits; reset to $REMOTE/$TRUNK"
+        materialize_local "$LOCAL_SHA" "$REMOTE_SHA"
+    else
+        echo "warning: could not update local $TRUNK (concurrent commit?)" >&2
+    fi
+    exit 0
+fi
+
+# Off-tree merge with commit-graphs disabled. With git 2.43 and commit-graphs
+# enabled, merge-ort can fail to parse submodule commits ("Could not read
+# <sha>"; a freshly written submodule graph does not help), so two
+# ancestor-related pin bumps conflict with "commits don't follow merge-base"
+# and every local commit stays unpublished.
+# Append at GIT_CONFIG_COUNT rather than replacing KEY_0: callers (CI runners,
+# containers) inject safe.directory / protocol.* this way, and overwriting
+# entry 0 drops them for merge-tree only. env overlays the new index and
+# keeps argv starting with merge-tree for spies. 10# so a leading-zero count
+# (01) names KEY_1, not KEY_01 — git reads KEY_<decimal>. Git also accepts
+# COUNT=+0, -0, -00, and a leading-space 0; bash 10# does not. Strip
+# leading whitespace and +, and map -0+ to 0, before the conversion.
+# GIT_CONFIG_PARAMETERS outranks COUNT, so append 'core.commitGraph=false'
+# last; a caller-set 'core.commitGraph=true' still loses.
+merge_tree() {
+    local raw="${GIT_CONFIG_COUNT:-0}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw#+}"
+    [[ "$raw" =~ ^-0+$ ]] && raw=0
+    local i=$((10#${raw:-0}))
+    local params="${GIT_CONFIG_PARAMETERS-}"
+    params="${params:+$params }'core.commitGraph=false'"
+    env \
+        "GIT_CONFIG_COUNT=$((i + 1))" \
+        "GIT_CONFIG_KEY_${i}=core.commitGraph" \
+        "GIT_CONFIG_VALUE_${i}=false" \
+        "GIT_CONFIG_PARAMETERS=$params" \
+        git merge-tree "$@"
+}
+
+# Returns 0 on success, 1 on an ordinary push failure, 3 when the push was
+# aborted by the timeout bound (publication uncertain, do not retry blindly).
+push_with_output() {
+    local output_file="$1" trace_file="$2"
+    shift 2
+    local rc=0
+    if [ -n "$TIMEOUT_BIN" ] && [ "$PUSH_TIMEOUT" -gt 0 ]; then
+        # The parent retains the flock throughout the push. Children must not
+        # inherit it: a detached or TERM-resistant hook may outlive Git/timeout.
+        GIT_TRACE2_EVENT="$trace_file" "$TIMEOUT_BIN" "${TIMEOUT_OPTIONS[@]}" "$PUSH_TIMEOUT" \
+            git push "$@" 9>&- >"$output_file" 2>&1 || rc=$?
+    else
+        GIT_TRACE2_EVENT="$trace_file" git push "$@" 9>&- >"$output_file" 2>&1 || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        cat "$output_file"
+        return 0
+    fi
+    if [ -n "$TIMEOUT_BIN" ] && [ "$PUSH_TIMEOUT" -gt 0 ] && { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ] || [ "$rc" -eq 143 ]; }; then
+        cat "$output_file" >&2
+        echo "error: git push exceeded ${PUSH_TIMEOUT}s (plus up to 5s kill grace); aborted." >&2
+        echo "       Remote publication status is unknown: the update may have completed" >&2
+        echo "       before its acknowledgement was lost. Local commits are preserved." >&2
+        echo "       Inspect $REMOTE/$TRUNK before retrying; no automatic retry was attempted." >&2
+        return 3
+    fi
+    return 1
+}
+
+push_rejected_by_local_hook() {
+    local trace_file="$1"
+    python3 - "$trace_file" <<'PY'
+import json
+import sys
+
+started_hooks: set[int] = set()
+with open(sys.argv[1], encoding="utf-8") as trace:
+    for line in trace:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") == "child_start" and event.get("child_class") == "hook":
+            started_hooks.add(event.get("child_id"))
+        elif (
+            event.get("event") == "child_exit"
+            and event.get("child_id") in started_hooks
+            and event.get("code", 0) != 0
+        ):
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+push_failure_or_retry_race() {
+    local output_file="$1" trace_file="$2" attempt="$3" previous_remote="$4" refreshed_remote
+
+    if push_rejected_by_local_hook "$trace_file"; then
+        cat "$output_file" >&2
+        echo "error: local pre-push hook rejected the push; not retrying." >&2
+        return 2
+    fi
+    local fetch_rc=0
+    fetch_trunk || fetch_rc=$?
+    if [ "$fetch_rc" -ne 0 ]; then
+        cat "$output_file" >&2
+        [ "$fetch_rc" -eq 3 ] || echo "error: git fetch $REMOTE $TRUNK failed after rejected push" >&2
+        return 2
+    fi
+    refreshed_remote=$(git rev-parse "$REMOTE/$TRUNK" 2>/dev/null) || {
+        cat "$output_file" >&2
+        echo "error: could not resolve $REMOTE/$TRUNK after rejected push" >&2
+        return 2
+    }
+    if [ "$refreshed_remote" = "$previous_remote" ]; then
+        cat "$output_file" >&2
+        echo "error: local pre-push hook, authentication, or remote policy rejected the push; $REMOTE/$TRUNK did not advance" >&2
+        echo "       Not retrying: this was not a remote race." >&2
+        return 2
+    fi
+    echo "  Push attempt $attempt rejected because the remote raced ahead, recomputing..." >&2
+    REMOTE_SHA="$refreshed_remote"
+    return 0
+}
+
+# After a lost race the refreshed remote may already contain every local commit (a
+# sibling pushed them). Publishing then would add an empty "squash 0" commit.
+exit_if_already_published() {
+    local remaining
+    if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
+        echo "✓ Already in sync with $REMOTE/$TRUNK (after retry)"
+        exit 0
+    fi
+    remaining=$(git rev-list --count --no-merges "$REMOTE_SHA".."$LOCAL_SHA") || {
+        echo "error: could not compare local $TRUNK with $REMOTE/$TRUNK" >&2
+        exit 2
+    }
+    [ "$remaining" -eq 0 ] || return 0
+    if git update-ref -m "git-safe-push-master: commits already published by sibling" \
+        "refs/heads/$TRUNK" "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+        materialize_local "$LOCAL_SHA" "$REMOTE_SHA"
+    fi
+    echo "✓ Commits already published by sibling session (after retry)"
+    exit 0
+}
+
+# Fast path: if local has no merge commits and is a simple descendant, try direct push.
+# Keep failure output until a refetch proves whether this was a real race.
+LOCAL_MERGE_COUNT=$(git log --no-show-signature --merges --format="%H" "$REMOTE_SHA".."$LOCAL_SHA" | wc -l)
+if [ "$LOCAL_MERGE_COUNT" -eq 0 ] && git merge-base --is-ancestor "$REMOTE_SHA" "$LOCAL_SHA" 2>/dev/null; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        MERGE_TREE=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+            echo "error: merge preview failed: $MERGE_TREE" >&2
+            exit 2
+        }
+        echo "Dry-run: fast-forward $LOCAL_COMMIT_COUNT commit(s) to $REMOTE/$TRUNK (tree $MERGE_TREE); no changes made"
+        exit 0
+    fi
+    PUSH_OUTPUT=$(mktemp)
+    PUSH_TRACE=$(mktemp)
+    push_with_output "$PUSH_OUTPUT" "$PUSH_TRACE" "$REMOTE" "$TRUNK"
+    push_rc=$?
+    if [ "$push_rc" -eq 0 ]; then
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        echo "✓ Fast-forward pushed $LOCAL_COMMIT_COUNT commit(s) to $REMOTE/$TRUNK"
+        exit 0
+    fi
+    if [ "$push_rc" -eq 3 ]; then
+        # Timeout: publication is uncertain. Do not retry via the squash path.
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        exit 2
+    fi
+    push_failure_or_retry_race "$PUSH_OUTPUT" "$PUSH_TRACE" 1 "$REMOTE_SHA"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        exit "$status"
+    fi
+    rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+    exit_if_already_published
+    echo "  (remote advanced during direct push; falling back to squash path)" >&2
+fi
+
+echo "  Publishing $LOCAL_COMMIT_COUNT local commit(s) onto $REMOTE/$TRUNK (replay, else squash)..." >&2
+
+# Compute the merged tree off-tree (no working directory mutation)
+MERGE_OUTPUT=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+    # Parse conflict info
+    CONFLICTS=$(echo "$MERGE_OUTPUT" | grep "^CONFLICT " | sed 's/^CONFLICT /  /')
+    echo "error: merge conflict detected" >&2
+    if [ -n "$CONFLICTS" ]; then
+        echo "Conflicting paths:" >&2
+        echo "$CONFLICTS" >&2
+    fi
+    echo "" >&2
+    echo "Resolution: Commits remain local. Resolve conflict and retry." >&2
+    exit 1
+}
+
+MERGE_TREE="$MERGE_OUTPUT"
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "Dry-run: replay or squash $LOCAL_COMMIT_COUNT commit(s) onto $REMOTE/$TRUNK (tree $MERGE_TREE); no changes made"
+    exit 0
+fi
+
+# Rebuild from the current source range on every attempt: a competing push may
+# publish some local commits, changing both the summary and the session set.
+build_commit_message() {
+    local subjects session_ids
+    LOCAL_COMMIT_COUNT=$(git rev-list --count --no-merges "$REMOTE_SHA".."$LOCAL_SHA") || return 1
+    subjects=$(git log --no-show-signature --topo-order --reverse --no-merges --format="  %s" "$REMOTE_SHA".."$LOCAL_SHA") || return 1
+    # Git parses only the actual trailer block, excluding body examples. Include
+    # plural provenance from earlier squashes and deduplicate in source order.
+    session_ids=$(git log --no-show-signature --topo-order --reverse \
+        --format='%(trailers:key=Git-Session-Id,key=Git-Session-Ids,valueonly,unfold)' \
+        "$REMOTE_SHA".."$LOCAL_SHA" | awk '
+        BEGIN { FS = "[,[:space:]]+" }
+        { for (i = 1; i <= NF; i++) {
+            if ($i != "" && !seen[$i]++) {
+                printf "%s%s", separator, $i
+                separator = ", "
+            }
+        } }
+    ') || return 1
+    COMMIT_MSG="sync: squash $LOCAL_COMMIT_COUNT local commit(s) to $REMOTE/$TRUNK
+
+Squashed due to accumulated auto-sync merge commits blocking linear push.
+Local commits are preserved in git reflog.
+
+$(echo "$subjects" | head -10)"
+    if [ "$LOCAL_COMMIT_COUNT" -gt 10 ]; then
+        COMMIT_MSG="$COMMIT_MSG
+  ... and $((LOCAL_COMMIT_COUNT - 10)) more"
+    fi
+    if [ -n "$session_ids" ]; then
+        COMMIT_MSG="$COMMIT_MSG
+
+Git-Session-Ids: $session_ids"
+    fi
+}
+
+# Off-tree rebase: cherry-pick each local non-merge commit (topological order) onto
+# the previous result with merge-tree, keeping its message, trailers and author.
+# Like `git rebase`, a local commit already upstream as a patch-equivalent copy is
+# skipped, and a pick that *becomes* empty (its change is already upstream) is
+# dropped, while a commit that was empty to begin with is kept. Returns 1 (use the
+# squash) on a conflict, an unusable identity, or when the result's tree differs
+# from the merged tree: auto-sync merge commits can carry
+# content no single commit has, and that must not be attributed to one of them.
+replay_local_commits() {
+    local head="$REMOTE_SHA" commit tree meta name email date msg
+    # --cherry-pick --right-only omits a local commit whose patch-id matches a commit
+    # only the remote has (like `git rebase`): an earlier push that succeeded but did
+    # not update the local ref left replayed copies upstream, and the per-pick empty
+    # check below cannot see a change that was also reverted there. The final tree
+    # check still guards against dropping a commit whose effect is not upstream.
+    for commit in $(git rev-list --topo-order --reverse --no-merges --cherry-pick --right-only "$REMOTE_SHA"..."$LOCAL_SHA"); do
+        tree=$(merge_tree --write-tree --merge-base="$commit^" "$head" "$commit" 2>/dev/null) || return 1
+        if [ "$tree" = "$(git rev-parse "$head^{tree}")" ] &&
+            [ "$(git rev-parse "$commit^{tree}")" != "$(git rev-parse "$commit^^{tree}")" ]; then
+            continue
+        fi
+        meta=$(git log --no-show-signature -1 --format='%an%x00%ae%x00%aI' "$commit" | tr '\0' '\n') || return 1
+        name=$(sed -n 1p <<<"$meta")
+        email=$(sed -n 2p <<<"$meta")
+        date=$(sed -n 3p <<<"$meta")
+        # An empty message is valid; </dev/null below stops commit-tree from then
+        # reading one from (or blocking on) the caller's stdin under commit.lock.
+        msg=$(git log --no-show-signature -1 --format=%B "$commit") || return 1
+        head=$(
+            GIT_AUTHOR_NAME="$name" GIT_AUTHOR_EMAIL="$email" GIT_AUTHOR_DATE="$date" \
+                git commit-tree -p "$head" -m "$msg" "$tree" 2>/dev/null </dev/null
+        ) || return 1
+    done
+    # An empty replay is success when upstream already has the merged tree.
+    # Keep REMOTE_SHA rather than manufacturing an empty squash publication.
+    [ "$(git rev-parse "$head^{tree}")" = "$MERGE_TREE" ] || return 1
+    SQUASH_COMMIT="$head"
+}
+
+# Create the publish commit(s) on top of REMOTE_SHA (never a merge commit) and set
+# SQUASH_COMMIT and PUBLISH_MODE: replay when it reproduces the merged tree exactly,
+# squash otherwise.
+create_publish_commit() {
+    if replay_local_commits; then
+        PUBLISH_MODE=replay
+        return 0
+    fi
+    PUBLISH_MODE=squash
+    SQUASH_COMMIT=$(git commit-tree -p "$REMOTE_SHA" -m "$COMMIT_MSG" "$MERGE_TREE" 2>/dev/null </dev/null)
+}
+
+build_commit_message || {
+    echo "error: failed to collect squash commit metadata" >&2
+    exit 2
+}
+
+create_publish_commit || {
+    echo "error: failed to create squash commit" >&2
+    exit 2
+}
+
+# Push WITHOUT updating the local trunk first (push-then-update, not update-then-push)
+# Retry loop: if the remote races ahead between our fetch and push, refetch + recompute and retry.
+# On a hot day with many concurrent sessions, non-fast-forward rejections are transient races
+# (not real errors) and should be retried, not reported as exit 2.
+MAX_PUSH_RETRIES=3
+PUSH_ATTEMPT=0
+while [ "$PUSH_ATTEMPT" -lt "$MAX_PUSH_RETRIES" ]; do
+    PUSH_ATTEMPT=$((PUSH_ATTEMPT + 1))
+    PUSH_OUTPUT=$(mktemp)
+    PUSH_TRACE=$(mktemp)
+    push_with_output "$PUSH_OUTPUT" "$PUSH_TRACE" "$REMOTE" "${SQUASH_COMMIT}:refs/heads/$TRUNK"
+    push_rc=$?
+    if [ "$push_rc" -eq 0 ]; then
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        break  # success — fall through to update-ref below
+    fi
+    if [ "$push_rc" -eq 3 ]; then
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        exit 2
+    fi
+    push_failure_or_retry_race "$PUSH_OUTPUT" "$PUSH_TRACE" "$PUSH_ATTEMPT" "$REMOTE_SHA"
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+        exit "$status"
+    fi
+    rm -f "$PUSH_OUTPUT" "$PUSH_TRACE"
+    if [ "$PUSH_ATTEMPT" -ge "$MAX_PUSH_RETRIES" ]; then
+        echo "error: $REMOTE/$TRUNK advanced during all $MAX_PUSH_RETRIES push attempts" >&2
+        echo "       Local $TRUNK NOT modified. Retry git-safe-push-master." >&2
+        exit 2
+    fi
+    sleep "${GIT_SAFE_PUSH_RETRY_SLEEP:-$((PUSH_ATTEMPT * 2))}"
+    exit_if_already_published
+    MERGE_TREE=$(merge_tree --write-tree "$REMOTE_SHA" "$LOCAL_SHA" 2>&1) || {
+        echo "error: merge conflict on retry $PUSH_ATTEMPT" >&2
+        exit 1
+    }
+    build_commit_message || {
+        echo "error: failed to collect squash commit metadata on retry $PUSH_ATTEMPT" >&2
+        exit 2
+    }
+    create_publish_commit || {
+        echo "error: failed to create squash commit on retry $PUSH_ATTEMPT" >&2
+        exit 2
+    }
+done
+
+# Push succeeded: update the local trunk to the squash commit (removes accumulated merge commits)
+if ! git update-ref -m "git-safe-push-master: publish $PUBLISH_MODE" \
+    "refs/heads/$TRUNK" "$SQUASH_COMMIT" "$LOCAL_SHA" 2>/dev/null; then
+    echo "warning: pushed OK but failed to update local $TRUNK (concurrent commit?)" >&2
+    echo "         Preserve local disk/index state; inspect refs and retry after the concurrent writer finishes." >&2
+    exit 0
+fi
+
+# Publication already succeeded. Materialization is a separate, best-effort step:
+# compare complete index entries and actual filesystem types, not only blob IDs.
+# File/directory transitions are checked as a unit so a clean sibling cannot cause
+# checkout to remove a dirty descendant. NUL-delimited Git output preserves names.
+materialize_local "$LOCAL_SHA" "$SQUASH_COMMIT"
+
+MERGE_SKIPPED=$((LOCAL_MERGE_COUNT + 0))
+echo "✓ Published $(git rev-parse --short "$SQUASH_COMMIT" 2>/dev/null) to $REMOTE/$TRUNK"
+case "$PUBLISH_MODE" in
+    replay) echo "  Rebased $(git rev-list --count "$REMOTE_SHA".."$SQUASH_COMMIT") commit(s), messages and authors kept$([ "$MERGE_SKIPPED" -gt 0 ] && echo " (skipped $MERGE_SKIPPED local merge commit(s))" || true)" ;;
+    *) echo "  Squashed $LOCAL_COMMIT_COUNT commit(s)$([ "$MERGE_SKIPPED" -gt 0 ] && echo " (skipped $MERGE_SKIPPED local merge commit(s))" || true)" ;;
+esac
+
+exit 0

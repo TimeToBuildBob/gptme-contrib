@@ -9,8 +9,8 @@ from gptme.hooks import HookType, register_hook
 from gptme.message import Message
 
 if TYPE_CHECKING:
-    from gptme.logmanager import Log, LogManager
-    from gptme.tools.base import ToolUse
+    from gptme.hooks.types import ToolExecutePreData
+    from gptme.logmanager import LogManager
 
 logger = logging.getLogger(__name__)
 
@@ -44,31 +44,30 @@ def session_start_hook(
 
 
 def tool_pre_execute_hook(
-    log: "Log",
-    workspace: Path | None,
-    tool_use: "ToolUse",
+    data: "ToolExecutePreData",
 ) -> Generator[Message, None, None]:
     """Hook that runs before any tool executes.
 
     Demonstrates:
-    - TOOL_PRE_EXECUTE hook type
-    - Accessing tool information
-    - Validating or logging tool usage
+    - TOOL_EXECUTE_PRE hook type (called with a single ToolExecutePreData)
+    - Accessing tool information via data.tool_use
+    - Validating, logging or denying tool usage
 
     Args:
-        log: The conversation log
-        workspace: Optional workspace directory path
-        tool_use: The tool about to be executed
+        data: Carries .log, .workspace and .tool_use; call data.deny(reason)
+            to prevent the tool from running.
     """
+    tool_use = data.tool_use
+    if tool_use is None:
+        return
     logger.info(f"Example hooks plugin: Tool about to execute - {tool_use.tool}")
 
     # Example: Log tool usage
     yield Message("system", f"🔧 About to execute tool: {tool_use.tool}")
 
     # Example: You could add validation here
-    # if tool_use.tool == "shell" and "rm -rf" in tool_use.content:
-    #     yield Message("system", "❌ Dangerous command blocked!")
-    #     yield StopPropagation()  # Prevent tool execution
+    # if tool_use.tool == "shell" and "rm -rf" in (tool_use.content or ""):
+    #     data.deny("Dangerous command blocked!")  # prevents tool execution
 
 
 def message_post_process_hook(
@@ -77,7 +76,7 @@ def message_post_process_hook(
     """Hook that runs after processing a message.
 
     Demonstrates:
-    - MESSAGE_POST_PROCESS hook type
+    - TURN_POST hook type
     - Accessing conversation state via LogManager
     - Reacting to processed messages
 
@@ -123,18 +122,18 @@ def register() -> None:
         priority=100,
     )
 
-    # Register tool pre-execute hook (default priority 0)
+    # Register tool execute pre hook (default priority 0)
     register_hook(
         name="example_hooks.tool_pre_execute",
-        hook_type=HookType.TOOL_PRE_EXECUTE,
+        hook_type=HookType.TOOL_EXECUTE_PRE,
         func=tool_pre_execute_hook,
         priority=0,
     )
 
-    # Register message post-process hook (priority -100 - runs late)
+    # Register turn post hook (priority -100 - runs late)
     register_hook(
         name="example_hooks.message_post_process",
-        hook_type=HookType.MESSAGE_POST_PROCESS,
+        hook_type=HookType.TURN_POST,
         func=message_post_process_hook,
         priority=-100,
     )

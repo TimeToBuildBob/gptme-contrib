@@ -14,7 +14,10 @@ import sys
 import tempfile
 import time
 from datetime import timezone
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
+
+import importlib.metadata
 
 import click
 
@@ -22,12 +25,24 @@ from gptmail.communication_utils.state.tracking import MessageState
 from gptmail.lib import AgentEmail
 
 
-def get_workspace_dir() -> Path:
-    """Get the agent workspace directory using `git rev-parse --show-toplevel`."""
+def _version_string() -> str:
+    try:
+        return importlib.metadata.version("gptmail")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.0.0+dev"
+
+
+def get_workspace_dir(*, quiet: bool = False) -> Path:
+    """Get the agent workspace directory using `git rev-parse --show-toplevel`.
+
+    ``quiet`` discards git's stderr, for best-effort probes whose failure is
+    expected and handled by the caller.
+    """
     return Path(
         subprocess.check_output(
             ["git", "rev-parse", "--show-toplevel"],
             text=True,
+            stderr=subprocess.DEVNULL if quiet else None,
         ).strip()
     )
 
@@ -42,19 +57,90 @@ def load_env_file(workspace_dir: Path) -> None:
         return
 
     for line in env_path.read_text().splitlines():
-        line = line.strip()
-        # Skip empty lines and comments
-        if not line or line.startswith("#"):
-            continue
-        # Parse KEY=VALUE
-        if "=" in line:
-            key, value = line.split("=", 1)
+        parsed = _parse_env_line(line)
+        if parsed is not None:
+            key, value = parsed
             # Only set if not already in environment (don't override)
-            os.environ.setdefault(key.strip(), value.strip())
+            os.environ.setdefault(key, value)
 
 
-# Load .env file at module initialization
-load_env_file(get_workspace_dir())
+def _display_sender_address(sender: str) -> str:
+    """Return the real addr-spec of a ``From`` header for display.
+
+    Taking the text after the first ``<`` shows a forged display name such as
+    ``"boss <boss@corp>" <attacker@evil>`` as ``boss@corp``; ``parseaddr`` returns
+    the actual address.
+    """
+    _, addr = parseaddr(sender)
+    return addr or sender
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    """Parse one single-line ``.env`` assignment (no variable interpolation).
+
+    Strips an ``export`` prefix, matching surrounding quotes and unquoted inline
+    ``# comments``. Keeping them would put ``"secret"`` in ``os.environ``, so the
+    outbound secret scan (which matches environment literals) would search for
+    the quoted string and let the bare secret through.
+    """
+    line = line.strip()
+    # Skip empty lines and comments
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    key, value = line.split("=", 1)
+    key = key.strip()
+    if key.startswith("export ") or key.startswith("export\t"):
+        key = key[len("export") :].strip()
+    if not key:
+        return None
+    value = value.strip()
+    if value[:1] in ("'", '"'):
+        quote = value[0]
+        escapes = {"\\": "\\", "'": "'"}
+        if quote == '"':
+            escapes.update(
+                {
+                    '"': '"',
+                    "a": "\a",
+                    "b": "\b",
+                    "f": "\f",
+                    "n": "\n",
+                    "r": "\r",
+                    "t": "\t",
+                    "v": "\v",
+                }
+            )
+        parsed: list[str] = []
+        i = 1
+        while i < len(value):
+            char = value[i]
+            if char == quote:
+                return key, "".join(parsed)
+            if char == "\\" and i + 1 < len(value) and value[i + 1] in escapes:
+                parsed.append(escapes[value[i + 1]])
+                i += 2
+            else:
+                parsed.append(char)
+                i += 1
+        # Unterminated quote: keep the raw value rather than guess.
+        return key, value
+    # Unquoted: an inline comment starts at whitespace followed by '#'.
+    for i, ch in enumerate(value):
+        if ch == "#" and i > 0 and value[i - 1] in " \t":
+            value = value[:i].rstrip()
+            break
+    return key, value
+
+
+# Load .env file at module initialization. Best-effort: a non-git cwd (pip
+# wheel, bare container, missing git binary) must not make `import gptmail.cli`
+# — and therefore every subcommand — die at import time. Quiet, so a forced-command
+# receiver whose login home is not a checkout does not print git's "fatal: not a git
+# repository" to the sender.
+try:
+    load_env_file(get_workspace_dir(quiet=True))
+except (subprocess.CalledProcessError, OSError):
+    pass
 
 
 def get_editor() -> str:
@@ -70,10 +156,92 @@ def edit_content() -> str:
         return Path(tf.name).read_text()
 
 
+def _value_errors_as_cli_errors(func, *args, **kwargs):
+    """Report a library operation's validation errors without a traceback."""
+    try:
+        return func(*args, **kwargs)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @click.group()
+@click.version_option(version=_version_string(), prog_name="gptmail")
 def cli() -> None:
     """Email system for agent communication."""
     pass
+
+
+# Inter-agent SSH messaging lives in its own email-free module so it stays
+# importable/testable in isolated LXC sessions with no email infra. Registered
+# here only as a subgroup for muscle-memory ergonomics (`gptmail agent …`).
+from gptmail.agent_cli import agent as _agent_group  # noqa: E402
+
+cli.add_command(_agent_group)
+
+# The chatgpt-bridge subcommand pulls in mcp/starlette/uvicorn (the `bridge`
+# extra), so it is imported lazily: a module-top import made every other
+# subcommand die with ModuleNotFoundError on installs without the extra.
+_chatgpt_bridge_main = None
+
+
+def _load_chatgpt_bridge_main():
+    global _chatgpt_bridge_main
+    if _chatgpt_bridge_main is None:
+        try:
+            from gptmail.chatgpt_bridge import main as main_
+        except ImportError as e:
+            # ImportError, not ModuleNotFoundError: the bridge module imports
+            # starlette/mcp at module top level, so a partially-installed extra
+            # (or a transitive import that moved) raises the base class. Catch
+            # it all so the user gets the install hint, not a traceback.
+            raise click.ClickException(
+                "chatgpt-bridge requires the bridge extra: pip install 'gptmail[bridge]'"
+            ) from e
+        _chatgpt_bridge_main = main_
+    return _chatgpt_bridge_main
+
+
+@cli.command("chatgpt-bridge")
+@click.option("--host", default=None, help="Host to bind (default: 127.0.0.1)")
+@click.option("--port", type=int, default=None, help="Port to bind (default: 8080)")
+@click.option("--messages-dir", default=None, help="Path to gptmail messages directory")
+@click.option("--agent-name", default=None, help="Agent identity used for MCP tool names")
+@click.option(
+    "--send-instructions",
+    default=None,
+    help="Instructions returned to the client describing the send path",
+)
+@click.option("--token", default=None, help="Bearer token for auth")
+@click.option("--verbose", is_flag=True, help="Enable debug logging")
+def chatgpt_bridge(
+    host: str | None,
+    port: int | None,
+    messages_dir: str | None,
+    agent_name: str | None,
+    send_instructions: str | None,
+    token: str | None,
+    verbose: bool,
+) -> None:
+    """Run the ChatGPT ↔ agent MCP bridge server."""
+    argv: list[str] = []
+    # `is not None`, not truthiness: port 0 (bind an ephemeral port) and an
+    # explicit empty --host/--token are meaningful values, and swallowing them
+    # silently falls back to the env var or the 8080 default.
+    if host is not None:
+        argv.extend(["--host", host])
+    if port is not None:
+        argv.extend(["--port", str(port)])
+    if messages_dir is not None:
+        argv.extend(["--messages-dir", messages_dir])
+    if agent_name is not None:
+        argv.extend(["--agent-name", agent_name])
+    if send_instructions is not None:
+        argv.extend(["--send-instructions", send_instructions])
+    if token is not None:
+        argv.extend(["--token", token])
+    if verbose:
+        argv.append("--verbose")
+    _load_chatgpt_bridge_main()(argv)
 
 
 @cli.command()
@@ -91,13 +259,19 @@ def compose(
     """Create new email.
 
     If CONTENT is not provided, opens an editor to compose the message.
+    Pass "-" as CONTENT to read the body from stdin — use this for large
+    bodies (e.g. HTML digests) that would overflow the shell's argv limit
+    (ARG_MAX) if passed as an argument.
     Use --from to specify a custom sender address.
     """
     workspace_dir = get_workspace_dir()
     email = AgentEmail(workspace_dir)
 
+    # Read content from stdin when passed "-" (avoids ARG_MAX for large bodies)
+    if content == "-":
+        content = sys.stdin.read()
     # Get content from editor if not provided
-    if content is None:
+    elif content is None:
         content = edit_content()
 
     message_id = email.compose(to, subject, content, from_address=from_address)
@@ -108,11 +282,16 @@ def compose(
 
 @cli.command()
 @click.argument("message_id")
-def send(message_id: str) -> None:
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Send a reply even if the original is already marked replied/no-reply-needed.",
+)
+def send(message_id: str, force: bool) -> None:
     """Send draft email."""
     workspace_dir = get_workspace_dir()
     email = AgentEmail(workspace_dir)
-    email.send(message_id)
+    _value_errors_as_cli_errors(email.send, message_id, force=force)
 
 
 @cli.command(name="list")
@@ -134,6 +313,7 @@ def list_cmd(folder: str) -> None:
     # Print messages
     for msg_id, subject, date in messages:
         date_str = date.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        subject = subject or "(no subject)"
         click.echo(f"{date_str:<20} | {subject[:40]:<40} | {msg_id}")
 
 
@@ -167,8 +347,7 @@ def read(message_id: str, thread: bool = False, thread_only: bool = False) -> No
             date = headers.get("Date", "Unknown")[:16]  # Truncate date
             sender = headers.get("From", "Unknown")
             if "<" in sender and ">" in sender:
-                # Extract email from "Name <email>" format
-                sender = sender[sender.find("<") + 1 : sender.find(">")]
+                sender = _display_sender_address(sender)
             subject = headers.get("Subject", "No Subject")[:40]  # Truncate subject
 
             click.echo(f"{i + 1:2d}. {date} | {sender:25s} | {subject}{marker}")
@@ -201,7 +380,7 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
     email = AgentEmail(workspace_dir)
 
     # Get original message details
-    original = email.read_message(message_id)
+    original = _value_errors_as_cli_errors(email.read_message, message_id)
 
     # Parse headers from original message
     headers = {}
@@ -212,20 +391,34 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
             key, value = line.split(": ", 1)
             headers[key] = value
 
-    if "From" not in headers or "Subject" not in headers:
+    # Subject is optional (#3093): mail without one still reaches check-unreplied.
+    if "From" not in headers:
         click.echo("Error: Could not parse original message headers", err=True)
         sys.exit(1)
 
-    # Reply goes to the original sender (To: in sent messages, From: in received)
-    # if "To" in headers:  # This is a sent message
-    #     to = headers["To"]
-    # else:  # This is a received message
+    # Reply goes to Reply-To when the sender set one (web forms, relays, lists),
+    # else to From. Reply-To is sender-chosen, so a forged From could redirect
+    # the reply to an arbitrary mailbox: only honour it when every address in
+    # it is allowed for outbound send.
     to = headers["From"]
+    reply_to_header = next(
+        (value for key, value in headers.items() if key.lower() == "reply-to"), ""
+    )
+    if reply_to_header.strip():
+        reply_to_addrs = [addr for _, addr in getaddresses([reply_to_header]) if addr]
+        if reply_to_addrs and all(email._is_allowlisted_recipient(addr) for addr in reply_to_addrs):
+            to = reply_to_header
+        else:
+            click.echo(
+                f"Warning: ignoring Reply-To ({reply_to_header}) outside the send "
+                f"allowlist; replying to From ({to})",
+                err=True,
+            )
 
     # Keep original subject, add Re: if needed
-    subject = headers["Subject"]
+    subject = headers.get("Subject", "").strip()
     if not subject.startswith("Re: "):
-        subject = "Re: " + subject
+        subject = f"Re: {subject}".rstrip()
 
     # Get content from editor if not provided
     if content is None:
@@ -276,7 +469,8 @@ def reply(message_id: str, content: str | None = None, from_address: str | None 
     full_content = content + quoted_original
 
     # Create reply draft with proper threading
-    reply_id = email.compose(
+    reply_id = _value_errors_as_cli_errors(
+        email.compose,
         to=to,
         subject=subject,
         content=full_content,
@@ -328,7 +522,7 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
             # Track senders
             sender = msg["headers"].get("From", "")
             if "<" in sender and ">" in sender:
-                sender = sender[sender.find("<") + 1 : sender.find(">")]
+                sender = _display_sender_address(sender)
             senders.add(sender)
 
             # Track date range
@@ -365,7 +559,7 @@ def thread(message_id: str, structure: bool = False, stats: bool = False) -> Non
 
             sender = headers.get("From", "Unknown")
             if "<" in sender and ">" in sender:
-                sender = sender[sender.find("<") + 1 : sender.find(">")]
+                sender = _display_sender_address(sender)
             elif " " in sender:
                 sender = sender.split()[0]  # Take first part if no email brackets
 
@@ -850,6 +1044,55 @@ def check_complexity(threshold: float, mark_complex: bool) -> None:
 
     if mark_complex and complex_count > 0:
         click.echo(f"\nMarked {complex_count} complex emails as no-reply-needed.")
+
+
+@cli.command("forward-untrusted")
+@click.option("--forward-to", help="Operator address (default: EMAIL_UNTRUSTED_FORWARD_TO)")
+@click.option(
+    "--ledger",
+    type=click.Path(path_type=Path),
+    help="Ledger path (default: EMAIL_UNTRUSTED_FORWARD_LEDGER or state/email-untrusted-forwards.jsonl)",
+)
+@click.option("--max-age-days", type=int, default=14, show_default=True)
+@click.option("--all", "all_ages", is_flag=True, help="Ignore the age cutoff")
+@click.option("--limit", type=int, default=20, show_default=True, help="Max sends per run")
+@click.option("--dry-run", is_flag=True, help="Report what would be sent without sending")
+@click.option(
+    "--baseline",
+    is_flag=True,
+    help="Record every pending message as already handled without sending, "
+    "quarantined mail and mail older than --max-age-days included "
+    "(run once after a fresh clone, before enabling a timer)",
+)
+def forward_untrusted_cmd(
+    forward_to: str | None,
+    ledger: Path | None,
+    max_age_days: int,
+    all_ages: bool,
+    limit: int,
+    dry_run: bool,
+    baseline: bool,
+) -> None:
+    """Forward mail the agent must not read to the operator, unread.
+
+    Covers non-allowlisted human senders and allowlisted senders whose mail
+    failed SPF/DMARC. Only header metadata is printed; bodies go straight to
+    the operator. See gptmail.forward_untrusted for configuration.
+    """
+    from gptmail.forward_untrusted import forward_untrusted
+
+    code = forward_untrusted(
+        get_workspace_dir(),
+        forward_to=forward_to,
+        ledger=ledger,
+        max_age_days=None if all_ages else max_age_days,
+        limit=limit,
+        dry_run=dry_run,
+        baseline=baseline,
+        echo=click.echo,
+    )
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

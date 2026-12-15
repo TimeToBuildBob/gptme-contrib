@@ -14,7 +14,7 @@
 # ANTHROPIC_API_KEY must NOT be set in environment.
 
 QUOTA_GATE_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-QUOTA_CHECK_SCRIPT="$QUOTA_GATE_SCRIPT_DIR/check-claude-usage.sh"
+QUOTA_CHECK_SCRIPT="${QUOTA_CHECK_SCRIPT:-$QUOTA_GATE_SCRIPT_DIR/check-claude-usage.sh}"
 
 # Thresholds: skip session if utilization exceeds these values
 QUOTA_GATE_SESSION_THRESHOLD="${QUOTA_GATE_SESSION_THRESHOLD:-0.90}"   # 5h session window
@@ -38,30 +38,55 @@ quota_gate_check() {
         return 0
     fi
 
-    local quota_json
-    if ! quota_json=$("$QUOTA_CHECK_SCRIPT" --json 2>/dev/null); then
+    local quota_json quota_err quota_err_file
+    quota_err_file=$(mktemp /tmp/quota-gate-err.XXXXXX)
+    # shellcheck disable=SC2064  # local var: expand now, not when RETURN fires
+    trap "rm -f '${quota_err_file}'" RETURN
+    # Capture stderr so a failure window is diagnosable. The first echo MUST keep
+    # ending in "proceeding" — standup health-counting greps anchor on
+    # `proceeding$` (see scripts/runs/standup/agent-standup.sh). The underlying
+    # error goes on a separate continuation line so the anchor stays intact.
+    if ! quota_json=$("$QUOTA_CHECK_SCRIPT" --json 2>"$quota_err_file"); then
+        quota_err=$(head -c 300 "$quota_err_file" 2>/dev/null | tr '\n' ' ')
         echo "$log_prefix quota check failed (non-fatal), proceeding" >&2
+        echo "$log_prefix   └─ underlying error: ${quota_err:-<no stderr captured>}" >&2
         return 0
     fi
 
-    local five_hour_util seven_day_util session_ok weekly_ok
-    five_hour_util=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('five_hour',{}).get('utilization',0))" 2>/dev/null || echo "0")
+    local five_hour_present five_hour_util seven_day_util session_ok weekly_ok five_hour_display
+    # Absent five_hour (CC >=2.1.318 weekly-only panes) is not 0% quota.
+    # Session cost summaries are not quota data. All-model weekly remains
+    # the primary weekly counter unless --model sonnet is passed.
+    five_hour_present=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); w=d.get('five_hour'); u=w.get('utilization') if isinstance(w, dict) else None; print('yes' if type(u) in (int, float) else 'no')" 2>/dev/null || echo "no")
+    five_hour_util=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('five_hour',{}).get('utilization',0) if isinstance(d.get('five_hour'), dict) else 0)" 2>/dev/null || echo "0")
     seven_day_util=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('seven_day',{}).get('utilization',0))" 2>/dev/null || echo "0")
 
-    # Sonnet uses a separate weekly counter
+    # Sonnet uses a separate weekly counter. When the pane has no Sonnet
+    # window (CC >=2.1.318 layouts), an absent counter is not 0% quota: fall
+    # back to the all-models weekly counter, which still caps Sonnet usage.
     local weekly_key="seven_day"
     if [ "$model" = "sonnet" ]; then
-        weekly_key="seven_day_sonnet"
-        seven_day_util=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('seven_day_sonnet',{}).get('utilization',0))" 2>/dev/null || echo "0")
+        local sonnet_util
+        sonnet_util=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); w=d.get('seven_day_sonnet'); u=w.get('utilization') if isinstance(w, dict) else None; print(u if type(u) in (int, float) else '')" 2>/dev/null || echo "")
+        if [ -n "$sonnet_util" ]; then
+            weekly_key="seven_day_sonnet"
+            seven_day_util="$sonnet_util"
+        fi
     fi
 
-    session_ok=$(python3 -c "print('ok' if $five_hour_util < $QUOTA_GATE_SESSION_THRESHOLD else 'blocked')" 2>/dev/null || echo "ok")
+    if [ "$five_hour_present" = "yes" ]; then
+        session_ok=$(python3 -c "print('ok' if $five_hour_util < $QUOTA_GATE_SESSION_THRESHOLD else 'blocked')" 2>/dev/null || echo "ok")
+        five_hour_display=$(python3 -c "print(f'{$five_hour_util:.0%}')")
+    else
+        session_ok="ok"
+        five_hour_display="N/A"
+    fi
     weekly_ok=$(python3 -c "print('ok' if $seven_day_util < $QUOTA_GATE_WEEKLY_THRESHOLD else 'blocked')" 2>/dev/null || echo "ok")
 
     if [ "$session_ok" = "blocked" ]; then
         local five_hour_resets
         five_hour_resets=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('five_hour',{}).get('time_left','unknown'))" 2>/dev/null || echo "unknown")
-        echo "$log_prefix SKIPPING — 5h session quota at $(python3 -c "print(f'{$five_hour_util:.0%}')") (threshold: $(python3 -c "print(f'{$QUOTA_GATE_SESSION_THRESHOLD:.0%}')")), resets $five_hour_resets" >&2
+        echo "$log_prefix SKIPPING — 5h session quota at $five_hour_display (threshold: $(python3 -c "print(f'{$QUOTA_GATE_SESSION_THRESHOLD:.0%}')")), resets $five_hour_resets" >&2
         return 1
     fi
 
@@ -77,7 +102,7 @@ quota_gate_check() {
     pacing_status=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('_pacing',{}).get('status','unknown'))" 2>/dev/null || echo "unknown")
     pacing_gap=$(echo "$quota_json" | python3 -c "import json,sys; d=json.load(sys.stdin); p=d.get('_pacing',{}); print(f\"{p.get('pace_gap',0):+.1%}\")" 2>/dev/null || echo "")
 
-    echo "$log_prefix quota OK — 5h: $(python3 -c "print(f'{$five_hour_util:.0%}')"), weekly: $(python3 -c "print(f'{$seven_day_util:.0%}')"), pacing: $pacing_status $pacing_gap" >&2
+    echo "$log_prefix quota OK — 5h: $five_hour_display, weekly: $(python3 -c "print(f'{$seven_day_util:.0%}')"), pacing: $pacing_status $pacing_gap" >&2
     return 0
 }
 

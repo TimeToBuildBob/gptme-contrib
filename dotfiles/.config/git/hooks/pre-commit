@@ -18,6 +18,40 @@ NC='\033[0m' # No Color
 # Get the hooks directory for sourcing config
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Config files sit next to the *installed* hooks dir. install.sh symlinks
+# $HOME/.config/git/hooks into the shared dotfiles checkout, and ".." through a
+# symlink is resolved by the kernel against the link target — so
+# "$HOOK_DIR/.." lands in the shared checkout and the agent's own
+# allowed-repos.conf / allowed-identities.conf are never read. dirname() is
+# textual, so it gives the agent's config dir for both layouts.
+HOOK_CONF_DIR="$(dirname "$HOOK_DIR")"
+_read_hook_conf() {
+    # Source the agent's config file into `var`. HOOK_CONF_DIR already covers
+    # both layouts (symlinked install and real-directory install), so there is
+    # deliberately no "$HOOK_DIR/.." fallback: through a symlink that would load
+    # the shared checkout's template config instead of the agent's own.
+    #
+    # The file is sourced in a subshell and the array is serialized back with
+    # `declare -p`. Sourcing it directly would let a hand-edited conf containing
+    # `exit` terminate this hook outright — git would see a successful pre-commit
+    # and every guard below would be skipped, with no way for the caller to
+    # notice. Inside a subshell the worst case is an empty serialization, which
+    # is exactly the fail-closed signal the callers act on.
+    local name="$1" var="$2"
+    local _serialized
+    _serialized="$(
+        set +e
+        # shellcheck source=/dev/null
+        source "$HOOK_CONF_DIR/$name"
+        declare -p "$var" 2>/dev/null || exit 1
+    )" || return 1
+    # Empty output means the conf stopped early (e.g. `exit 0`): fail closed.
+    [ -n "$_serialized" ] || return 1
+    # -g because eval runs inside this function, where a bare `declare` is local.
+    eval "${_serialized/#declare -a/declare -ga}" || return 1
+    return 0
+}
+
 # --- Part 0: Mass-deletion guard (~1ms, runs unconditionally) ---
 # This MUST run before the prek/pre-commit availability check below,
 # because when prek is missing, the hook may exit 0 and all guards are skipped.
@@ -53,6 +87,94 @@ else
     fi
 fi
 
+# --- Part 0.5: Validate git commit identity (~1ms, runs unconditionally) ---
+# Guards against a repo-local user.email override that shadows the correct global
+# identity. Historical corruption: bob@timetobuildbob.com and timetolearnbob@gmail.com
+# (typo-blends of Bob's two real identities) landed in submodules/worktrees whose
+# local config overrode ~/.gitconfig. The brain repo enforces this via prek, but
+# that only covers the brain — this GLOBAL hook covers EVERY repo Bob commits in
+# (submodules like gptme-contrib, projects/*, /tmp worktrees).
+# Bypass (rare, deliberate): ALLOW_GIT_IDENTITY=1 git commit ...
+# Forkable: an optional allowed-identities.conf (next to allowed-repos.conf) may
+# define IDENTITY_ALLOWLIST=(...) to override the built-in defaults. install.sh
+# writes it from the installing agent's git identity when that identity is not
+# one of the built-ins below, so a forked agent does not have to hand-edit this
+# hook to be able to commit.
+if [ "${ALLOW_GIT_IDENTITY:-0}" != "1" ]; then
+    IDENTITY_ALLOWLIST=(
+        "bob@superuserlabs.org"
+        "timetobuildbob@gmail.com"
+    )
+    # An existing-but-unparsable conf must fail closed: silently keeping the
+    # built-in allowlist would ignore an override the agent wrote on purpose.
+    _identity_conf="$HOOK_CONF_DIR/allowed-identities.conf"
+    if [ -f "$_identity_conf" ] &&
+        ! _read_hook_conf allowed-identities.conf IDENTITY_ALLOWLIST; then
+        echo -e "${RED}ABORT: ${_identity_conf} exists but could not be sourced.${NC}"
+        echo    "   Fix the file (syntax error?), or bypass this commit with ALLOW_GIT_IDENTITY=1."
+        exit 1
+    fi
+    # Error text must not hard-code Bob's address: this hook runs for every
+    # agent, and a fork cannot set an identity it was just refused for.
+    _identity_hint="${IDENTITY_ALLOWLIST[0]:-<your git user.email>}"
+    COMMIT_EMAIL="$(git config user.email 2>/dev/null || echo "")"
+    if [ -z "$COMMIT_EMAIL" ]; then
+        echo -e "${RED}ABORT: git user.email is not set — refusing to commit with an unknown identity.${NC}"
+        echo    "   Fix: git config user.email ${_identity_hint}"
+        exit 1
+    fi
+    _identity_ok=false
+    for _allowed in "${IDENTITY_ALLOWLIST[@]}"; do
+        [ "$COMMIT_EMAIL" = "$_allowed" ] && { _identity_ok=true; break; }
+    done
+    if [ "$_identity_ok" != "true" ]; then
+        echo -e "${RED}ABORT: git user.email '${COMMIT_EMAIL}' is NOT an allowed identity.${NC}"
+        echo    "   Allowed: ${IDENTITY_ALLOWLIST[*]}"
+        echo    "   This usually means a repo-local config override shadowed the correct global identity."
+        echo    "   Fix in THIS repo:  git config user.email ${_identity_hint}"
+        echo    "   To allow another identity for this agent, edit ~/.config/git/allowed-identities.conf"
+        echo    "   (bypass if truly intended: ALLOW_GIT_IDENTITY=1 git commit ...)"
+        exit 1
+    fi
+fi
+
+# --- Part 0.7: Block merge commits in the brain repo (conflicted-merge path) ---
+# pre-merge-commit fires only when git auto-merges cleanly; a conflicted merge
+# finalized via 'git commit' or 'git merge --continue' invokes pre-commit
+# instead. MERGE_HEAD is still present at that point, so we guard here.
+_merge_git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+if [ -n "$_merge_git_dir" ] && [ -f "$_merge_git_dir/MERGE_HEAD" ]; then
+    _merge_origin="$(git config --get remote.origin.url 2>/dev/null || true)"
+    _merge_origin_lower="$(printf '%s' "$_merge_origin" | tr '[:upper:]' '[:lower:]')"
+    _merge_branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+    case "$_merge_origin_lower" in
+        # Same host-anchored pattern as pre-merge-commit: require github.com to be
+        # the actual hostname, not a path component (evil.com/github.com/... must not match).
+        *://github.com/erikbjare/bob|*://github.com/erikbjare/bob.git|*://github.com/erikbjare/bob/|*://github.com/erikbjare/bob.git/|*@github.com[/:]erikbjare/bob|*@github.com[/:]erikbjare/bob.git|*@github.com[/:]erikbjare/bob/|*@github.com[/:]erikbjare/bob.git/)
+            if [ "$_merge_branch" = "master" ]; then
+                cat >&2 <<'MERGE_EOF'
+🚫 Refusing to create a merge commit on master in the brain repo.
+
+origin rejects merge commits on master (repo ruleset), so this commit could
+never be pushed — it would only jam every session's push path until someone
+squashed the backlog, losing per-commit history for the whole window.
+
+Recover, then use the off-tree path:
+
+    git merge --abort
+    git-safe-push-master
+
+git-safe-push-master reconciles with origin OFF-TREE (never touches this
+working tree), so it is safe to run while sibling sessions are mid-edit. If you
+were only trying to get origin's commits locally: run it first — once your
+local commits are published, a plain pull fast-forwards with no merge commit.
+MERGE_EOF
+                exit 1
+            fi
+            ;;
+    esac
+fi
+
 # --- Part 1: Prevent master commits (allowlist approach) ---
 # By default, master/main commits are blocked in ALL repos.
 # Only repos matching ALLOWED_PATTERNS or detected as agent workspaces are allowed.
@@ -62,7 +184,7 @@ if [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; then
 
     # Source allowed repos from config file (shared with pre-push hook)
     # Falls back to empty array if config doesn't exist (backwards compatible)
-    source "$HOOK_DIR/../allowed-repos.conf" 2>/dev/null || ALLOWED_PATTERNS=()
+    _read_hook_conf allowed-repos.conf ALLOWED_PATTERNS || ALLOWED_PATTERNS=()
 
     is_allowed=false
 
@@ -84,6 +206,47 @@ if [ "$BRANCH" = "master" ] || [ "$BRANCH" = "main" ]; then
     # Check 3: Template repo itself (for development)
     if [ "$is_allowed" = false ] && [[ "$REMOTE_URL" == *"gptme-agent-template"* ]]; then
         is_allowed=true
+    fi
+
+    # Check 4: path-scoped direct publication. An exact repository listed in
+    # direct-publish.json may take prose-only changes on its default branch. The
+    # checker and config come from this hook's own install root, never from the
+    # repository being committed; anything missing, malformed or not approved
+    # (exit != 0) leaves the repo blocked. Every guard below still runs.
+    if [ "$is_allowed" = false ] && [ -f "$HOOK_CONF_DIR/direct-publish.json" ]; then
+        # Resolve symlinks first and require the installation layout; a blind
+        # walk from .git/modules/sub/hooks lands in an untrusted superproject.
+        # Config still comes from the installed HOOK_CONF_DIR above.
+        _DP_HOOKS_REAL="$(cd "$HOOK_DIR" && pwd -P)" || _DP_HOOKS_REAL=""
+        _DP_ROOT=""
+        case "$_DP_HOOKS_REAL" in
+            */dotfiles/.config/git/hooks)
+                _DP_CANDIDATE="${_DP_HOOKS_REAL%/dotfiles/.config/git/hooks}"
+                case "$_DP_CANDIDATE" in
+                    */.git|*/.git/*) ;;
+                    *) _DP_ROOT="$_DP_CANDIDATE" ;;
+                esac
+                ;;
+        esac
+        if [ -n "$_DP_ROOT" ] && [ -f "$_DP_ROOT/scripts/git/direct-publish-policy.py" ] &&
+            python3 "$_DP_ROOT/scripts/git/direct-publish-policy.py" commit \
+                --config "$HOOK_CONF_DIR/direct-publish.json" \
+                --remote-url "$REMOTE_URL" --branch "$BRANCH" >&2; then
+            is_allowed=true
+            # Downstream validators/formatters can stage more files or change
+            # modes. Recheck every successful exit, including auto-staging and
+            # the no-runner paths, against the index Git will actually commit.
+            # shellcheck disable=SC2317 # Invoked indirectly by the EXIT trap.
+            _dp_revalidate_on_exit() {
+                local status=$?
+                if [ "$status" -eq 0 ]; then
+                    python3 "$_DP_ROOT/scripts/git/direct-publish-policy.py" commit \
+                        --config "$HOOK_CONF_DIR/direct-publish.json" \
+                        --remote-url "$REMOTE_URL" --branch "$BRANCH" >&2 || exit 1
+                fi
+            }
+            trap _dp_revalidate_on_exit EXIT
+        fi
     fi
 
     if [ "$is_allowed" = false ]; then
@@ -133,13 +296,25 @@ if [ -f ".gitmodules" ]; then
 fi
 
 # --- Part 3: Pre-commit with auto-staging ---
+# gptme-contrib: owns-generated-precommit-checks
+# The chaining wrapper skips generated local runners only with this capability
+# marker: this hook owns the single --files run, avoiding hook-impl stash/restore.
+
+# The runner also reads its policy from the worktree. Check this even when the
+# config is not in the staged diff (or has been deleted only in the worktree).
+if ! git diff --quiet -- .pre-commit-config.yaml; then
+    echo -e "${RED}Cannot run checks with unstaged pre-commit configuration${NC}" >&2
+    echo "Stage the intended configuration or use an isolated worktree; index and worktree left unchanged." >&2
+    exit 1
+fi
+
 # Only run if repo has pre-commit config
 if [ ! -f ".pre-commit-config.yaml" ]; then
     # No pre-commit config, skip this part
     exit 0
 fi
 
-# Check if prek or pre-commit is available (prefer prek — typically no stash/unstash by default)
+# Check if prek or pre-commit is available (prefer prek)
 if command -v prek &> /dev/null; then
     PRECOMMIT_CMD="prek"
 elif command -v pre-commit &> /dev/null; then
@@ -156,16 +331,40 @@ echo -e "${GREEN}Running pre-commit checks (via $PRECOMMIT_CMD)...${NC}"
 # now and when we check later — capturing here ensures we only re-stage our own files.
 # Use 'while read' instead of 'mapfile' for Bash 3.2 compatibility (macOS default shell).
 ORIGINALLY_STAGED_FILES=()
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
     ORIGINALLY_STAGED_FILES+=("$f")
-done < <(git diff --cached --name-only --diff-filter=ACM)
+done < <(git diff --cached --name-only -z --diff-filter=ACM)
+
+# Never run the hook runner without --files: a bare `prek run` (and
+# `pre-commit run`) stashes every unstaged change in the worktree and restores
+# it afterwards, silently overwriting anything a concurrent process wrote in
+# between (verified on prek 0.3.3). Deletion-, rename- or typechange-only
+# commits leave the ACM list above empty, so hand the runner every staged path.
+# Both runners drop paths that no longer exist, so file-scoped hooks skip the
+# deletions while always_run hooks still run. An empty commit gets a
+# nonexistent placeholder for the same reason.
+HOOK_FILES=()
+while IFS= read -r -d '' f; do
+    [ -n "$f" ] && HOOK_FILES+=("$f")
+done < <(git diff --cached --name-only -z)
+if [ ${#HOOK_FILES[@]} -eq 0 ]; then
+    HOOK_FILES=(".no-staged-files-placeholder")
+fi
+
+# --files validates worktree bytes, not index bytes. Refuse partial staging
+# before checks can format or auto-stage those files. Do not stash/restore:
+# that can overwrite concurrent work. Unstaged changes in other files are fine.
+for staged_file in "${HOOK_FILES[@]}"; do
+    # Child file edits cannot enter a parent commit; a different child HEAD can.
+    if ! git --literal-pathspecs diff --quiet --ignore-submodules=dirty -- "$staged_file"; then
+        echo -e "${RED}Cannot run checks on partially staged files: $staged_file${NC}" >&2
+        echo "Stage the intended complete file or commit from an isolated worktree; index and worktree left unchanged." >&2
+        exit 1
+    fi
+done
 
 run_precommit() {
-    if [ ${#ORIGINALLY_STAGED_FILES[@]} -eq 0 ]; then
-        "$PRECOMMIT_CMD" run
-    else
-        "$PRECOMMIT_CMD" run --files "${ORIGINALLY_STAGED_FILES[@]}"
-    fi
+    "$PRECOMMIT_CMD" run --files "${HOOK_FILES[@]}"
 }
 
 # Run pre-commit checks on staged files only
@@ -193,14 +392,14 @@ else
     # Do NOT use 'git add -u' — in multi-session environments that picks up
     # other sessions' changes and causes wrong-file commits.
     # Use 'while read' instead of 'for f in $FILES' to handle filenames with spaces.
-    while IFS= read -r f; do
+    while IFS= read -r -d '' f; do
         for staged_file in "${ORIGINALLY_STAGED_FILES[@]}"; do
             if [ "$f" = "$staged_file" ]; then
-                git add "$f"
+                git --literal-pathspecs add -- "$f"
                 break
             fi
         done
-    done < <(git diff --name-only --diff-filter=M)
+    done < <(git diff --name-only -z --diff-filter=M)
 
     echo -e "${GREEN}Auto-staged formatter fixes. Re-running pre-commit...${NC}"
 

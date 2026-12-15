@@ -5,9 +5,8 @@ match:
     - "files ending with incomplete content"
     - "codeblock without language tag causing parse errors"
     - "save operation truncating content"
-    - "unclosed code block"
-    - "code block that's not closed"
-    - "there's no closing"
+    - "save output stopped inside fenced block"
+    - "codeblock fence not closed"
 automation:
   status: automated
   validator: scripts/precommit/validators/validate_markdown_codeblock_syntax.py
@@ -83,4 +82,3 @@ Benefits:
 **What happens without language tags**: Parser may misinterpret closing ```, cutting content early. Your attention should recognize this pattern when seeing incomplete saves or files ending with ":" or "**".
 
 ## Related
-- Full context: https://github.com/ErikBjare/bob/blob/master/knowledge/lessons/tools/markdown-codeblock-syntax.md

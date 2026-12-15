@@ -16,19 +16,34 @@ import html
 import json
 import logging
 import os
+import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
+import nh3
 import yaml  # type: ignore[import-untyped]
+from gptme_agent_utils.frontmatter import split_frontmatter
 from jinja2 import Environment, FileSystemLoader
 from markdown_it import MarkdownIt
 from pygments import highlight  # type: ignore[import-untyped]
 from pygments.formatters import HtmlFormatter  # type: ignore[import-untyped]
 from pygments.lexers import TextLexer, get_lexer_by_name  # type: ignore[import-untyped]
+
+from .task_stores import (
+    build_dependency_maps,
+    get_task_stores as _get_task_stores,
+    reject_casefolded_task_id_collisions,
+    resolve_dependency_links,
+    task_source_path as _task_source_path,
+    validate_store_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +59,47 @@ def _highlight_code(code: str, lang: str, attrs: str) -> str:
 
 _md = MarkdownIt("commonmark", options_update={"highlight": _highlight_code}).enable("table")
 
+# Workspace markdown quotes outside content (issue text, PR comments, tweets),
+# so its raw HTML is untrusted: rendered bodies go through an allowlist
+# sanitizer. Formatting tags (details/summary, kbd, br, img, align, ...) are
+# kept; scripts, event handlers, iframes and javascript: URLs are dropped.
+# The extra attributes cover what the renderer itself emits: heading anchor
+# ids, pygments inline styles and classes, and table cell alignment.
+_SANITIZE_ATTRIBUTES: dict[str, set[str]] = {
+    tag: set(attrs) for tag, attrs in nh3.ALLOWED_ATTRIBUTES.items()
+}
+for _tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+    _SANITIZE_ATTRIBUTES.setdefault(_tag, set()).add("id")
+for _tag in ("div", "pre", "span", "code"):
+    _SANITIZE_ATTRIBUTES.setdefault(_tag, set()).update({"class", "style"})
+for _tag in ("p", "div", "td", "th"):
+    _SANITIZE_ATTRIBUTES.setdefault(_tag, set()).add("align")
+for _tag in ("td", "th"):
+    _SANITIZE_ATTRIBUTES[_tag].add("style")
+_SANITIZE_STYLE_PROPERTIES = {
+    "background",
+    "background-color",
+    "border",
+    "color",
+    "font-style",
+    "font-weight",
+    "line-height",
+    "padding",
+    "text-align",
+    "text-decoration",
+}
+
+
+def sanitize_html(html: str) -> str:
+    """Drop script-capable markup from rendered markdown, keep formatting."""
+    return nh3.clean(
+        html,
+        attributes=_SANITIZE_ATTRIBUTES,
+        filter_style_properties=_SANITIZE_STYLE_PROPERTIES,
+        link_rel=None,
+    )
+
+
 # State ordering for task display (active work first)
 _STATE_ORDER = {
     "active": 0,
@@ -51,9 +107,10 @@ _STATE_ORDER = {
     "ready_for_review": 2,
     "todo": 3,
     "backlog": 4,
-    "someday": 5,
-    "done": 6,
-    "cancelled": 7,
+    "draft": 5,
+    "someday": 6,
+    "done": 7,
+    "cancelled": 8,
 }
 
 
@@ -74,14 +131,196 @@ def strip_markdown_inline(text: str) -> str:
     return text
 
 
+def slugify_heading(text: str) -> str:
+    """Slugify heading text the way GitHub does, so in-document ``#fragment``
+    links written for GitHub also resolve on the generated pages.
+
+    Lowercase, drop everything that is not a word character, space or hyphen,
+    then turn runs of whitespace into single hyphens.
+    """
+    slug = text.strip().lower()
+    slug = re.sub(r"[^\w\s-]", "", slug, flags=re.UNICODE)
+    # GitHub maps each whitespace char to a hyphen without collapsing runs, so
+    # "Phase 1 — the plan" -> "phase-1--the-plan". Match that, or fragments
+    # written against GitHub headings miss.
+    return re.sub(r"\s", "-", slug)
+
+
+def _add_heading_anchors(tokens: list) -> None:
+    """Give every rendered heading a stable, deduplicated ``id``.
+
+    Without this, ``[Work](#work)`` written in a task/journal body renders as a
+    link to an anchor that does not exist on the generated page.
+    """
+    seen: dict[str, int] = {}
+    for i, token in enumerate(tokens):
+        if token.type != "heading_open":
+            continue
+        inline = tokens[i + 1] if i + 1 < len(tokens) else None
+        text = inline.content if inline is not None and inline.type == "inline" else ""
+        slug = slugify_heading(text)
+        if not slug:
+            continue
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        token.attrSet("id", slug if count == 0 else f"{slug}-{count}")
+
+
+def _is_rewritable_link(href: str) -> bool:
+    """True for workspace-relative links we can retarget (no scheme, not root-absolute)."""
+    if not href or href.startswith(("#", "/", "?")):
+        return False
+    # Any scheme (http:, https:, mailto:, data:, ...) or protocol-relative URL
+    if href.startswith("//") or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", href):
+        return False
+    return True
+
+
+def rewrite_body_links(
+    body_html: str,
+    *,
+    source_path: str,
+    page_map: dict[str, str],
+    root_prefix: str,
+    gh_repo_url: str = "",
+) -> str:
+    """Retarget workspace-relative links in a rendered body to real destinations.
+
+    Bodies are authored for the repository, so ``[x](other-task.md)`` points at a
+    file that does not exist in the generated site. Resolve each relative link
+    against the body's own source path and then:
+
+    * if the target has a generated page, link to that page (subpath-safe,
+      via ``root_prefix``);
+    * else, if the workspace has a GitHub URL, link to the file on GitHub;
+    * else leave the link untouched.
+
+    ``source_path`` is the repo-relative path of the markdown file the body came
+    from (e.g. ``tasks/my-task.md``).
+    """
+    source_dir = posixpath.dirname(source_path)
+
+    def resolve(href: str) -> str | None:
+        target, sep, fragment = href.partition("#")
+        if not target:
+            return None
+        target = unquote(target)
+        # Percent-encoding can hide an absolute path or a scheme from the
+        # pre-check (``%2Fetc%2Fpasswd`` -> ``/etc/passwd``), and posixpath.join
+        # lets an absolute second component discard source_dir entirely. Re-check
+        # after decoding so only genuinely workspace-relative targets resolve.
+        if not _is_rewritable_link(target):
+            return None
+        resolved = posixpath.normpath(posixpath.join(source_dir, target))
+        if resolved.startswith("..") or resolved == ".":
+            return None  # escapes the workspace — leave it alone
+        resolved = resolved.rstrip("/")
+        page_url = page_map.get(resolved)
+        if page_url:
+            return root_prefix + page_url + sep + fragment
+        if gh_repo_url:
+            return github_blob_url(gh_repo_url, resolved) + sep + fragment
+        return None
+
+    def replace(match: re.Match[str]) -> str:
+        href = html.unescape(match.group(1))
+        if not _is_rewritable_link(href):
+            return match.group(0)
+        new_href = resolve(href)
+        if new_href is None:
+            return match.group(0)
+        return f'href="{html.escape(new_href, quote=True)}"'
+
+    return re.sub(r'href="([^"]*)"', replace, body_html)
+
+
+def source_repo_url(item: dict) -> str:
+    """Recover the repo URL an item's source file lives in, from its own gh_url.
+
+    Submodule items carry a ``gh_url`` into their own repository
+    (``…/blob/HEAD/<path>`` or ``…/tree/HEAD/<path>``); their relative links
+    resolve inside that repo, not the parent workspace.
+    """
+    url = str(item.get("gh_url", "") or "")
+    for marker in ("/blob/HEAD/", "/tree/HEAD/"):
+        if marker in url:
+            return url.split(marker, 1)[0]
+    return ""
+
+
+def build_page_map(data: dict) -> dict[str, str]:
+    """Map repo-relative source paths to their generated page URLs.
+
+    Submodule-sourced items are skipped: their ``path`` is relative to the
+    submodule, so it cannot be resolved against a main-workspace link.
+    """
+    page_map: dict[str, str] = {}
+
+    def add(path: str, page_url: str) -> None:
+        if path and page_url:
+            page_map.setdefault(path.rstrip("/"), page_url)
+
+    for item in data.get("guidance", []):
+        if item.get("source"):
+            continue
+        path = item.get("path", "")
+        page_url = item.get("page_url", "")
+        if item.get("kind") == "lesson":
+            add(f"lessons/{path}", page_url)
+        else:  # skill — path is a directory
+            add(path, page_url)
+            add(f"{path}/SKILL.md", page_url)
+
+    for key in ("packages", "plugins"):
+        for item in data.get(key, []):
+            if item.get("source") or not item.get("body"):
+                continue
+            path = item.get("path", "")
+            page_url = item.get("page_url", "")
+            add(path, page_url)
+            add(f"{path}/README.md", page_url)
+
+    for key in ("tasks", "journals", "summaries"):
+        for item in data.get(key, []):
+            add(item.get("path", ""), item.get("page_url", ""))
+
+    return page_map
+
+
 def render_markdown_to_html(md_text: str) -> str:
     """Render markdown text to HTML using markdown-it-py (CommonMark compliant).
 
     Uses markdown-it-py instead of the ``markdown`` library because CommonMark
     does not require a blank line before lists — content like ``"External resources:\\n- item"``
     renders correctly as a ``<ul>`` without pre-processing hacks.
+
+    Headings get GitHub-style ``id`` slugs so in-document fragment links resolve.
     """
-    return _md.render(md_text)  # type: ignore[no-any-return]
+    env: dict = {}
+    tokens = _md.parse(md_text, env)
+    _add_heading_anchors(tokens)
+    return sanitize_html(_md.renderer.render(tokens, _md.options, env))
+
+
+def render_body_html(
+    body: str,
+    *,
+    source_path: str = "",
+    page_map: dict[str, str] | None = None,
+    root_prefix: str = "",
+    gh_repo_url: str = "",
+) -> str:
+    """Render a detail-page body: markdown to HTML, then retarget relative links."""
+    body_html = render_markdown_to_html(body)
+    if not source_path or page_map is None:
+        return body_html
+    return rewrite_body_links(
+        body_html,
+        source_path=source_path,
+        page_map=page_map,
+        root_prefix=root_prefix,
+        gh_repo_url=gh_repo_url,
+    )
 
 
 def lesson_page_path(lesson_path: str) -> str:
@@ -108,11 +347,15 @@ def plugin_page_path(plugin_path: str) -> str:
     return (Path(plugin_path) / "index.html").as_posix()
 
 
-def task_page_path(task_id: str) -> str:
-    """Convert a task ID to its detail page URL path.
+def task_page_path(task_id: str, store: str = "") -> str:
+    """Convert a task ID (and optional store name) to its detail page URL path.
 
     E.g. task_id='my-task' -> 'tasks/my-task.html'
+         task_id='my-task', store='work' -> 'tasks/work/my-task.html'
     """
+    if store:
+        validate_store_name(store)
+        return f"tasks/{store}/{task_id}.html"
     return f"tasks/{task_id}.html"
 
 
@@ -149,24 +392,25 @@ def journal_page_path(date: str, name: str) -> str:
 
 
 def parse_frontmatter(path: Path) -> tuple[dict, str]:
-    """Parse YAML frontmatter from a markdown file."""
+    """Parse YAML frontmatter from a markdown file.
+
+    The closing fence is a line that is exactly ``---``; a ``---`` inside a
+    frontmatter value must not end the block.
+    """
     text = path.read_text(errors="replace")
-    if not text.startswith("---"):
+    try:
+        fm_text, body = split_frontmatter(text)
+    except ValueError:
         return {}, text
-
-    end = text.find("---", 3)
-    if end == -1:
-        return {}, text
-
-    fm_text = text[3:end].strip()
-    body = text[end + 3 :].strip()
 
     try:
         fm = yaml.safe_load(fm_text) or {}
     except yaml.YAMLError:
         fm = {}
+    if not isinstance(fm, dict):
+        fm = {}
 
-    return fm, body
+    return fm, body.strip()
 
 
 def extract_title(body: str, fallback: str) -> str:
@@ -554,7 +798,7 @@ def _format_age(days: int | None) -> str:
     return f"{days // 365}y"
 
 
-def _task_to_dict(md_file: Path) -> dict | None:
+def _task_to_dict(md_file: Path, store: str = "", workspace: Path | None = None) -> dict | None:
     """Parse a single task file into a dashboard dict (manual fallback)."""
     fm, body = parse_frontmatter(md_file)
     if not fm:
@@ -568,7 +812,7 @@ def _task_to_dict(md_file: Path) -> dict | None:
         tags = [tags]
     elif not isinstance(tags, list):
         tags = []
-    tags = [str(t) for t in tags]
+    tags = [str(t) for t in tags]  # full list; templates cap what they display
     assigned_to = str(fm.get("assigned_to", "") or "")
     next_action = str(fm.get("next_action", "") or "")
     waiting_for = str(fm.get("waiting_for", "") or "")
@@ -583,12 +827,18 @@ def _task_to_dict(md_file: Path) -> dict | None:
     depends = [str(d) for d in raw_depends]
 
     age_days = _age_days(created)
+    source_path = (
+        _task_source_path(md_file, workspace, store=store)
+        if workspace is not None
+        else (f"tasks/{store}/{md_file.name}" if store else f"tasks/{md_file.name}")
+    )
     return {
         "id": md_file.stem,
+        "store": store,
         "title": title,
         "state": state,
         "priority": priority,
-        "tags": tags[:5],
+        "tags": tags,
         "assigned_to": assigned_to,
         "next_action": next_action,
         "waiting_for": waiting_for,
@@ -598,27 +848,39 @@ def _task_to_dict(md_file: Path) -> dict | None:
         "depends": depends,
         "age_days": age_days,
         "age_label": _format_age(age_days),
-        "path": f"tasks/{md_file.name}",
+        "path": source_path,
         "body": body,
-        "page_url": task_page_path(md_file.stem),
+        "page_url": task_page_path(md_file.stem, store=store),
     }
 
 
-def scan_tasks(workspace: Path) -> list[dict]:
-    """Scan task files from the workspace tasks directory.
+def scan_tasks(workspace: Path, *, task_stores_from_env: bool = False) -> list[dict]:
+    """Scan task files from the workspace tasks directory or configured task stores.
+
+    Only when ``task_stores_from_env=True`` and ``GPTODO_TASKS_PATH`` configures
+    named stores (and ``GPTODO_TASKS_DIR`` is unset), merges every store,
+    tagging each task with ``store`` and routing
+    detail pages to ``tasks/<store>/<id>.html``.  In the single-store case,
+    reads ``workspace / "tasks"`` with ``store == ""`` and ``tasks/<id>.html``.
 
     Uses ``gptodo.utils.load_tasks`` when available for proper type coercion and
     state normalisation (e.g. deprecated ``new`` → ``backlog``).  Falls back to
     manual YAML parsing when gptodo is not installed.
 
-    Returns a list of dicts with ``id``, ``title``, ``state``, ``priority``,
-    ``tags``, ``assigned_to``, ``next_action``, ``waiting_for``, ``created``,
-    ``waiting_since``, ``task_type``, ``depends``, ``age_days``, ``age_label``,
-    ``path``, ``body``, and ``page_url`` keys, sorted by state priority then title.
+    Returns a list of dicts with ``id``, ``store``, ``title``, ``state``,
+    ``priority``, ``tags``, ``assigned_to``, ``next_action``, ``waiting_for``,
+    ``created``, ``waiting_since``, ``task_type``, ``depends``, ``age_days``,
+    ``age_label``, ``path``, ``body``, and ``page_url`` keys, sorted by state
+    priority then title.
     """
-    tasks_dir = workspace / "tasks"
-    if not tasks_dir.is_dir():
-        return []
+    stores = _get_task_stores() if task_stores_from_env else None
+    if stores is not None:
+        store_dirs: list[tuple[str, Path]] = [(name, d) for name, d in stores if d.is_dir()]
+    else:
+        tasks_dir = workspace / "tasks"
+        if not tasks_dir.is_dir():
+            return []
+        store_dirs = [("", tasks_dir)]
 
     tasks: list[dict] = []
 
@@ -628,63 +890,68 @@ def scan_tasks(workspace: Path) -> list[dict]:
     except ImportError:
         pass
 
-    if _gptodo_load_tasks is not None:
-        for t in _gptodo_load_tasks(tasks_dir):
-            if t.path.name.lower() == "readme.md":
-                continue
-            if not t.metadata:
-                continue  # Skip files without YAML frontmatter
-            # Title lives in the markdown body, not in TaskInfo.
-            # Read the file once to avoid a second parse_frontmatter call.
-            content = t.path.read_text(errors="replace")
-            parts = content.split("---", 2)
-            body = parts[2] if len(parts) >= 3 else ""
-            title = extract_title(body, t.name.replace("-", " ").title())
-            raw_tags = t.tags or []
-            if isinstance(raw_tags, str):
-                raw_tags = [raw_tags]
-            tags = [str(tag) for tag in raw_tags][:5]
-            meta = t.metadata or {}
-            created = _parse_date_field(meta.get("created"))
-            waiting_since = _parse_date_field(meta.get("waiting_since"))
-            task_type = str(meta.get("task_type", "") or "").lower()
-            raw_depends = meta.get("depends", [])
-            if isinstance(raw_depends, str):
-                raw_depends = [raw_depends]
-            elif not isinstance(raw_depends, list):
-                raw_depends = []
-            depends = [str(d) for d in raw_depends]
-            age_days = _age_days(created)
-            tasks.append(
-                {
-                    "id": t.name,
-                    "title": title,
-                    "state": (t.state or "backlog").lower(),
-                    "priority": (t.priority or "").lower(),
-                    "tags": tags,
-                    "assigned_to": t.assigned_to or "",
-                    "next_action": str(meta.get("next_action", "") or ""),
-                    "waiting_for": str(meta.get("waiting_for", "") or ""),
-                    "created": created,
-                    "waiting_since": waiting_since,
-                    "task_type": task_type,
-                    "depends": depends,
-                    "age_days": age_days,
-                    "age_label": _format_age(age_days),
-                    "path": f"tasks/{t.path.name}",
-                    "body": body,
-                    "page_url": task_page_path(t.name),
-                }
-            )
-    else:
-        # gptodo not installed — fall back to manual frontmatter parsing
-        for md_file in sorted(tasks_dir.glob("*.md")):
-            if md_file.name.lower() == "readme.md":
-                continue
-            entry = _task_to_dict(md_file)
-            if entry is not None:
-                tasks.append(entry)
+    for store_name, tasks_dir in store_dirs:
+        if _gptodo_load_tasks is not None:
+            for t in _gptodo_load_tasks(tasks_dir):
+                if t.path.name.lower() in ("readme.md", "index.md"):
+                    continue
+                if not t.metadata:
+                    continue  # Skip files without YAML frontmatter
+                # Title lives in the markdown body, not in TaskInfo.
+                # Read the file once to avoid a second parse_frontmatter call.
+                content = t.path.read_text(errors="replace")
+                try:
+                    body = split_frontmatter(content)[1]
+                except ValueError:
+                    body = ""
+                title = extract_title(body, t.name.replace("-", " ").title())
+                raw_tags = t.tags or []
+                if isinstance(raw_tags, str):
+                    raw_tags = [raw_tags]
+                tags = [str(tag) for tag in raw_tags]  # full list; templates cap display
+                meta = t.metadata or {}
+                created = _parse_date_field(meta.get("created"))
+                waiting_since = _parse_date_field(meta.get("waiting_since"))
+                task_type = str(meta.get("task_type", "") or "").lower()
+                raw_depends = meta.get("depends", [])
+                if isinstance(raw_depends, str):
+                    raw_depends = [raw_depends]
+                elif not isinstance(raw_depends, list):
+                    raw_depends = []
+                depends = [str(d) for d in raw_depends]
+                age_days = _age_days(created)
+                tasks.append(
+                    {
+                        "id": t.name,
+                        "store": store_name,
+                        "title": title,
+                        "state": (t.state or "backlog").lower(),
+                        "priority": (t.priority or "").lower(),
+                        "tags": tags,
+                        "assigned_to": t.assigned_to or "",
+                        "next_action": str(meta.get("next_action", "") or ""),
+                        "waiting_for": str(meta.get("waiting_for", "") or ""),
+                        "created": created,
+                        "waiting_since": waiting_since,
+                        "task_type": task_type,
+                        "depends": depends,
+                        "age_days": age_days,
+                        "age_label": _format_age(age_days),
+                        "path": _task_source_path(t.path, workspace, store=store_name),
+                        "body": body,
+                        "page_url": task_page_path(t.name, store=store_name),
+                    }
+                )
+        else:
+            # gptodo not installed — fall back to manual frontmatter parsing
+            for md_file in sorted(tasks_dir.glob("*.md")):
+                if md_file.name.lower() in ("readme.md", "index.md"):
+                    continue
+                entry = _task_to_dict(md_file, store=store_name, workspace=workspace)
+                if entry is not None:
+                    tasks.append(entry)
 
+    reject_casefolded_task_id_collisions(tasks)
     tasks.sort(key=lambda t: (_STATE_ORDER.get(t["state"], 99), t["title"]))
     return tasks
 
@@ -988,8 +1255,12 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
     skills = []
     for skill_md in sorted(skills_dir.rglob("SKILL.md")):
         fm, body = parse_frontmatter(skill_md)
-        name = fm.get("name", skill_md.parent.name.replace("-", " ").title())
+        name = fm.get("name")
+        if not isinstance(name, str) or not name:
+            name = skill_md.parent.name.replace("-", " ").title()
         description = fm.get("description", "")
+        if not isinstance(description, str):
+            description = ""
         if description:
             # Normalize multiline descriptions to a single short summary line.
             # YAML block scalars (description: |) can span multiple lines and include
@@ -1026,6 +1297,59 @@ def scan_skills(workspace: Path, source: str = "") -> list[dict]:
         skills.append(entry)
 
     return skills
+
+
+def scan_community_plugins(workspace: Path) -> list[dict]:
+    """Load community/external gptme extensions from community_plugins.json.
+
+    Prefers ``docs/community_plugins.json`` (fetch-script default, gitignored
+    generated artifact) and falls back to the repo-root path used before #1449.
+    Missing file → empty list (graceful degradation).
+
+    The JSON file has this shape::
+
+        {
+            "fetched_at": "2026-06-29T00:00:00Z",
+            "entries": [
+                {
+                    "name": "owner/repo",
+                    "type": "plugin",          # plugin | skill | mcp-server
+                    "description": "...",
+                    "url": "https://github.com/owner/repo",
+                    "stars": 42,
+                    "language": "Python",
+                    "topics": ["gptme-plugin"]
+                },
+                ...
+            ]
+        }
+    """
+    candidates = (
+        workspace / "docs" / "community_plugins.json",
+        workspace / "community_plugins.json",
+    )
+    json_path = next((path for path in candidates if path.exists()), None)
+    if json_path is None:
+        return []
+    try:
+        data = json.loads(json_path.read_text())
+        entries = list(data.get("entries", []))
+        for entry in entries:
+            if not isinstance(entry, dict) or "url" not in entry:
+                continue
+            value = entry["url"]
+            url = value.strip() if isinstance(value, str) else ""
+            try:
+                parsed = urlparse(url)
+                valid = parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+            except ValueError:
+                valid = False
+            # Keep extension metadata visible even when its link is unusable.
+            entry["url"] = url if valid else ""
+        return entries
+    except Exception as exc:
+        logger.warning("Failed to load %s: %s", json_path, exc)
+        return []
 
 
 def scan_readme(workspace: Path) -> dict:
@@ -1321,8 +1645,7 @@ def generate_sparkline_svg(
             polyline + f" {last_x:.1f},{height - pad:.1f} {first_x:.1f},{height - pad:.1f}"
         )
         svg_parts.append(
-            f'<polygon points="{fill_points}" '
-            f'fill="{color}" fill-opacity="0.15" stroke="none"/>'
+            f'<polygon points="{fill_points}" fill="{color}" fill-opacity="0.15" stroke="none"/>'
         )
 
     svg_parts.append(
@@ -1532,6 +1855,9 @@ def collect_workspace_data(
     workspace: Path,
     include_sessions: bool = False,
     sessions_days: int = 30,
+    omit_terminal_tasks: bool = True,
+    *,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Collect all workspace data into a dict suitable for JSON export or rendering.
 
@@ -1550,6 +1876,11 @@ def collect_workspace_data(
         it is absent.
     sessions_days:
         How many days back to scan for sessions (default 30).
+    omit_terminal_tasks:
+        When *True* (default), exclude ``done`` and ``cancelled`` tasks from the
+        output to bound the initial HTML/JSON payload.  The full task count is
+        preserved in ``stats.total_tasks_all`` so the UI can show "N of M".
+        Pass *False* to include all tasks (e.g. for archival exports).
     """
     config = read_workspace_config(workspace)
     agent_urls = read_agent_urls(workspace)
@@ -1560,6 +1891,7 @@ def collect_workspace_data(
     plugins = scan_plugins(workspace, enabled_plugins=enabled_plugins)
     packages = scan_packages(workspace)
     skills = scan_skills(workspace)
+    community_plugins = scan_community_plugins(workspace)
 
     # Scan submodules for additional content
     submodules = detect_submodules(workspace)
@@ -1650,10 +1982,21 @@ def collect_workspace_data(
             journal["gh_url"] = github_blob_url(gh_repo_url, journal["path"])
 
     # Scan tasks
-    tasks = scan_tasks(workspace)
+    tasks = scan_tasks(workspace, task_stores_from_env=task_stores_from_env)
     if gh_repo_url:
         for task in tasks:
-            task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
+            if task["path"]:
+                task["gh_url"] = github_blob_url(gh_repo_url, task["path"])
+
+    # Filter terminal tasks to bound payload size.
+    # done/cancelled tasks are the vast majority in mature workspaces; they are
+    # preserved on their own detail pages and excluded only from the index listing
+    # and JSON export — their detail pages are always generated.
+    _TERMINAL_STATES = {"done", "cancelled"}
+    total_tasks_all = len(tasks)
+    tasks_index = (
+        [t for t in tasks if t["state"] not in _TERMINAL_STATES] if omit_terminal_tasks else tasks
+    )
 
     # Scan knowledge summaries (daily/weekly/monthly)
     summaries = scan_summaries(workspace, limit=20)
@@ -1675,9 +2018,9 @@ def collect_workspace_data(
     # Scan KPI data from state files
     kpi = scan_kpi_data(workspace, days=sessions_days)
 
-    # Compute task state counts for stats
+    # Compute task state counts for stats (using index tasks, not all tasks)
     task_states: dict[str, int] = {}
-    for task in tasks:
+    for task in tasks_index:
         s = task["state"]
         task_states[s] = task_states.get(s, 0) + 1
 
@@ -1689,10 +2032,13 @@ def collect_workspace_data(
         "total_guidance": len(guidance),
         "total_sessions": len(sessions),
         "total_journals": len(journals),
-        "total_tasks": len(tasks),
+        "total_tasks": len(tasks_index),
+        "total_tasks_all": total_tasks_all,
+        "tasks_filtered": omit_terminal_tasks and (total_tasks_all > len(tasks_index)),
         "task_states": task_states,
         "total_summaries": total_summaries_count,
         "lesson_categories": lesson_categories,
+        "total_community_plugins": len(community_plugins),
     }
 
     workspace_name = config.get("agent_name", workspace.resolve().name)
@@ -1710,6 +2056,7 @@ def collect_workspace_data(
         "sessions": sessions,
         "journals": journals,
         "tasks": tasks,
+        "tasks_index": tasks_index,
         "summaries": summaries,
         "stats": stats,
         "lesson_categories": lesson_categories,
@@ -1717,7 +2064,26 @@ def collect_workspace_data(
         "submodules": submodule_names,
         "sources": sources,
         "kpi": kpi,
+        "community_plugins": community_plugins,
     }
+
+
+_KNOWN_PRIORITIES = ("high", "medium", "low")
+
+
+def _priority_options(priorities: Iterable[str]) -> list[str]:
+    """Priority chips for the task index, in sort order.
+
+    Known priorities come first, then any other value present (e.g. ``urgent``)
+    alphabetically, then ``""`` (no priority) last. Every present value gets a
+    chip, so pressing a chip never hides a task that no chip can bring back.
+    A literal ``none`` priority is no priority: the URL already uses ``none``
+    as the token for ``""``, so a separate chip could not round-trip.
+    """
+    present = {"" if p == "none" else p for p in priorities}
+    known = [p for p in _KNOWN_PRIORITIES if p in present]
+    other = sorted(present - set(_KNOWN_PRIORITIES) - {""})
+    return known + other + ([""] if "" in present else [])
 
 
 def generate(
@@ -1727,6 +2093,10 @@ def generate(
     include_sessions: bool = False,
     sessions_days: int = 30,
     base_url: str = "",
+    omit_terminal_tasks: bool = True,
+    *,
+    codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> dict:
     """Generate static HTML dashboard from workspace.
 
@@ -1748,11 +2118,28 @@ def generate(
     )
 
     data = collect_workspace_data(
-        workspace, include_sessions=include_sessions, sessions_days=sessions_days
+        workspace,
+        include_sessions=include_sessions,
+        sessions_days=sessions_days,
+        omit_terminal_tasks=omit_terminal_tasks,
+        task_stores_from_env=task_stores_from_env,
     )
 
+    if codesize is not None:
+        data["codesize"] = codesize
+
     template = env.get_template("index.html")
-    readme_html = render_markdown_to_html(data["readme"]["body"]) if data.get("readme") else ""
+    readme_html = (
+        render_body_html(
+            data["readme"]["body"],
+            source_path="README.md",
+            page_map=build_page_map(data),
+            root_prefix="",
+            gh_repo_url=data.get("gh_repo_url", ""),
+        )
+        if data.get("readme")
+        else ""
+    )
 
     # Resolve effective base URL for feed generation and autodiscovery link.
     # base_url="-" suppresses feed generation entirely.
@@ -1766,10 +2153,20 @@ def generate(
 
     feed_url = (effective_base_url.rstrip("/") + "/feed.xml") if effective_base_url else ""
 
-    index_html = template.render(**data, readme_html=readme_html, feed_url=feed_url)
+    # Pass tasks_index as tasks so the template's listing only shows non-terminal tasks.
+    # data["tasks"] (all tasks) is still used below to generate every task's detail page.
+    template_ctx = {k: v for k, v in data.items() if k != "tasks"}
+    index_html = template.render(
+        **template_ctx, tasks=data["tasks_index"], readme_html=readme_html, feed_url=feed_url
+    )
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "index.html").write_text(index_html)
+
+    # Map repo-relative source paths -> generated pages, so relative links inside
+    # detail-page bodies point at real destinations instead of raw .md files.
+    page_map = build_page_map(data)
+    gh_repo_url = data.get("gh_repo_url", "")
 
     # Generate per-item detail pages for the unified guidance list (lessons + skills)
     guidance_template = env.get_template("guidance.html")
@@ -1782,28 +2179,100 @@ def generate(
         item_html = guidance_template.render(
             workspace_name=data["workspace_name"],
             item=item,
-            body_html=render_markdown_to_html(item["body"]),
+            body_html=render_body_html(
+                item["body"],
+                source_path=(
+                    f"lessons/{item['path']}"
+                    if item.get("kind") == "lesson"
+                    else f"{item['path']}/SKILL.md"
+                ),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(item) if item.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / item["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
         page_path.write_text(item_html)
 
+    # Dependency IDs are not necessarily generated pages: archived tasks are
+    # omitted by the scanner. Prefer emitted pages, then existing source files.
+    dependency_urls, dependency_urls_by_store = build_dependency_maps(data["tasks"])
+    dependency_sources: dict[str, str] = {}
+    if gh_repo_url and (workspace / "tasks").is_dir():
+        for path in sorted((workspace / "tasks").rglob("*.md")):
+            dependency_sources.setdefault(
+                path.stem, github_blob_url(gh_repo_url, path.relative_to(workspace).as_posix())
+            )
+
     # Generate per-task detail pages
     task_template = env.get_template("task.html")
     for task in data["tasks"]:
-        # page_url is e.g. "tasks/my-task.html" (depth=1) → root_prefix="../"
         depth = len(Path(task["page_url"]).parts) - 1
         root_prefix = "../" * depth
         task_html = task_template.render(
             workspace_name=data["workspace_name"],
             task=task,
-            body_html=render_markdown_to_html(task["body"]),
+            dependency_links=resolve_dependency_links(
+                task, root_prefix, dependency_urls, dependency_urls_by_store, dependency_sources
+            ),
+            body_html=render_body_html(
+                task["body"],
+                source_path=task.get("path", ""),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(task) if task.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / task["page_url"]
         page_path.parent.mkdir(parents=True, exist_ok=True)
         page_path.write_text(task_html)
+
+    # Generate the full task listing at tasks/index.html.
+    # The dashboard index links here ("Browse all N tasks") because its own listing
+    # omits terminal tasks; without this page that link is a broken static target.
+    if data["tasks"]:
+        tasks_index_template = env.get_template("tasks_index.html")
+        # Include the state in the local sort key so custom states (which all share
+        # the fallback order) stay contiguous for groupby.
+        grouped_tasks = sorted(
+            data["tasks"],
+            key=lambda task: (
+                _STATE_ORDER.get(task["state"], 99),
+                task["state"],
+                task["title"],
+            ),
+        )
+        task_groups = []
+        used_state_slugs: set[str] = set()
+        for state, group in groupby(grouped_tasks, key=lambda task: task["state"]):
+            base_slug = slugify_heading(state)
+            state_slug = base_slug
+            duplicate_index = 1
+            while state_slug in used_state_slugs:
+                state_slug = f"{base_slug}-{duplicate_index}"
+                duplicate_index += 1
+            used_state_slugs.add(state_slug)
+            task_groups.append({"state": state, "state_slug": state_slug, "tasks": list(group)})
+        tag_counts = Counter(tag for task in data["tasks"] for tag in task["tags"])
+        tasks_index_html = tasks_index_template.render(
+            workspace_name=data["workspace_name"],
+            tasks=data["tasks"],
+            task_groups=task_groups,
+            # Filter-control options for the client-side filter/sort toolbar.
+            tag_counts=sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])),
+            assignees=sorted(
+                {task["assigned_to"] for task in data["tasks"] if task["assigned_to"]}
+            ),
+            priorities=_priority_options(task["priority"] for task in data["tasks"]),
+            stores=sorted({task["store"] for task in data["tasks"] if task.get("store")}),
+            root_prefix="../",
+        )
+        tasks_index_path = output / "tasks" / "index.html"
+        tasks_index_path.parent.mkdir(parents=True, exist_ok=True)
+        tasks_index_path.write_text(tasks_index_html)
 
     # Generate per-journal detail pages
     journal_template = env.get_template("journal.html")
@@ -1815,7 +2284,13 @@ def generate(
         journal_html = journal_template.render(
             workspace_name=data["workspace_name"],
             journal=journal,
-            body_html=render_markdown_to_html(journal["body"]),
+            body_html=render_body_html(
+                journal["body"],
+                source_path=journal.get("path", ""),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(journal) if journal.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / journal["page_url"]
@@ -1832,7 +2307,13 @@ def generate(
         plugin_html = plugin_template.render(
             workspace_name=data["workspace_name"],
             plugin=plugin,
-            body_html=render_markdown_to_html(plugin["body"]),
+            body_html=render_body_html(
+                plugin["body"],
+                source_path=(f"{plugin['path']}/README.md" if plugin.get("path") else ""),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(plugin) if plugin.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / plugin["page_url"]
@@ -1849,7 +2330,13 @@ def generate(
         pkg_html = package_template.render(
             workspace_name=data["workspace_name"],
             package=pkg,
-            body_html=render_markdown_to_html(pkg["body"]),
+            body_html=render_body_html(
+                pkg["body"],
+                source_path=(f"{pkg['path']}/README.md" if pkg.get("path") else ""),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(pkg) if pkg.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / pkg["page_url"]
@@ -1865,7 +2352,13 @@ def generate(
         summary_html = summary_template.render(
             workspace_name=data["workspace_name"],
             summary=summary,
-            body_html=render_markdown_to_html(summary["body"]),
+            body_html=render_body_html(
+                summary["body"],
+                source_path=summary.get("path", ""),
+                page_map=page_map,
+                root_prefix=root_prefix,
+                gh_repo_url=source_repo_url(summary) if summary.get("source") else gh_repo_url,
+            ),
             root_prefix=root_prefix,
         )
         page_path = output / summary["page_url"]
@@ -1878,10 +2371,14 @@ def generate(
     if effective_base_url:
         sitemap_xml = generate_sitemap(data, effective_base_url)
         (output / "sitemap.xml").write_text(sitemap_xml)
-        print(f"Generated sitemap at {output / 'sitemap.xml'} ({effective_base_url})")
+        print(
+            f"Generated sitemap at {output / 'sitemap.xml'} ({effective_base_url})", file=sys.stderr
+        )
         feed_xml = generate_atom_feed(data, effective_base_url, data["workspace_name"])
         (output / "feed.xml").write_text(feed_xml)
-        print(f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})")
+        print(
+            f"Generated Atom feed at {output / 'feed.xml'} ({effective_base_url})", file=sys.stderr
+        )
 
     stats = data["stats"]
     journal_count = len(data["journals"])
@@ -1890,7 +2387,7 @@ def generate(
     package_page_count = len(packages_with_pages)
     summary_count = len(data["summaries"])
     session_msg = f", {stats['total_sessions']} sessions" if include_sessions else ""
-    print(f"Generated dashboard at {output / 'index.html'}")
+    print(f"Generated dashboard at {output / 'index.html'}", file=sys.stderr)
     print(
         f"  {stats['total_lessons']} lessons ({stats['total_lessons']} detail pages), "
         f"{stats['total_plugins']} plugins ({plugin_page_count} detail pages), "
@@ -1899,7 +2396,8 @@ def generate(
         f"{journal_count} journals ({journal_count} detail pages), "
         f"{task_count} tasks ({task_count} detail pages), "
         f"{summary_count} summaries ({summary_count} detail pages)"
-        f"{session_msg}"
+        f"{session_msg}",
+        file=sys.stderr,
     )
 
     return data
@@ -1910,7 +2408,11 @@ def generate_json(
     output: Path | None = None,
     include_sessions: bool = False,
     sessions_days: int = 30,
+    omit_terminal_tasks: bool = True,
     _data: dict | None = None,
+    *,
+    codesize: dict | None = None,
+    task_stores_from_env: bool = False,
 ) -> str:
     """Generate JSON data dump from workspace.
 
@@ -1923,12 +2425,19 @@ def generate_json(
         _data
         if _data is not None
         else collect_workspace_data(
-            workspace, include_sessions=include_sessions, sessions_days=sessions_days
+            workspace,
+            include_sessions=include_sessions,
+            sessions_days=sessions_days,
+            omit_terminal_tasks=omit_terminal_tasks,
+            task_stores_from_env=task_stores_from_env,
         )
     )
     # Exclude large fields (body, all_keywords) from JSON export — they are only
     # needed for HTML page generation and would bloat data.json unnecessarily.
     _JSON_EXCLUDE = {"body", "all_keywords"}
+    # Additional fields stripped from task entries: verbose prose fields that are
+    # irrelevant for index search/filtering and dominate task payload size.
+    _TASK_JSON_EXTRA_EXCLUDE = _JSON_EXCLUDE | {"next_action", "waiting_for", "depends"}
     export_data = {
         **data,
         "lessons": [
@@ -1951,7 +2460,8 @@ def generate_json(
             for plugin in data["plugins"]
         ],
         "tasks": [
-            {k: v for k, v in task.items() if k not in _JSON_EXCLUDE} for task in data["tasks"]
+            {k: v for k, v in task.items() if k not in _TASK_JSON_EXTRA_EXCLUDE}
+            for task in data["tasks_index"]
         ],
         "packages": [
             {k: v for k, v in pkg.items() if k not in _JSON_EXCLUDE}
@@ -1962,11 +2472,13 @@ def generate_json(
             {k: v for k, v in s.items() if k not in _JSON_EXCLUDE} for s in data["summaries"]
         ],
     }
+    if codesize is not None:
+        export_data["codesize"] = codesize
     json_str = json.dumps(export_data, indent=2)
 
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
         (output / "data.json").write_text(json_str)
-        print(f"Generated data dump at {output / 'data.json'}")
+        print(f"Generated data dump at {output / 'data.json'}", file=sys.stderr)
 
     return json_str

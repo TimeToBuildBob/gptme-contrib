@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 try:
-    import pyaudio  # type: ignore
+    import pyaudio
 
     PYAUDIO_AVAILABLE = True
 except ImportError:
@@ -25,7 +25,7 @@ except ImportError:
     print("Warning: pyaudio not available. Install with: pip install pyaudio")
 
 import click
-import websockets  # type: ignore
+import websockets
 
 
 class LocalVoiceTest:
@@ -153,6 +153,13 @@ class LocalVoiceTest:
                         self._playing = True
                         audio_data = base64.b64decode(audio_b64)
                         stream.write(audio_data)
+                elif data.get("type") == "sound_cue":
+                    audio_b64 = data.get("audio", "")
+                    if audio_b64:
+                        self._playing = True
+                        stream.write(base64.b64decode(audio_b64))
+                        self._playing = False
+                        self._play_ended_at = time.monotonic()
                 elif data.get("type") == "audio_end":
                     self._playing = False
                     self._play_ended_at = time.monotonic()

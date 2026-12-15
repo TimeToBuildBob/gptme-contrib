@@ -239,6 +239,47 @@ def test_response_prompt_defers_to_workspace_persona(
     assert "Avoid controversial topics" not in prompt
 
 
+def test_response_prompt_forbids_reply_when_not_allowed(
+    llm_module: types.ModuleType,
+) -> None:
+    """Reply-restricted tweets get a standalone-post instruction, not a reply.
+
+    The gate must be applied before the metered response call (so the reply is
+    never generated), while still letting the item produce standalone output.
+    """
+    tweet = _base_tweet("An interesting unmentioned post about local-first tools")
+    config: dict[str, Any] = {"templates": {"examples": []}}
+
+    allowed = llm_module.create_response_prompt(
+        tweet, {"action": "respond"}, config, allow_reply=True
+    )
+    blocked = llm_module.create_response_prompt(
+        tweet, {"action": "respond"}, config, allow_reply=False
+    )
+
+    assert "Reply constraint" not in allowed
+    assert "cannot reply to or quote" in blocked
+    assert '"type" to "tweet"' in blocked
+
+
+def test_standalone_constraint_names_the_subject_without_mentioning_author(
+    llm_module: types.ModuleType,
+) -> None:
+    """A standalone post must say what it discusses (ErikBjare/bob#1519).
+
+    All 8 standalone timeline posts in the week to 2026-12-03 read as answers to
+    posts readers never saw ("The grep bias is real", "$1.5B in savings from one
+    AI coding agent"). Name the subject; still never @-mention the author.
+    """
+    tweet = _base_tweet("Ix parses your repository into a persistent system graph")
+    blocked = llm_module.create_response_prompt(
+        tweet, {"action": "respond"}, {"templates": {"examples": []}}, allow_reply=False
+    )
+    assert "Do not @-mention or address the original author" in blocked
+    assert "name what you are discussing" in blocked
+    assert "Do not address or name the original author" not in blocked
+
+
 def test_openrouter_key_resolution_prefers_twitter_specific_key(
     llm_module: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
@@ -267,6 +308,8 @@ def test_reply_with_max_tokens_delegates_when_scoped_key_matches_shared_key(
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
     monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "shared-key")
+    # Set a real API key so the CC-subprocess fallback is not triggered.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-real-key")
 
     expected = llm_module.Message("assistant", "delegated")
     calls: dict[str, Any] = {}
@@ -360,6 +403,125 @@ def test_reply_with_max_tokens_keeps_direct_openrouter_call_for_scoped_override(
     assert result.content == "scoped override"
 
 
+def test_reply_with_max_tokens_uses_cc_subprocess_for_dummy_key(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ANTHROPIC_API_KEY is a dummy placeholder, use CC subprocess fallback."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_TWITTER", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_SOCIAL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
+
+    cc_calls: list[tuple[list[Any], str]] = []
+    expected = llm_module.Message("assistant", "cc response")
+
+    def fake_cc_subprocess(messages: list[Any], model_name: str) -> Any:
+        cc_calls.append((messages, model_name))
+        return expected
+
+    monkeypatch.setattr(llm_module, "_reply_with_cc_subprocess", fake_cc_subprocess)
+    monkeypatch.setattr(
+        llm_module,
+        "reply",
+        lambda *a, **k: pytest.fail("reply() must not be called with dummy key"),
+    )
+
+    messages = [llm_module.Message("user", "hello")]
+    model = "anthropic/claude-sonnet-4-5"
+    result = llm_module._reply_with_max_tokens(messages, model)
+
+    assert result is expected
+    assert len(cc_calls) == 1
+    assert cc_calls[0] == (messages, model)
+
+
+def test_reply_with_max_tokens_uses_cc_subprocess_when_no_key(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ANTHROPIC_API_KEY is absent entirely, use CC subprocess fallback."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_TWITTER", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_SOCIAL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    cc_calls: list[tuple[list[Any], str]] = []
+    expected = llm_module.Message("assistant", "cc response")
+
+    def fake_cc_subprocess(messages: list[Any], model_name: str) -> Any:
+        cc_calls.append((messages, model_name))
+        return expected
+
+    monkeypatch.setattr(llm_module, "_reply_with_cc_subprocess", fake_cc_subprocess)
+    monkeypatch.setattr(
+        llm_module,
+        "reply",
+        lambda *a, **k: pytest.fail("reply() must not be called without key"),
+    )
+
+    messages = [llm_module.Message("user", "hello")]
+    model = "anthropic/claude-sonnet-4-5"
+    result = llm_module._reply_with_max_tokens(messages, model)
+
+    assert result is expected
+    assert len(cc_calls) == 1
+    assert cc_calls[0] == (messages, model)
+
+
+def test_reply_with_cc_subprocess_success(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CC subprocess path builds combined prompt and returns assistant Message."""
+    import subprocess as subprocess_mod
+
+    run_calls: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        run_calls.append({"cmd": cmd, "kwargs": kwargs})
+        return types.SimpleNamespace(
+            returncode=0, stdout="review response\n", stderr=""
+        )
+
+    # subprocess is imported inline inside _reply_with_cc_subprocess; patching
+    # the cached module object is sufficient since all imports share one instance.
+    monkeypatch.setattr(subprocess_mod, "run", fake_run)
+
+    messages = [
+        llm_module.Message("system", "You are a helpful agent."),
+        llm_module.Message("user", "Review this tweet."),
+    ]
+    result = llm_module._reply_with_cc_subprocess(
+        messages, "anthropic/claude-sonnet-4-5"
+    )
+
+    assert result.role == "assistant"
+    assert result.content == "review response"
+    assert len(run_calls) == 1
+    cmd = run_calls[0]["cmd"]
+    assert cmd[0] == "claude"
+    assert "-p" in cmd
+    assert "--no-session-persistence" in cmd
+    assert "--model" in cmd
+    # llm.py strips "anthropic/" prefix before passing to the claude CLI
+    assert "claude-sonnet-4-5" in cmd
+    assert "anthropic/claude-sonnet-4-5" not in cmd
+    # The prompt must travel over stdin rather than argv: real timeline context can
+    # exceed Linux's per-argument limit and fail before Claude starts. With no
+    # positional prompt, `claude -p` reads stdin; a positional "-" is ambiguous.
+    assert cmd == [
+        "claude",
+        "-p",
+        "--no-session-persistence",
+        "--model",
+        "claude-sonnet-4-5",
+    ]
+    prompt_input = run_calls[0]["kwargs"]["input"]
+    assert "You are a helpful agent." in prompt_input
+    assert "Review this tweet." in prompt_input
+
+
 def test_our_handle_in_thread_context_triggers_identity_note(
     llm_module: types.ModuleType,
     eval_config: dict[str, Any],
@@ -419,29 +581,21 @@ def test_thread_context_without_us_does_not_trigger(
     assert "(US — our prior message)" not in prompt
 
 
-def test_substring_handle_triggers_known_false_positive(
+def test_longer_handle_with_our_prefix_is_not_our_mention(
     llm_module: types.ModuleType,
     eval_config: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """@TimeToBuildBobby triggers the note for @TimeToBuildBob — documented false-positive.
+    """@TimeToBuildBobby is a different account: handle matching is boundary-aware.
 
-    The implementation uses `f'@{handle}'` as the needle, which means a
-    longer handle with the short one as a prefix would match. This is a
-    known limitation — document it here so future refactors don't regress
-    behavior silently.
+    The earlier substring needle documented this as a known false positive.
     """
     monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
-    # Tweet mentions a *different* user whose handle starts with ours
     tweet = _base_tweet("@TimeToBuildBobby nice work!")
 
     prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
 
-    # Current behavior: substring match triggers the note.
-    # This is a known false-positive risk but a safer failure mode than the
-    # false-negative IGNOREs we're guarding against. If the implementation
-    # moves to word-boundary matching, update this assertion.
-    assert "IS our account" in prompt
+    assert "IS our account" not in prompt
 
 
 def test_prompt_contains_tweet_text_and_author(
@@ -458,3 +612,571 @@ def test_prompt_contains_tweet_text_and_author(
 
     assert "a very specific string 17d2g" in prompt
     assert "UniqueAuthor17d2g" in prompt
+
+
+# --- Inherited reply-prefix mentions (ErikBjare/bob#1519) ---
+
+_THREAD = [
+    {"author": "ErikBjare", "text": "We shipped a game"},
+    {"author": "TimeToBuildBob", "text": "The puzzle budget is the interesting part"},
+    {"author": "ErikBjare", "text": "Thanks everyone for playing"},
+]
+
+
+def test_reply_prefix_handle_is_inherited_not_typed(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """X prepends thread handles to a reply; that is not a mention typed to us."""
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "text": "@ErikBjare @TimeToBuildBob this is great, love it",
+        "author": "someone",
+        "context": {},
+        "thread_context": _THREAD,
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" not in prompt
+    assert "automatic reply prefix" in prompt
+    assert "IS our account" in prompt
+
+
+def test_handle_typed_in_reply_body_is_direct(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "text": "@ErikBjare @TimeToBuildBob what do you think, @timetobuildbob?",
+        "author": "someone",
+        "context": {},
+        "thread_context": _THREAD,
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" in prompt
+    assert "automatic reply prefix" not in prompt
+
+
+def test_leading_handle_without_thread_stays_direct(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without thread context a leading handle cannot be told apart; keep #663."""
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    prompt = llm_module.create_tweet_eval_prompt(
+        _base_tweet("@TimeToBuildBob hello"), eval_config
+    )
+
+    assert "addressed TO us" in prompt
+
+
+@pytest.mark.parametrize("parent_id", [42, "42"])
+def test_reply_to_our_message_is_direct(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    parent_id: int | str,
+) -> None:
+    """Use the target's reply ID, even when a newer sibling follows the parent."""
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "id": "target",
+        "text": "@TimeToBuildBob not sure that's right",
+        "author": "ErikBjare",
+        "context": {},
+        "thread_context": [
+            {"id": 42, "author": "TimeToBuildBob", "text": "My claim"},
+            {
+                "id": "target",
+                "author": "ErikBjare",
+                "text": "not sure",
+                "replied_to_id": parent_id,
+            },
+            {"id": "sibling", "author": "someone", "text": "Hello"},
+        ],
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" in prompt
+    assert "automatic reply prefix" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("text", "thread"),
+    [
+        ("@ErikBjare @TimeToBuildBob @TimeToBuildBob what do you think?", _THREAD),
+        ("@ErikBjare @TimeToBuildBob @timetobuildbob", _THREAD),
+        ("@ErikBjare @TimeToBuildBob what do you think?", _THREAD[:1]),
+        ("@ErikBjare @AnotherUser @TimeToBuildBob help?", _THREAD),
+    ],
+)
+def test_leading_typed_mention_survives_reply_prefix(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    thread: list[dict[str, str]],
+) -> None:
+    """Repeated or non-thread handles are not part of an inherited prefix."""
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "text": text,
+        "author": "someone",
+        "context": {},
+        "thread_context": thread,
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" in prompt
+    assert "automatic reply prefix" not in prompt
+
+
+def test_latest_thread_entry_is_not_necessarily_reply_parent(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conversation context includes siblings, not just the target's ancestors."""
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "id": "target",
+        "text": "@ErikBjare @TimeToBuildBob great game",
+        "author": "someone",
+        "thread_context": [
+            {"id": "root", "author": "ErikBjare", "text": "My game"},
+            {
+                "id": "target",
+                "author": "someone",
+                "text": "great game",
+                "replied_to_id": "root",
+            },
+            {"id": "sibling", "author": "TimeToBuildBob", "text": "My review"},
+        ],
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" not in prompt
+    assert "possible automatic reply prefix" in prompt
+
+
+def test_leading_mention_without_actual_parent_prefix_is_direct(
+    llm_module: types.ModuleType,
+    eval_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TWITTER_HANDLE", "TimeToBuildBob")
+    tweet = {
+        "id": "target",
+        "text": "@TimeToBuildBob should we ship?",
+        "author": "someone",
+        "thread_context": [
+            {"id": "root", "author": "ErikBjare", "text": "Release?"},
+            {"id": "earlier", "author": "TimeToBuildBob", "text": "My review"},
+            {
+                "id": "target",
+                "author": "someone",
+                "text": "@TimeToBuildBob should we ship?",
+                "replied_to_id": "root",
+            },
+        ],
+    }
+
+    prompt = llm_module.create_tweet_eval_prompt(tweet, eval_config)
+
+    assert "addressed TO us" in prompt
+    assert "automatic reply prefix" not in prompt
+
+
+@pytest.mark.parametrize("style_passed", [None, False])
+def test_style_must_be_reviewed_and_pass_before_auto_approval(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    style_passed: bool | None,
+) -> None:
+    criteria = {
+        "Technical Accuracy": llm_module.ReviewResult(notes="Accurate", passed=True)
+    }
+    if style_passed is not None:
+        criteria["Natural writing style"] = llm_module.ReviewResult(
+            notes="Repeated separator is unnecessary", passed=style_passed
+        )
+    response = llm_module.ReviewResponse(
+        criteria_results=criteria,
+        recommendation="approve",
+        improvements=[],
+        reasoning="All good",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    approved, result = llm_module.verify_draft(
+        {"text": "One point — another point", "type": "tweet"}
+    )
+    assert approved is False
+    assert result.criteria_results["Natural writing style"].passed is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Fixed the timeout. The call now completes.",
+        "The delay was 60 seconds — exactly the configured timeout.",
+    ],
+)
+def test_style_decision_can_approve_clear_prose_with_or_without_a_dash(
+    llm_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            "Natural writing style": llm_module.ReviewResult(
+                notes="Clear, precise punctuation", passed=True
+            )
+        },
+        recommendation="approve",
+        improvements=[],
+        reasoning="Good",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    approved, _ = llm_module.verify_draft({"text": text, "type": "reply"})
+    assert approved is True
+
+
+def test_style_signals_count_authored_thread_not_quoted_context(
+    llm_module: types.ModuleType,
+) -> None:
+    draft = {
+        "text": "A clear sentence.",
+        "type": "thread",
+        "thread": ["One point — another point."],
+        "context": {"original_tweet": {"text": "Quoted — third — party — text"}},
+    }
+    report = llm_module.draft_style_report(draft)
+    assert report["em_dash_count"] == 1
+    assert report["word_count"] > 0
+
+
+def test_reviewer_receives_authored_followups_not_only_aggregate_counts(
+    llm_module: types.ModuleType,
+) -> None:
+    followup = "Unique followup zxqv1234 — unsupported claim — canned conclusion."
+    draft = {
+        "text": "Fixed the bug.",
+        "type": "thread",
+        "thread": [followup],
+        "context": {},
+    }
+    prompt = llm_module.create_review_prompt(draft, {"review": {"required_checks": []}})
+    assert "zxqv1234" in prompt
+    assert "unsupported claim" in prompt
+
+
+@pytest.mark.parametrize("key", ["natural_writing_style", "Natural Writing Style"])
+def test_explicit_style_decision_accepts_normal_criterion_key_formats(
+    llm_module: types.ModuleType, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    response = llm_module.ReviewResponse(
+        criteria_results={
+            key: llm_module.ReviewResult(notes="Deliberate dash", passed=True)
+        },
+        recommendation="approve",
+        improvements=[],
+        reasoning="Clear",
+    )
+    monkeypatch.setattr(llm_module, "review_draft", lambda _: response)
+    approved, _ = llm_module.verify_draft(
+        {"text": "It took 60 seconds — exactly the timeout.", "type": "reply"}
+    )
+    assert approved
+    assert set(response.criteria_results) == {"Natural writing style"}
+
+
+# --- parse_llm_response: reasoning-model output (ErikBjare/bob#1519) ---------
+
+_REVIEW_JSON = """{
+  "criteria_results": {"professional_tone": {"notes": "ok", "passed": true}},
+  "recommendation": "approve",
+  "improvements": [],
+  "reasoning": "fine"
+}"""
+
+
+def _parse_review(llm_module: types.ModuleType, content: str) -> Any:
+    return llm_module.parse_llm_response(
+        content, llm_module.ReviewResponse, llm_module.TaskType.REVIEW
+    )
+
+
+# A complete, answer-shaped object, so the assertion depends on stripping the
+# think block rather than on the scan rejecting a partial draft.
+_THINK_DRAFT_JSON = """{
+  "criteria_results": {"professional_tone": {"notes": "draft", "passed": false}},
+  "recommendation": "reject",
+  "improvements": ["rewrite the opener"],
+  "reasoning": "draft verdict"
+}"""
+
+
+def test_parse_skips_json_inside_think_block(llm_module: types.ModuleType) -> None:
+    """A draft object in a <think> block must not be glued to the real answer.
+
+    Slicing first "{" to last "}" produced "Extra data" and a default reject,
+    which parked an approved blog promotion at 0/3. The draft is a complete
+    ReviewResponse placed *after* the answer, so the test fails if
+    the parser stops skipping think blocks (the draft would win as the
+    last matching object).
+    """
+    content = (
+        _REVIEW_JSON
+        + "\n\nThinking about a revision:\n<think>\n"
+        + _THINK_DRAFT_JSON
+        + "\n</think>\n"
+    )
+    result = _parse_review(llm_module, content)
+    assert result.recommendation == "approve"
+    assert set(result.criteria_results) == {"professional_tone"}
+    assert result.criteria_results["professional_tone"].passed is True
+
+
+def test_parse_skips_stray_braces_in_prose(llm_module: types.ModuleType) -> None:
+    content = "Using the {review} format:\n" + _REVIEW_JSON + "\nDone {ok}."
+    assert _parse_review(llm_module, content).recommendation == "approve"
+
+
+def test_parse_prefers_last_matching_object(llm_module: types.ModuleType) -> None:
+    """A reasoning model may restate the answer; the final object wins."""
+    first = _REVIEW_JSON.replace('"approve"', '"reject"')
+    result = _parse_review(llm_module, first + "\nRevised:\n" + _REVIEW_JSON)
+    assert result.recommendation == "approve"
+
+
+def test_parse_malformed_revision_does_not_resurrect_earlier_answer(
+    llm_module: types.ModuleType,
+) -> None:
+    """A broken revision supersedes the earlier answer instead of being skipped.
+
+    The revision below is answer-shaped but missing "reasoning", so
+    `ReviewResponse.from_dict` raises. Keeping the earlier approval would report
+    an approval the model explicitly revised away.
+    """
+    malformed = """{
+  "criteria_results": {},
+  "recommendation": "reject",
+  "improvements": []
+}"""
+    result = _parse_review(llm_module, _REVIEW_JSON + "\nRevised:\n" + malformed)
+    assert result.recommendation == "reject"
+    assert result.criteria_results == {}
+
+
+def test_parse_ignores_prose_object_with_a_single_answer_key(
+    llm_module: types.ModuleType,
+) -> None:
+    """Prose that mentions one field name must not wipe the real answer."""
+    content = _REVIEW_JSON + '\nNote: {"reasoning": "see above"} is not the answer.'
+    result = _parse_review(llm_module, content)
+    assert result.recommendation == "approve"
+    assert set(result.criteria_results) == {"professional_tone"}
+
+
+def test_parse_falls_back_to_default_without_matching_object(
+    llm_module: types.ModuleType,
+) -> None:
+    result = _parse_review(llm_module, 'no answer here {"unrelated": 1}')
+    assert result.recommendation == "reject"
+    assert result.criteria_results == {}
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        '{"criteria_results": {}, "recommendation": "reject", "improvements": [], "reasoning": "x",}',
+        '{"criteria_results": {}, "recommendation": "reject", "improvements": [], "reasoning": "an "unescaped" quote"}',
+        '{"criteria_results": {}, "recommendation": "reject", "improvements": [], "reasoning": "truncated',
+        '{"recommendation": "reject", "reasoning": "truncated before nested draft", "draft": '
+        + _REVIEW_JSON,
+    ],
+    ids=["trailing-comma", "unescaped-quote", "truncated", "nested-draft"],
+)
+def test_parse_syntax_broken_revision_does_not_resurrect_approval(
+    llm_module: types.ModuleType, revision: str
+) -> None:
+    result = _parse_review(llm_module, _REVIEW_JSON + "\nRevised:\n" + revision)
+    assert result == llm_module.ReviewResponse.default()
+
+
+def test_parse_unquoted_revision_does_not_promote_nested_draft(
+    llm_module: types.ModuleType,
+) -> None:
+    revision = '{recommendation: "reject", "draft": ' + _REVIEW_JSON + "}"
+    result = _parse_review(llm_module, _REVIEW_JSON + "\nRevised:\n" + revision)
+    assert result == llm_module.ReviewResponse.default()
+
+
+def test_parse_preserves_think_tags_in_json_strings(
+    llm_module: types.ModuleType,
+) -> None:
+    response = llm_module.TweetResponse.example()
+    response.text = "Explain <think>private reasoning</think> tags"
+    content = llm_module.json.dumps(llm_module.asdict(response))
+    result = llm_module.parse_llm_response(
+        content, llm_module.TweetResponse, llm_module.TaskType.RESPONSE
+    )
+    assert result == response
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        '{"recommendation": "reject", "reasoning": "Unsupported claim"}',
+        '{"recommendation": "reject"}',
+    ],
+)
+def test_parse_partial_rejection_supersedes_approval(
+    llm_module: types.ModuleType, revision: str
+) -> None:
+    result = _parse_review(llm_module, _REVIEW_JSON + "\nRevised:\n" + revision)
+    assert result == llm_module.ReviewResponse.default()
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "Plan: fill {tweet text} into the format.",
+        "Shape is { ... } as requested.",
+        "Pick from {a, b} or {'a', 'b'}.",
+        "Template: {{text}}",
+        "A stray { brace in prose, then my recommendation: below.",
+    ],
+    ids=["spaced-placeholder", "ellipsis", "set", "double-brace", "stray"],
+)
+def test_parse_ignores_prose_braces_around_answer(
+    llm_module: types.ModuleType, prose: str
+) -> None:
+    result = _parse_review(llm_module, f"{prose}\n{_REVIEW_JSON}\n{prose}")
+    assert result.recommendation == "approve"
+
+
+@pytest.mark.parametrize(
+    "revision",
+    [
+        '{..., "recommendation": "reject"}',
+        "{'recommendation': 'reject'}",
+        '{ // revised\n "recommendation": "reject"}',
+        '{"recommendation" "reject"}',
+    ],
+    ids=["elided", "single-quoted", "commented", "missing-colon"],
+)
+def test_parse_json_like_broken_revision_fails_closed(
+    llm_module: types.ModuleType, revision: str
+) -> None:
+    result = _parse_review(llm_module, _REVIEW_JSON + "\nRevised:\n" + revision)
+    assert result == llm_module.ReviewResponse.default()
+
+
+def test_parse_skips_reasoning_closed_without_opener(
+    llm_module: types.ModuleType,
+) -> None:
+    """Some chat templates put "<think>" in the prompt, so only the closer shows."""
+    reasoning = 'Draft: {"recommendation": "reject", ...} looks wrong.\n</think>\n'
+    result = _parse_review(llm_module, reasoning + _REVIEW_JSON)
+    assert result.recommendation == "approve"
+
+
+def test_parse_drops_draft_from_reasoning_closed_without_opener(
+    llm_module: types.ModuleType,
+) -> None:
+    result = _parse_review(llm_module, _REVIEW_JSON + "\n</think>\nNo verdict.")
+    assert result == llm_module.ReviewResponse.default()
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ["openai-subscription/gpt-6.1-sol", "grok-subscription/grok-4.6"],
+)
+def test_subscription_model_bypasses_openrouter_and_cc(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+) -> None:
+    """A dry OpenRouter wallet must not take down a subscription-model loop.
+
+    With a distinct Twitter key (direct-OpenRouter branch) and a dummy
+    Anthropic key (``claude -p`` branch) both present, a subscription model
+    still has to reach gptme's reply() with the Twitter token cap.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "twitter-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_reply(messages: Any, model: str, **kwargs: Any) -> Any:
+        calls.append((model, kwargs))
+        return llm_module.Message("assistant", "ok")
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("subscription model was sent to claude -p")
+
+    monkeypatch.setattr(llm_module, "reply", fake_reply)
+    monkeypatch.setattr(llm_module, "_reply_with_cc_subprocess", forbidden)
+
+    result = llm_module._reply_with_max_tokens([], model_name)
+
+    assert result.content == "ok"
+    assert calls == [
+        (model_name, {"stream": False, "max_tokens": llm_module.TWITTER_MAX_TOKENS})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model_name", "api_model"),
+    [
+        ("openrouter/deepseek/deepseek-v4.1", "deepseek/deepseek-v4.1"),
+        ("openai/gpt-4o", "openai/gpt-4o"),
+        ("deepseek/deepseek-chat", "deepseek/deepseek-chat"),
+        ("google/gemini-2.5-pro", "google/gemini-2.5-pro"),
+    ],
+)
+def test_openrouter_model_with_scoped_key_keeps_direct_path(
+    llm_module: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    api_model: str,
+) -> None:
+    """The subscription bypass must preserve scoped-key routing and billing."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "shared-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY_TWITTER", "twitter-key")
+    sent: dict[str, Any] = {}
+
+    class _FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            sent.update(kwargs)
+            msg = types.SimpleNamespace(content="direct")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)])
+
+    class _FakeOpenAI:
+        def __init__(self, api_key: str, base_url: str) -> None:
+            sent["api_key"] = api_key
+            self.chat = types.SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setitem(
+        sys.modules, "openai", types.SimpleNamespace(OpenAI=_FakeOpenAI)
+    )
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("OpenRouter model was routed to gptme reply()")
+
+    monkeypatch.setattr(llm_module, "reply", forbidden)
+
+    result = llm_module._reply_with_max_tokens([], model_name)
+
+    assert result.content == "direct"
+    assert sent["api_key"] == "twitter-key"
+    assert sent["model"] == api_model

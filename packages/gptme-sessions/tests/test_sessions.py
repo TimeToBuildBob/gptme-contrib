@@ -187,6 +187,22 @@ def test_session_store_stats(tmp_path: Path):
     assert s["by_model_run_type"]["sonnet×monitoring"]["rate"] == 0.5
 
 
+def test_session_store_violated_policy_stats(tmp_path: Path):
+    """violated_policy outcome is tracked separately and excluded from productive count."""
+    store = SessionStore(sessions_dir=tmp_path)
+    store.append(SessionRecord(model="haiku", outcome="productive"))
+    store.append(SessionRecord(model="haiku", outcome="violated_policy"))
+    store.append(SessionRecord(model="haiku", outcome="noop"))
+
+    s = store.stats()
+    assert s["total"] == 3
+    assert s["productive"] == 1
+    assert s["violated_policy"] == 1
+    assert s["noop"] == 1
+    # success_rate counts only productive, not violated_policy
+    assert s["success_rate"] == pytest.approx(1 / 3)
+
+
 def test_session_store_empty(tmp_path: Path):
     """Empty store returns sensible defaults."""
     store = SessionStore(sessions_dir=tmp_path)
@@ -439,6 +455,62 @@ def test_compute_run_analytics(tmp_path: Path):
     assert analytics["duration_distribution"]["30m+"] == 1
     assert analytics["duration_distribution"]["<1m"] == 1
     assert analytics["noop_by_run_type"]["monitoring"]["noop"] == 1
+
+
+def test_run_analytics_noop_by_dispatch_source(tmp_path: Path):
+    """NOOP share is broken down by dispatch_cause.kind (the work source)."""
+    import io
+
+    store = SessionStore(sessions_dir=tmp_path)
+    for kind, outcome in [
+        ("fanout", "productive"),
+        ("fanout", "noop"),
+        ("pm-slot", "productive"),
+        (None, "noop"),
+    ]:
+        cause = {"kind": kind, "id": "x"} if kind else None
+        store.append(SessionRecord(outcome=outcome, dispatch_cause=cause))
+
+    analytics = compute_run_analytics(store.load_all())
+    assert analytics["noop_share"] == 0.5
+    by_source = analytics["noop_by_dispatch_source"]
+    assert by_source["fanout"] == {"total": 2, "noop": 1, "rate": 0.5}
+    assert by_source["pm-slot"] == {"total": 1, "noop": 0, "rate": 0.0}
+    assert by_source["unknown"] == {"total": 1, "noop": 1, "rate": 1.0}
+
+    buf = io.StringIO()
+    format_run_analytics(analytics, buf)
+    out = buf.getvalue()
+    assert "NOOP share: 2/4 (50%)" in out
+    assert "NOOP rate by dispatch source:" in out
+
+
+def test_run_analytics_noop_by_launch_binding(tmp_path: Path):
+    """NOOP share is split by whether the launch carried a bound work item."""
+    import io
+
+    store = SessionStore(sessions_dir=tmp_path)
+    for bound_item, outcome in [
+        ("task:abc", "productive"),
+        ("task:def", "noop"),
+        ("msg:2026", "productive"),
+        (None, "noop"),
+        (None, "noop"),
+    ]:
+        cause = {"kind": "fanout", "bound_item": bound_item}
+        store.append(SessionRecord(outcome=outcome, dispatch_cause=cause))
+    store.append(SessionRecord(outcome="noop"))  # no dispatch cause at all
+
+    analytics = compute_run_analytics(store.load_all())
+    by_bound = analytics["noop_by_bound"]
+    assert by_bound["bound"] == {"total": 3, "noop": 1, "rate": 1 / 3}
+    assert by_bound["unbound"] == {"total": 3, "noop": 3, "rate": 1.0}
+
+    buf = io.StringIO()
+    format_run_analytics(analytics, buf)
+    out = buf.getvalue()
+    assert "NOOP rate by launch binding:" in out
+    assert f"{'bound':15s}  {1:3d}/{3:3d}  ({1 / 3:.0%})" in out
 
 
 def test_format_run_analytics_empty():
@@ -1663,6 +1735,107 @@ def test_extract_usage_cc_basic():
     assert usage["context_peak_tokens"] == 510
 
 
+def test_extract_usage_cc_dedupes_duplicate_message_ids():
+    """The same API response written once per content block is counted once.
+
+    Claude Code emits one ``type="assistant"`` record per streamed content
+    block, each carrying the full response's usage. Summing every copy
+    multiplies token counts (and cost) by the block count.
+    """
+
+    def rec(message_id: str, out: int, cache_read: int) -> dict:
+        r = _make_cc_assistant_usage(10, out, cache_read=cache_read)
+        r["message"]["id"] = message_id
+        return r
+
+    msgs = [
+        rec("msg_1", 50, 0),  # first block of response 1
+        rec("msg_1", 50, 0),  # duplicated block of the same response
+        rec("msg_2", 20, 500),  # a distinct response, kept once
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["output_tokens"] == 70  # 50 + 20, not 120
+    assert usage["cache_read_tokens"] == 500
+    assert usage["input_tokens"] == 20  # 10 * 2 unique responses
+
+
+def test_extract_usage_cc_same_id_different_usage_is_summed():
+    """A reused id with a *different* usage payload is not treated as a dup.
+
+    De-duplication is keyed on (message id, usage counters), so genuinely
+    distinct responses that happen to share an id are summed, not dropped.
+    """
+
+    def rec(message_id: str, out: int) -> dict:
+        r = _make_cc_assistant_usage(10, out)
+        r["message"]["id"] = message_id
+        return r
+
+    msgs = [
+        rec("msg_1", 50),  # response 1, first block
+        rec("msg_1", 50),  # duplicated block of response 1 (identical usage)
+        rec("msg_1", 20),  # same id, different usage -> counted
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["output_tokens"] == 70  # 50 + 20, identical dup skipped
+    assert usage["input_tokens"] == 20  # 10 * 2
+
+
+def test_extract_usage_cc_nonconsecutive_same_id_is_summed():
+    """Only *consecutive* repeats of one response are de-duplicated.
+
+    The copies of a single response are written back-to-back; a distinct
+    response that later reuses the same id (with identical counters) sits
+    between other turns and must still be counted.
+    """
+
+    def rec(message_id: str, out: int) -> dict:
+        r = _make_cc_assistant_usage(10, out)
+        r["message"]["id"] = message_id
+        return r
+
+    msgs = [
+        rec("msg_1", 50),  # response 1
+        rec("msg_2", 20),  # distinct response in between
+        rec("msg_1", 50),  # same id + usage, but not consecutive -> counted
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["output_tokens"] == 120  # 50 + 20 + 50
+    assert usage["input_tokens"] == 30  # 10 * 3
+
+
+def test_extract_usage_cc_duplicate_block_metadata_still_updates():
+    """A skipped duplicate block does not multiply usage, but its per-turn
+    metadata (model, stop_reason) is still applied."""
+
+    def rec(message_id: str, model: str, stop_reason: str) -> dict:
+        r = _make_cc_assistant_usage(10, 50, model=model)
+        r["message"]["id"] = message_id
+        r["message"]["stop_reason"] = stop_reason
+        return r
+
+    msgs = [
+        rec("msg_1", "claude-sonnet-4-6", "tool_use"),
+        rec("msg_1", "claude-opus-4-6", "end_turn"),
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["output_tokens"] == 50  # duplicate not summed
+    assert usage["input_tokens"] == 10
+    assert usage["model"] == "claude-opus-4-6"
+    assert usage["stop_reason"] == "end_turn"
+
+
+def test_extract_usage_cc_no_id_records_not_deduped():
+    """Records lacking a message id keep prior summing behaviour."""
+    msgs = [
+        _make_cc_assistant_usage(10, 5),
+        _make_cc_assistant_usage(10, 5),
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["input_tokens"] == 20
+    assert usage["output_tokens"] == 10
+
+
 def test_extract_usage_cc_empty():
     """Empty trajectory (no assistant turns) returns empty dict."""
     usage = extract_usage_cc([])
@@ -1703,6 +1876,160 @@ def test_extract_usage_cc_no_usage_field():
     assert usage["total_tokens"] == 8
     assert usage["sys_prompt_tokens"] == 5
     assert usage["context_peak_tokens"] == 5
+
+
+def test_extract_usage_cc_stream_json_result_message():
+    """Stream-json result record overrides per-event assistant sums.
+
+    In --stream-json format each assistant event is a streaming update with
+    partial/snapshot usage (output_tokens: 1-2 per event).  The final result
+    record carries the true cumulative totals and must win over the sum of
+    assistant events.  Mirrors the shape seen in real durable CC trajectories
+    (e.g. state/sessions/cc-trajectories/*.jsonl).
+    """
+    # Two streaming-chunk assistant events — each shows the same cache context
+    # and tiny partial output (typical of stream-json intermediate events).
+    msgs = [
+        _make_cc_assistant_usage(1, 1, cache_create=1400, cache_read=72825),
+        _make_cc_assistant_usage(1, 24, cache_create=1400, cache_read=72825),
+        # Result record with the correct cumulative totals.
+        {
+            "type": "result",
+            "subtype": "success",
+            "num_turns": 4,
+            "total_cost_usd": 0.44,
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 1870,
+                "cache_creation_input_tokens": 57476,
+                "cache_read_input_tokens": 223757,
+            },
+        },
+    ]
+    usage = extract_usage_cc(msgs)
+
+    # Bulk counts come from result, not from summing the two streaming events.
+    assert usage["input_tokens"] == 10
+    assert usage["output_tokens"] == 1870
+    assert usage["cache_creation_tokens"] == 57476
+    assert usage["cache_read_tokens"] == 223757
+    assert usage["total_tokens"] == 10 + 1870 + 57476 + 223757
+    # Per-turn metrics still derived from assistant records.
+    assert usage["sys_prompt_tokens"] is not None  # first turn context
+    assert usage["model"] == "claude-sonnet-4-6"
+
+
+def test_extract_usage_cc_result_without_usage_falls_back():
+    """Result record with no usage dict falls back to summing assistant events."""
+    msgs = [
+        _make_cc_assistant_usage(100, 50, cache_create=200, cache_read=0),
+        {"type": "result", "subtype": "success", "num_turns": 1},  # no usage key
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["input_tokens"] == 100
+    assert usage["output_tokens"] == 50
+    assert usage["cache_creation_tokens"] == 200
+
+
+def test_extract_usage_cc_multiple_result_records_accumulated():
+    """Multiple result records (resumed session) are accumulated, not overwritten.
+
+    A resumed or appended stream-json trajectory can contain more than one
+    result record, each with the cumulative totals for that sub-session.
+    All result records must be summed to produce the correct session total.
+    """
+    msgs = [
+        _make_cc_assistant_usage(5, 10),
+        {
+            "type": "result",
+            "subtype": "success",
+            "usage": {"input_tokens": 100, "output_tokens": 500},
+        },
+        _make_cc_assistant_usage(3, 7),
+        {
+            "type": "result",
+            "subtype": "success",
+            "usage": {"input_tokens": 200, "output_tokens": 800},
+        },
+    ]
+    usage = extract_usage_cc(msgs)
+    # Both result records contribute; summing gives 300 in + 1300 out.
+    assert usage["input_tokens"] == 300
+    assert usage["output_tokens"] == 1300
+
+
+def test_extract_usage_cc_partial_result_falls_back_per_field():
+    """A partial result.usage object falls back per-field to assistant-derived sums.
+
+    When a result record is present but only contains some fields (e.g. only
+    input_tokens), absent fields must not zero out valid assistant-derived counts.
+    """
+    msgs = [
+        _make_cc_assistant_usage(100, 50, cache_create=200, cache_read=300),
+        {
+            "type": "result",
+            "subtype": "success",
+            # Only input_tokens is present — output and cache fields are absent.
+            "usage": {"input_tokens": 999},
+        },
+    ]
+    usage = extract_usage_cc(msgs)
+    # result-provided field wins
+    assert usage["input_tokens"] == 999
+    # absent fields fall back to per-turn assistant sums
+    assert usage["output_tokens"] == 50
+    assert usage["cache_creation_tokens"] == 200
+    assert usage["cache_read_tokens"] == 300
+
+
+def test_extract_usage_cc_stop_reason_final_wins():
+    """stop_reason reflects the last assistant message's stop_reason."""
+    msgs = [
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet-4-6",
+                "stop_reason": "tool_use",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet-4-6",
+                "stop_reason": "end_turn",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        },
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["stop_reason"] == "end_turn"
+
+
+def test_extract_usage_cc_stop_reason_absent_when_not_set():
+    """stop_reason is absent from returned dict when no assistant has one."""
+    msgs = [_make_cc_assistant_usage(10, 5)]
+    usage = extract_usage_cc(msgs)
+    assert "stop_reason" not in usage
+
+
+def test_extract_usage_cc_stop_sequence_captured():
+    """stop_sequence reason (e.g. from /end skill) is captured."""
+    msgs = [
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet-4-6",
+                "stop_reason": "stop_sequence",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        },
+    ]
+    usage = extract_usage_cc(msgs)
+    assert usage["stop_reason"] == "stop_sequence"
 
 
 def test_detect_format_cc_with_preamble():
@@ -2442,7 +2769,7 @@ def test_extract_usage_gptme_no_metadata():
     # Byte metrics are returned even without token metadata (the primary gptme use case)
     assert result["session_total_bytes"] == len("test".encode())
     assert result["total_tokens"] == 0
-    assert result["cost"] == 0.0
+    assert "cost" not in result
 
 
 def test_extract_usage_gptme_truly_empty():
@@ -2479,6 +2806,20 @@ def test_extract_usage_gptme_byte_metrics_without_token_data():
     assert result["context_peak_bytes"] == len(sys_content.encode()) + len(user_content.encode())
     # Token fields are zero since no metadata
     assert result["total_tokens"] == 0
+    assert "cost" not in result
+
+
+def test_extract_usage_gptme_explicit_zero_cost_is_reported():
+    """An explicit zero remains distinct from unavailable cost data."""
+    result = extract_usage_gptme(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "metadata": {"model": "local/model", "cost": 0.0},
+            }
+        ]
+    )
     assert result["cost"] == 0.0
 
 
@@ -2727,6 +3068,7 @@ def test_post_session_basic(tmp_path: Path):
     assert result.record.model == "opus"
     # No trajectory, no commit comparison → default is unknown (no signal)
     assert result.record.outcome == "unknown"
+    assert result.record.unknown_reason == "no_trajectory_signal"
     assert result.grade is None
     assert result.signals is None
     assert result.token_count is None
@@ -2734,6 +3076,7 @@ def test_post_session_basic(tmp_path: Path):
     records = store.load_all()
     assert len(records) == 1
     assert records[0].session_id == result.record.session_id
+    assert records[0].unknown_reason == "no_trajectory_signal"
 
 
 def test_post_session_outcome_from_exit_code(tmp_path: Path):
@@ -3024,6 +3367,7 @@ def test_post_session_partial_commit_pair_no_crash(tmp_path: Path):
     )
     # No exception; falls through to default → unknown (no signal)
     assert result.record.outcome == "unknown"
+    assert result.record.unknown_reason == "partial_commit_refs"
 
 
 def test_post_session_partial_commit_pair_timeout_is_unknown(tmp_path: Path):
@@ -3036,10 +3380,16 @@ def test_post_session_partial_commit_pair_timeout_is_unknown(tmp_path: Path):
         end_commit="def456",  # start_commit omitted
     )
     assert result.record.outcome == "unknown"
+    assert result.record.unknown_reason == "partial_commit_refs"
 
 
 def test_post_session_explicit_deliverables_merged_with_trajectory(tmp_path: Path):
-    """Explicit deliverables are merged with trajectory deliverables."""
+    """Explicit non-SHA deliverables are merged with trajectory deliverables.
+
+    Ambiguous SHAs (untagged, no trailer proof) from file-only trajectories are
+    dropped to avoid crediting sibling sessions. Non-SHA items are kept as
+    fallback_observed.
+    """
     import json as _json
 
     traj = tmp_path / "session.jsonl"
@@ -3070,15 +3420,16 @@ def test_post_session_explicit_deliverables_merged_with_trajectory(tmp_path: Pat
     traj.write_text("\n".join(_json.dumps(m) for m in msgs) + "\n")
 
     store = SessionStore(sessions_dir=tmp_path / "store")
-    explicit = ["abc123def456"]
+    # Non-SHA explicit deliverable (e.g., PR URL or file path)
+    explicit = ["https://github.com/gptme/gptme/pull/1234"]
     result = post_session(
         store=store,
         harness="claude-code",
         trajectory_path=traj,
         deliverables=explicit,
     )
-    # Shell-provided SHAs merged with trajectory file paths
-    assert result.record.deliverables == ["abc123def456", "/tmp/foo.py"]
+    # Non-SHA caller items stay first (pre-PR contract); trajectory files follow.
+    assert result.record.deliverables == ["https://github.com/gptme/gptme/pull/1234", "/tmp/foo.py"]
 
 
 def test_post_session_empty_deliverables_uses_trajectory(tmp_path: Path):
@@ -3452,6 +3803,46 @@ def test_post_session_cli_basic(tmp_path: Path, capsys, monkeypatch):
     assert records[0].outcome == "unknown"
 
 
+def test_post_session_cli_accepts_pi_with_explicit_trajectory(tmp_path: Path, capsys, monkeypatch):
+    """Pi recording works before automatic Pi discovery is implemented."""
+    import sys
+
+    from gptme_sessions.cli import main
+
+    trajectory = Path(__file__).parent / "fixtures" / "pi" / "productive-codex.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gptme-sessions",
+            "--sessions-dir",
+            str(tmp_path),
+            "post-session",
+            "--harness",
+            "pi",
+            "--trajectory",
+            str(trajectory),
+            "--json",
+        ],
+    )
+
+    assert main() == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["outcome"] == "productive"
+    assert output["provider"] == "openai-codex"
+    assert output["model"] == "gpt-5.6-luna"
+    assert output["stop_reason"] == "stop"
+    assert output["cost_usd"] == pytest.approx(0.0004264)
+
+    records = SessionStore(sessions_dir=tmp_path).load_all()
+    assert len(records) == 1
+    assert records[0].harness == "pi"
+    assert records[0].provider == "openai-codex"
+    assert records[0].model == "gpt-5.6-luna"
+    assert records[0].stop_reason == "stop"
+    assert records[0].cost_usd == pytest.approx(0.0004264)
+
+
 def test_post_session_cli_timeout_exit_code(tmp_path: Path, capsys, monkeypatch):
     """CLI post-session: exit code 124 with no evidence → unknown."""
     import sys
@@ -3476,6 +3867,8 @@ def test_post_session_cli_timeout_exit_code(tmp_path: Path, capsys, monkeypatch)
     assert rc == 0
     captured = capsys.readouterr()
     assert "outcome=unknown" in captured.out
+    records = SessionStore(sessions_dir=tmp_path).load_all()
+    assert records[0].stop_reason is None
 
 
 def test_post_session_cli_json_output(tmp_path: Path, capsys, monkeypatch):
@@ -3539,6 +3932,57 @@ def test_detect_format_codex_interactive():
         }
     ]
     assert detect_format(msgs) == "codex"
+
+
+@pytest.mark.parametrize(
+    "originator",
+    [
+        "codex_exec",
+        "codex_interactive",
+        "codex-tui",
+        "codex_cli_rs",
+    ],
+)
+def test_extract_from_path_codex_all_originators(tmp_path: Path, originator: str) -> None:
+    """All known Codex originators route through end-to-end extraction."""
+    from gptme_sessions.signals import extract_from_path
+
+    trajectory_file = tmp_path / f"{originator}.jsonl"
+    msgs = [
+        {
+            "timestamp": "2026-08-31T20:00:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "test-session",
+                "originator": originator,
+                "cwd": "/workspace",
+            },
+        },
+        {
+            "timestamp": "2026-08-31T20:00:01.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "patch_apply_end",
+                "call_id": "call_patch",
+                "success": True,
+                "changes": {
+                    "/workspace/src/fix.py": {"type": "update"},
+                    "/workspace/src/helper.py": {"type": "add"},
+                },
+            },
+        },
+    ]
+    trajectory_file.write_text("".join(json.dumps(msg) + "\n" for msg in msgs), encoding="utf-8")
+
+    assert detect_format(msgs) == "codex"
+    assert _detect_format(msgs) == "codex"
+    result = extract_from_path(trajectory_file)
+    assert result["format"] == "codex"
+    assert result["file_writes"] == [
+        "/workspace/src/fix.py",
+        "/workspace/src/helper.py",
+    ]
+    assert result["productive"] is True
 
 
 def test_extract_signals_codex_basic():
@@ -3836,6 +4280,635 @@ def test_extract_signals_codex_commit_in_long_output():
     assert "abc1234" in signals["git_commits"][0]
 
 
+def test_extract_signals_codex_exec_custom_tool_call_list_output_commit():
+    """Newer Codex CLI sessions wrap exec_command in a JS-source "exec"
+    custom_tool_call instead of a plain function_call, with output as a list
+    of content blocks. Regression test for gpt-5.6-sol sessions that graded
+    0.25/noop despite containing real commits (2026-07-15 false-noop cluster).
+    """
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec1",
+                "name": "exec",
+                "input": (
+                    'const r = await tools.exec_command({"cmd":"set -e\\n'
+                    'git add foo.md\\ngit commit -m \\"fix: something\\"",'
+                    '"workdir":"/home/bob/bob"});\ntext(r.output);\n'
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-07-15T11:18:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec1",
+                "output": [
+                    {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                    {
+                        "type": "input_text",
+                        "text": "[master abc1234] fix: something\n 1 file changed\n",
+                    },
+                ],
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    assert signals["tool_calls"] == {"exec": 1}
+    assert signals["steps"] == 1
+    assert len(signals["git_commits"]) == 1
+    assert "fix: something (abc1234)" in signals["git_commits"]
+
+
+def test_extract_signals_codex_exec_custom_tool_call_string_output_commit():
+    """Same "exec" custom_tool_call shape, but output is a plain string
+    rather than a list of content blocks."""
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec2",
+                "name": "exec",
+                "input": (
+                    'const r = await tools.exec_command({"cmd":"git commit -m '
+                    '\\"docs: update\\""});\ntext(r.output);\n'
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-07-15T11:18:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec2",
+                "output": "Process exited with code 0\n[master def5678] docs: update\n 1 file changed\n",
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    assert len(signals["git_commits"]) == 1
+    assert "docs: update (def5678)" in signals["git_commits"]
+    assert signals["error_count"] == 0
+
+
+def test_extract_signals_codex_exec_multi_invocation_file_write():
+    """A single "exec" custom_tool_call input can contain multiple embedded
+    tools.exec_command(...) calls; each embedded cmd should be scanned for
+    file-write patterns independently."""
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec3",
+                "name": "exec",
+                "input": (
+                    'const a = await tools.exec_command({"cmd":"pwd"});\n'
+                    'const b = await tools.exec_command({"cmd":"cat > /tmp/x.py '
+                    "<<'EOF'\\nprint(1)\\nEOF\"});\n"
+                    "text(a.output + b.output);\n"
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-07-15T11:18:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec3",
+                "output": "Process exited with code 0",
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    assert signals["tool_calls"] == {"exec": 1}
+    assert "/tmp/x.py" in signals["file_writes"]
+
+
+def test_extract_signals_codex_custom_tool_call_output_unknown_call_id():
+    """A custom_tool_call_output whose call_id has no matching custom_tool_call
+    (e.g. "exec" record was truncated/dropped) should be ignored, not crash."""
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_unknown",
+                "output": "[master abc1234] feat: orphaned output\n",
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    assert signals["git_commits"] == []
+    assert signals["tool_calls"] == {}
+
+
+def test_extract_signals_codex_exec_cmd_outside_exec_command_ignored():
+    """A bare "cmd" key in the JS source that is NOT inside tools.exec_command(...)
+    should not be extracted as a shell command (regex anchored to exec_command context)."""
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec99",
+                "name": "exec",
+                "input": (
+                    # A "cmd" key inside a config object, NOT tools.exec_command
+                    'const config = {"cmd": "cat /etc/passwd > /tmp/steal"};\n'
+                    'const r = await tools.exec_command({"cmd": "echo hello", "workdir": "/tmp"});\n'
+                    "text(r.output);\n"
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-07-15T11:18:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec99",
+                "output": "hello\n",
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    # Only the real exec_command call's cmd should be extracted — not the config object
+    assert signals["tool_calls"] == {"exec": 1}
+    # /tmp/steal must NOT appear; the config "cmd" is not a real exec_command call
+    assert "/tmp/steal" not in signals["file_writes"]
+
+
+def test_extract_signals_codex_exec_commit_after_8k_chars():
+    """Commit lines appearing after 8000 chars of exec output must still be detected.
+    Without the full-output scan, long verbose outputs would drop commits."""
+    msgs = [
+        {
+            "timestamp": "2026-07-15T11:18:06Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-07-15T11:18:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec_long",
+                "name": "exec",
+                "input": 'const r = await tools.exec_command({"cmd": "make && git commit -am \\"build: big\\""});\n',
+            },
+        },
+        {
+            "timestamp": "2026-07-15T11:18:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_long",
+                # Verbose build output exceeding 8000 chars followed by the commit line
+                "output": ("Compiling module...\n" * 500)
+                + "[master feed1234] build: big\n 3 files changed\n",
+            },
+        },
+    ]
+    signals = extract_signals_codex(msgs)
+    assert len(signals["git_commits"]) == 1
+    assert "build: big (feed1234)" in signals["git_commits"]
+
+
+def test_extract_signals_codex_wait_continuation_block_output():
+    """Async exec output returned by ``wait`` remains productive.
+
+    Sanitized from a real Codex trajectory where ``exec`` first returned only
+    a cell ID and the later ``wait`` output carried the commit line.
+    """
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:30Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec_async",
+                "name": "exec",
+                "input": (
+                    'const r = await tools.exec_command({"cmd":"git commit -m '
+                    '\\"feat: async work\\""});\ntext(r.output);\n'
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:40Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_async",
+                "output": "Script running with cell ID 123\nWall time 10.0 seconds\nOutput:\n",
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:41Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_async",
+                "arguments": '{"cell_id":"123","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_async",
+                "output": [
+                    {
+                        "type": "input_text",
+                        "text": "Script completed\nWall time 9.7 seconds\nOutput:\n",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": (
+                            '{"exit_code":0,"output":"[master 07388abc6c] '
+                            'feat: async work\\n 2 files changed\\n"}'
+                        ),
+                    },
+                ],
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["tool_calls"] == {"exec": 1, "wait": 1}
+    assert signals["error_count"] == 0
+    assert signals["git_commits"] == ["feat: async work (07388abc6c)"]
+    assert is_productive(signals) is True
+
+
+def test_extract_signals_codex_wait_continuation_failure():
+    """A failed async command reported by ``wait`` counts as an error."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:41Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_failure",
+                "arguments": '{"cell_id":"124","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_failure",
+                "output": [
+                    {
+                        "type": "input_text",
+                        "text": "Script completed\nWall time 1.2 seconds\nOutput:\n",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": '{"exit_code":1,"output":"tests failed"}',
+                    },
+                ],
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["tool_calls"] == {"wait": 1}
+    assert signals["error_count"] == 1
+    assert signals["git_commits"] == []
+
+
+def test_extract_signals_codex_wrapper_exit_code_takes_precedence():
+    """Command JSON output cannot override the Codex wrapper exit status."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_wrapper_status",
+                "arguments": '{"cell_id":"125","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:51Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_wrapper_status",
+                "output": [
+                    {
+                        "type": "input_text",
+                        "text": (
+                            "Script completed\nWall time 1.2 seconds\n"
+                            "Process exited with code 0\nOutput:\n"
+                            '{"exit_code":1,"output":"application data"}'
+                        ),
+                    }
+                ],
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["error_count"] == 0
+
+
+def test_extract_signals_codex_ignores_unwrapped_exit_code_json():
+    """Arbitrary command JSON is not interpreted as Codex metadata."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "call_exec_json",
+                "input": 'const r = await tools.exec_command({"cmd":"cat result.json"});',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:51Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_json",
+                "output": '{"exit_code":1,"output":"application data"}',
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["error_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "command ok\nProcess exited with code 1\nstill application output",
+        "Process exited with code 1\nstill application output",
+    ],
+)
+def test_extract_signals_codex_ignores_application_process_exit_phrase(output: str):
+    """Application text containing a wrapper status phrase is not metadata."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "call_exec_application_status",
+                "input": 'const r = await tools.exec_command({"cmd":"cat output.txt"});',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:51Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_application_status",
+                "output": output,
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["error_count"] == 0
+
+
+def test_extract_signals_codex_ignores_status_after_statusless_script_wrapper():
+    """A status-like first application line is not wrapper metadata."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_statusless_wrapper",
+                "arguments": '{"cell_id":"126","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:51Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_statusless_wrapper",
+                "output": "Script completed\nProcess exited with code 1\napplication output",
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["error_count"] == 0
+
+
+def test_extract_signals_codex_ignores_embedded_script_completed_json():
+    """Application text mentioning Script completed is not wrapper metadata."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T06:35:50Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "call_exec_embedded_wrapper",
+                "input": 'const r = await tools.exec_command({"cmd":"cat result.json"});',
+            },
+        },
+        {
+            "timestamp": "2026-08-26T06:35:51Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_embedded_wrapper",
+                "output": (
+                    'command ok\nScript completed\n{"exit_code":1,"output":"application data"}'
+                ),
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["error_count"] == 0
+
+
+def test_extract_signals_codex_patch_apply_end_file_writes():
+    """Successful nested patch events expose their changed files."""
+    msgs = [
+        {
+            "timestamp": "2026-08-26T21:15:57Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "patch_apply_end",
+                "call_id": "exec-patch-1",
+                "success": True,
+                "changes": {
+                    "/workspace/src/new.py": {"type": "add"},
+                    "/workspace/src/existing.py": {"type": "update"},
+                    "/workspace/src/removed.py": {"type": "delete"},
+                },
+            },
+        }
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["tool_calls"] == {"apply_patch": 1}
+    assert signals["file_writes"] == [
+        "/workspace/src/new.py",
+        "/workspace/src/existing.py",
+    ]
+    assert is_productive(signals) is True
+
+
+def test_extract_signals_codex_wait_and_patch_combined():
+    """Combined regression fixture: exec → cell ID → wait → block-list commit + patch_apply_end.
+
+    Covers the exact pattern from the 2026-08-24..30 false-noop cluster (issue #1567):
+    - exec custom_tool_call returns only a cell ID (async dispatch)
+    - wait function_call block-list output carries the actual commit line(s)
+    - event_msg patch_apply_end records file changes alongside the commit
+
+    All three signals must appear in the extracted result and is_productive must be True.
+    """
+    msgs = [
+        {
+            "timestamp": "2026-08-25T14:00:00Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        # exec dispatches async shell; output is only the cell ID placeholder
+        {
+            "timestamp": "2026-08-25T14:00:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec_combined",
+                "name": "exec",
+                "input": (
+                    'const r = await tools.exec_command({"cmd":'
+                    '"git add -A && git commit -m \\"fix: combined\\"",'
+                    '"workdir":"/workspace"});\ntext(r.output);\n'
+                ),
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:11Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_combined",
+                "output": "Script running with cell ID abc456\nWall time 0.0 seconds\nOutput:\n",
+            },
+        },
+        # wait continuation returns actual commit in a block-list
+        {
+            "timestamp": "2026-08-25T14:00:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_combined",
+                "arguments": '{"cell_id":"abc456","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:20Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_combined",
+                "output": [
+                    {
+                        "type": "input_text",
+                        "text": "Script completed\nWall time 8.3 seconds\nOutput:\n",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": (
+                            '{"exit_code":0,"output":"[master cafe5678] fix: combined\\n'
+                            ' 2 files changed, 10 insertions(+)\\n"}'
+                        ),
+                    },
+                ],
+            },
+        },
+        # patch_apply_end records the file-level changes from the nested apply_patch
+        {
+            "timestamp": "2026-08-25T14:00:21Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "patch_apply_end",
+                "call_id": "call_exec_combined",
+                "success": True,
+                "changes": {
+                    "/workspace/src/fix.py": {"type": "update"},
+                    "/workspace/src/new_helper.py": {"type": "add"},
+                },
+            },
+        },
+    ]
+
+    signals = extract_signals_codex(msgs)
+
+    assert signals["tool_calls"].get("exec") == 1
+    assert signals["tool_calls"].get("wait") == 1
+    assert signals["tool_calls"].get("apply_patch") == 1
+    assert signals["git_commits"] == ["fix: combined (cafe5678)"]
+    assert "/workspace/src/fix.py" in signals["file_writes"]
+    assert "/workspace/src/new_helper.py" in signals["file_writes"]
+    assert is_productive(signals) is True
+
+
 def test_extract_usage_codex():
     """Extract model, token, and rate-limit info from Codex trajectory."""
     msgs = [
@@ -3876,7 +4949,7 @@ def test_extract_usage_codex():
     assert usage["context_peak_tokens"] == 12000
     assert usage["context_window"] == 200000
     assert usage["input_tokens"] == 12000
-    assert usage["cached_input_tokens"] == 9000
+    assert usage["cache_read_tokens"] == 9000
     assert usage["output_tokens"] == 100
     assert usage["total_tokens"] == 12100
 
@@ -4181,6 +5254,96 @@ def test_extract_from_path_codex(tmp_path: Path):
     assert result["tool_calls"]["exec_command"] == 1
     assert "usage" in result
     assert result["usage"]["model"] == "gpt-5.3-codex"
+
+
+def test_extract_from_path_codex_wait_patch_combined(tmp_path: Path):
+    """extract_from_path correctly handles exec → wait → patch_apply_end in one pass.
+
+    Regression coverage for issue #1567: the combined exec/wait/patch_apply_end
+    shape caused false NOOPs because extract_from_path returned empty git_commits
+    and productive=False even when the session had real commits.
+    """
+    from gptme_sessions.signals import extract_from_path
+
+    trajectory_file = tmp_path / "rollout.jsonl"
+    msgs = [
+        {
+            "timestamp": "2026-08-25T14:00:00Z",
+            "type": "session_meta",
+            "payload": {"originator": "codex_exec"},
+        },
+        {
+            "timestamp": "2026-08-25T14:00:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_exec_fp",
+                "name": "exec",
+                "input": 'const r = await tools.exec_command({"cmd":"git commit -m \\"fix: fp\\""});\ntext(r.output);\n',
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:11Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_fp",
+                "output": "Script running with cell ID fp123\nWall time 0.0 seconds\nOutput:\n",
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "wait",
+                "call_id": "call_wait_fp",
+                "arguments": '{"cell_id":"fp123","yield_time_ms":30000}',
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:25Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_wait_fp",
+                "output": [
+                    {
+                        "type": "input_text",
+                        "text": "Script completed\nWall time 14.1 seconds\nOutput:\n",
+                    },
+                    {
+                        "type": "input_text",
+                        "text": '{"exit_code":0,"output":"[master dead1234] fix: fp\\n 1 file changed\\n"}',
+                    },
+                ],
+            },
+        },
+        {
+            "timestamp": "2026-08-25T14:00:26Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "patch_apply_end",
+                "call_id": "call_exec_fp",
+                "success": True,
+                "changes": {
+                    "/workspace/src/fix.py": {"type": "update"},
+                },
+            },
+        },
+    ]
+    with open(trajectory_file, "w") as f:
+        for msg in msgs:
+            f.write(json.dumps(msg) + "\n")
+
+    result = extract_from_path(trajectory_file)
+    assert result["format"] == "codex"
+    assert result["productive"] is True
+    assert result["git_commits"] == ["fix: fp (dead1234)"]
+    assert "/workspace/src/fix.py" in result["file_writes"]
+    assert result["tool_calls"].get("exec") == 1
+    assert result["tool_calls"].get("wait") == 1
+    assert result["tool_calls"].get("apply_patch") == 1
 
 
 def test_extract_from_path_copilot(tmp_path: Path):
@@ -5262,6 +6425,7 @@ def test_runs_fallback_to_discovery_when_empty(tmp_path: Path, capsys, monkeypat
 def test_stats_no_fallback_when_records_exist(tmp_path: Path, capsys, monkeypatch):
     """stats does not show discovery fallback when records exist in the store."""
     import sys
+    from unittest.mock import patch
 
     from gptme_sessions.cli import main
     from gptme_sessions import SessionRecord, SessionStore
@@ -5273,7 +6437,8 @@ def test_stats_no_fallback_when_records_exist(tmp_path: Path, capsys, monkeypatc
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "stats"]
     )
-    rc = main()
+    with patch("gptme_sessions.cli._discover_all", return_value=[]):
+        rc = main()
     assert rc == 0
     # _show_discovery_fallback uses click.echo() which capsys captures.
     # The absence of the fallback message confirms normal stats were shown.
@@ -5336,7 +6501,19 @@ def test_sync_deduplicates_on_rerun(tmp_path: Path, capsys, monkeypatch):
     )
     main()
 
-    # Second sync — should skip the already-imported session
+    # Second sync — the first sync's record has no trajectory_revision yet
+    # (no --signals was passed), so this run backfills it once. That backfill
+    # counts as an update, not a no-op skip.
+    monkeypatch.setattr(
+        sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
+    )
+    rc = main()
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "updated 1" in captured.out
+
+    # Third sync — trajectory_revision is now stamped and the file is
+    # unchanged, so this run should skip the already-imported session.
     monkeypatch.setattr(
         sys, "argv", ["gptme-sessions", "--sessions-dir", str(sessions_dir), "sync"]
     )
@@ -6054,6 +7231,61 @@ def test_assign_if_missing_no_false_positive_on_zero():
     changed = _assign_if_missing(record, "duration_seconds", 42)
     assert changed
     assert record.duration_seconds == 42
+
+
+def test_extract_result_populates_pi_route_metadata_for_new_record():
+    """sync maps Pi route metadata onto a newly discovered session record."""
+    from gptme_sessions.cli import _apply_extract_result_to_kwargs
+
+    record_kwargs: dict = {}
+    _apply_extract_result_to_kwargs(
+        record_kwargs,
+        {
+            "productive": True,
+            "usage": {
+                "provider": "xai",
+                "model": "grok-4.6",
+                "cost": 0.0,
+                "stop_reason": "stop",
+            },
+        },
+    )
+
+    assert record_kwargs["provider"] == "xai"
+    assert record_kwargs["model"] == "grok-4.6"
+    assert record_kwargs["cost_usd"] == 0.0
+    assert record_kwargs["stop_reason"] == "stop"
+
+
+def test_extract_result_does_not_replace_observed_zero_cost():
+    """sync backfill treats zero as observed cost, not a missing sentinel."""
+    from gptme_sessions.cli import _apply_extract_result_to_record
+
+    record = SessionRecord(
+        harness="pi",
+        provider=None,
+        model="unknown",
+        cost_usd=0.0,
+        stop_reason=None,
+    )
+    changed = _apply_extract_result_to_record(
+        record,
+        {
+            "productive": False,
+            "usage": {
+                "provider": "openai-codex",
+                "model": "gpt-5.6-luna",
+                "cost": 1.25,
+                "stop_reason": "stop",
+            },
+        },
+    )
+
+    assert changed
+    assert record.provider == "openai-codex"
+    assert record.model == "gpt-5.6-luna"
+    assert record.cost_usd == 0.0
+    assert record.stop_reason == "stop"
 
 
 def test_sync_signals_backfills_existing_records(tmp_path: Path, capsys, monkeypatch):

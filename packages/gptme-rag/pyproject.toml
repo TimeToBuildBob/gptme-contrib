@@ -1,0 +1,97 @@
+[project]
+name = "gptme-rag"
+version = "0.5.1"
+description = "ChromaDB-based RAG (Retrieval-Augmented Generation) for gptme agents"
+authors = [
+    {name = "gptme contributors", email = "gptme@superuserlabs.org"}
+]
+license = "MIT"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["rag", "gptme", "chromadb", "embeddings", "semantic-search", "context-management"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Text Processing :: General",
+]
+dependencies = ["regex>=2024.11.6"]
+
+[project.urls]
+Homepage = "https://github.com/gptme/gptme-contrib"
+Repository = "https://github.com/gptme/gptme-contrib"
+Issues = "https://github.com/gptme/gptme-contrib/issues"
+
+[project.optional-dependencies]
+full = [
+    "chromadb>=1.0",
+    "click",
+    "rich",
+    "tiktoken>=0.7",
+    "watchdog>=3.0.0",
+    "psutil>=6.1.0",
+    "tqdm>=4.67.1",
+    "sentence-transformers>=3.3.1",
+    # onnxruntime (transitive via chromadb) dropped cp310 wheels in 1.24;
+    # constrain it on 3.10 so the package stays installable there.
+    "onnxruntime<1.24; python_version < '3.11'",
+    # 1.0 introduced pathspec.patterns.gitignore.spec.GitIgnoreSpecPattern,
+    # which indexer.py imports at module scope; 0.12 has no such module.
+    "pathspec>=1.0",
+]
+dev = [
+    "gptme-rag[full]",
+    "mypy>=1.0.0",
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "tomli>=2; python_version < '3.11'",
+]
+mcp = ["gptme-rag[full]", "mcp>=1.0,<2.0"]
+lexical = ["scikit-learn>=1.3", "tiktoken>=0.7"]
+test = [
+    "gptme-rag[full]",
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "tomli>=2; python_version < '3.11'",
+    "scikit-learn>=1.3",
+]
+
+[project.scripts]
+gptme-rag = "gptme_rag.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gptme_rag"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "UP"]
+ignore = ["E402", "E501", "B905"]
+
+[tool.mypy]
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: tests that load the embedding model and build a real index (~30s)",
+]
+
+[tool.gptme-contrib]
+# This budget measures the base lesson-matcher install, not the dense full extra.
+max_install_mb = 20

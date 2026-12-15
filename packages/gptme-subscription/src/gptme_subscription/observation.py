@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from gptme_subscription.state import atomic_write_text, locked_state_file
+
 
 @dataclass
 class SubscriptionObservation:
@@ -88,22 +90,22 @@ def record_sub_reset_time(
         metric_key: Which metric reset was observed (e.g. ``seven_day``).
         timestamp: ISO-8601 timestamp. Defaults to current UTC time.
     """
-    obs_dir.mkdir(parents=True, exist_ok=True)
     obs_file = obs_dir / f"{sub}.json"
-    entry: dict[str, dict[str, str]] = {}
-    if obs_file.exists():
-        try:
-            raw = obs_file.read_text()
-            if raw.strip():
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    entry = parsed
-        except (json.JSONDecodeError, OSError):
-            pass  # corrupt file — start fresh
-    entry.setdefault("track_resets", {})[metric_key] = (
-        timestamp or datetime.now(timezone.utc).isoformat()
-    )
-    obs_file.write_text(json.dumps(entry, indent=2) + "\n")
+    with locked_state_file(obs_file):
+        entry: dict[str, dict[str, str]] = {}
+        if obs_file.exists():
+            try:
+                raw = obs_file.read_text()
+                if raw.strip():
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        entry = parsed
+            except (json.JSONDecodeError, OSError):
+                pass  # corrupt file — start fresh
+        entry.setdefault("track_resets", {})[metric_key] = (
+            timestamp or datetime.now(timezone.utc).isoformat()
+        )
+        atomic_write_text(obs_file, json.dumps(entry, indent=2) + "\n")
 
 
 def load_sub_observations(
@@ -304,16 +306,42 @@ def is_subscription_blocked(
 
     reasons: list[str] = []
 
-    # Opus blocked: both overall windows high
-    if weekly >= weekly_exhausted and five_hour >= five_hour_exhausted:
+    # Opus blocked: both overall windows high. None utilization is unknown,
+    # not exhausted — an unobserved reset must not read as blocked or healthy.
+    if (
+        isinstance(weekly, int | float)
+        and isinstance(five_hour, int | float)
+        and weekly >= weekly_exhausted
+        and five_hour >= five_hour_exhausted
+    ):
         reasons.append(f"Opus exhausted ({weekly:.0%}w/{five_hour:.0%}5h)")
 
     # Sonnet blocked: independent weekly limit (different reset schedule!)
-    if has_sonnet_data and sonnet_weekly >= sonnet_weekly_exhausted:
+    if (
+        has_sonnet_data
+        and isinstance(sonnet_weekly, int | float)
+        and sonnet_weekly >= sonnet_weekly_exhausted
+    ):
         reasons.append(f"Sonnet exhausted ({sonnet_weekly:.0%})")
-    elif not has_sonnet_data and weekly >= weekly_exhausted:
+    elif (
+        not has_sonnet_data
+        and isinstance(weekly, int | float)
+        and weekly >= weekly_exhausted
+    ):
         # Can't confirm Sonnet is OK — be conservative when overall is already high
         reasons.append("Sonnet data missing, weekly high — assuming Sonnet exhausted")
 
-    blocked = len(reasons) > 0
-    return blocked, "; ".join(reasons) if reasons else "all limits healthy"
+    if reasons:
+        return True, "; ".join(reasons)
+    unknown = [
+        label
+        for label, value in (
+            ("weekly", weekly),
+            ("5h", five_hour),
+            ("Sonnet weekly", sonnet_weekly),
+        )
+        if value is None
+    ]
+    if unknown:
+        return False, f"{', '.join(unknown)} unknown — no verified headroom"
+    return False, "all limits healthy"

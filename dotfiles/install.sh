@@ -89,6 +89,49 @@ check_agent_environment() {
     fi
 }
 
+# --- Repo-local core.hooksPath silently replaces the global dir ---
+# prek and similar tools set core.hooksPath=.git/hooks, which is why Alice and
+# Gordon currently get 0 Git-Session-Id trailers even with the global hook
+# installed. Detect the agent workspace and either warn or chain.
+warn_or_chain_local_hooks_override() {
+    local workspace=""
+    local local_path=""
+    local chain="$DOTFILES_DIR/chain-global-hooks.sh"
+
+    if [ -n "${AGENT_WORKSPACE:-}" ] && [ -e "${AGENT_WORKSPACE}/.git" ]; then
+        workspace="$AGENT_WORKSPACE"
+    else
+        # Support both workspace/dotfiles and workspace/contrib/dotfiles.
+        local candidate
+        for candidate in "$DOTFILES_DIR/.." "$DOTFILES_DIR/../.."; do
+            if [ -e "$candidate/.git" ] && [ -f "$candidate/gptme.toml" ] && \
+               grep -q '\[agent\]' "$candidate/gptme.toml" 2>/dev/null; then
+                workspace="$(cd "$candidate" && pwd)"
+                break
+            fi
+        done
+    fi
+    [ -n "$workspace" ] || return 0
+
+    local_path="$(git -C "$workspace" config --local --get core.hooksPath 2>/dev/null || true)"
+    [ -n "$local_path" ] || return 0
+
+    echo -e "${YELLOW}⚠️  $workspace has repo-local core.hooksPath=$local_path${NC}"
+    echo "   That overrides the global hooks dir, so Git-Session-Id trailers never run."
+    if [ "${CHAIN_HOOKS:-0}" = "1" ]; then
+        if [ -x "$chain" ]; then
+            echo "   CHAIN_HOOKS=1 — installing wrappers via chain-global-hooks.sh"
+            "$chain" "$workspace" || echo -e "${YELLOW}   chain-global-hooks.sh failed (non-fatal)${NC}"
+        else
+            echo -e "${YELLOW}   chain-global-hooks.sh missing at $chain${NC}"
+        fi
+    else
+        echo "   Fix:  $chain $workspace"
+        echo "   Or:   CHAIN_HOOKS=1 $0"
+        echo "   Docs: $DOTFILES_DIR/README.md (core.hooksPath override)"
+    fi
+}
+
 # --- Handle existing hooks directory ---
 handle_existing_hooks_dir() {
     local target="$HOME/.config/git/hooks"
@@ -109,6 +152,94 @@ handle_existing_hooks_dir() {
         echo -e "${RED}❌ ERROR: $target exists but is not a directory or symlink${NC}"
         exit 1
     fi
+}
+
+# --- Agent identity allowlist for the global pre-commit hook ---
+# The pre-commit hook refuses commits from any identity outside its built-in
+# defaults unless ~/.config/git/allowed-identities.conf overrides them. A forked
+# agent's identity is NOT a built-in default, so without this file every commit
+# aborts. Derive the allowlist from the installing agent's git identity and
+# leave an existing file untouched (a user may have curated it).
+install_allowed_identities() {
+    local conf="$HOME/.config/git/allowed-identities.conf"
+    local email
+    # Only the global identity is authoritative. `git config user.email` without
+    # --global resolves the config of whatever repo this script is run from
+    # (README: the dotfiles checkout), which is not necessarily the agent's
+    # commit identity. A conf that names the wrong identity blocks every commit
+    # outright, which is strictly worse than writing none — so never infer it
+    # from the cwd's repo-local config.
+    email="$(git config --global user.email 2>/dev/null || true)"
+
+    if [ -z "$email" ]; then
+        echo -e "${YELLOW}⚠️  git --global user.email is not set — skipping allowed-identities.conf${NC}"
+        echo "   The pre-commit hook will refuse every commit until an identity is set."
+        echo "   Fix: git config --global user.email you@example.com; then re-run this script."
+        echo "   (An identity set only in one repo's local config is not read here — add"
+        echo "    it to $conf by hand if you commit with it.)"
+        return 0
+    fi
+
+    case "$email" in
+        bob@superuserlabs.org | timetobuildbob@gmail.com)
+            echo -e "${GREEN}✓${NC} Identity $email is covered by the hook's built-in allowlist"
+            return 0
+            ;;
+    esac
+
+    if [ -f "$conf" ]; then
+        echo -e "${GREEN}✓${NC} Keeping existing allowed-identities.conf"
+        return 0
+    fi
+
+    # The file is shell-sourced by the hook, so the identity must be quoted for
+    # the shell — a crafted user.email (e.g. from a repo-local override) must not
+    # be able to inject commands.
+    {
+        echo "# Allowed git commit identities for this agent."
+        echo "# Sourced by ~/.config/git/hooks/pre-commit, which refuses commits from any"
+        echo "# other identity. Overrides (does not extend) the hook's built-in defaults."
+        echo "IDENTITY_ALLOWLIST=("
+        printf '    %q\n' "$email"
+        echo ")"
+    } >"$conf"
+    echo -e "${GREEN}✓${NC} Wrote allowed-identities.conf for $email"
+}
+
+# --- Direct-master-commit allowlist for the global pre-commit/pre-push hooks ---
+# Both hooks source ~/.config/git/allowed-repos.conf and, on a repo whose remote
+# matches none of ALLOWED_PATTERNS (and which is not an auto-detected agent
+# workspace), fail closed — refusing the commit/push. The agent's own workspace
+# is auto-allowed via its gptme.toml [agent] section, but the SHARED coordination
+# repo (gptme-superuser: standups, cross-agent messages, task updates) is not a
+# workspace and is not covered by any built-in default. So without this file a
+# fresh fork silently blocks every standup/message commit — and because that
+# failure happens *inside* the standup/message automation, the agent looks
+# healthy while its coordination commits pile up staged-but-uncommitted.
+# Mirror install_allowed_identities: seed the shared repo, never clobber a
+# curated file.
+install_allowed_repos() {
+    local conf="$HOME/.config/git/allowed-repos.conf"
+
+    if [ -f "$conf" ]; then
+        echo -e "${GREEN}✓${NC} Keeping existing allowed-repos.conf"
+        return 0
+    fi
+
+    {
+        echo "# Repositories where direct master/main commits and pushes are allowed."
+        echo "# Sourced by ~/.config/git/hooks/{pre-commit,pre-push}, which fail closed"
+        echo "# (refuse the commit/push) on any repo matching none of these patterns and"
+        echo "# not auto-detected as an agent workspace. Patterns are substring-matched"
+        echo "# against the full remote URL. Your own workspace is auto-allowed via its"
+        echo "# gptme.toml [agent] section, so it does not need listing here."
+        echo "ALLOWED_PATTERNS=("
+        echo "    # Shared cross-agent coordination repo (standups, messages, task updates)."
+        echo "    # Direct master writes are required — a missing standup is a failure signal."
+        printf '    %q\n' "gptme/gptme-superuser"
+        echo ")"
+    } >"$conf"
+    echo -e "${GREEN}✓${NC} Wrote allowed-repos.conf (seeded gptme/gptme-superuser)"
 }
 
 # --- Main installation ---
@@ -132,10 +263,25 @@ echo -e "${GREEN}✓${NC} Linked ~/.config/git/hooks -> $DOTFILES_DIR/.config/gi
 git config --global core.hooksPath ~/.config/git/hooks
 echo -e "${GREEN}✓${NC} Set core.hooksPath to ~/.config/git/hooks"
 
+# A repo-local core.hooksPath (prek sets .git/hooks) silently disables the
+# global dir, so prepare-commit-msg never runs. Warn, and chain when asked.
+warn_or_chain_local_hooks_override
+
+# Ensure the hook's identity allowlist covers this agent (no-op for Bob)
+install_allowed_identities
+
+# Ensure the shared coordination repo is on the direct-master allowlist
+install_allowed_repos
+
 # Set up template directory for pre-commit (create if needed)
 mkdir -p ~/.git-templates
 git config --global init.templateDir ~/.git-templates
 echo -e "${GREEN}✓${NC} Set init.templateDir to ~/.git-templates"
+
+# Use 'simple' push.default so a branch without a matching remote name fails loudly
+# instead of silently pushing to whatever upstream the branch tracks.
+git config --global push.default simple
+echo -e "${GREEN}✓${NC} Set push.default to simple"
 
 echo ""
 echo -e "${GREEN}✅ Dotfiles installed successfully!${NC}"
@@ -144,6 +290,11 @@ echo "Global git hooks are now active:"
 echo "  - pre-commit: Branch validation + submodule validation + pre-commit auto-staging"
 echo "  - pre-push: Worktree tracking validation"
 echo "  - post-checkout: Branch base warning on checkout"
+echo "  - prepare-commit-msg: Git-Session-Id trailer (env, AGENT_SESSION_ID, cgroup recovery)"
 echo ""
-echo "Customize ALLOWED_PATTERNS in .config/git/hooks/pre-commit"
-echo "to add repos where direct master commits are permitted."
+echo "If a repo sets core.hooksPath locally (prek does this), global hooks do not run."
+echo "Chain them with: $DOTFILES_DIR/chain-global-hooks.sh /path/to/repo"
+echo ""
+echo "Seeded allowed-repos.conf (gptme/gptme-superuser) and allowed-identities.conf"
+echo "under \$HOME/.config/git/. Add more repos where direct master commits/pushes"
+echo "are permitted, or more commit identities, by editing those files."
