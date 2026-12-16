@@ -35,6 +35,9 @@ import queue
 import re
 import socket
 import threading
+import time
+import urllib.error
+import urllib.request
 from importlib.util import find_spec
 
 from gptme.tools.base import ToolSpec
@@ -57,6 +60,9 @@ port = 8765
 # gradio service and can take well over the old hardcoded 10s, especially on a
 # cold start. Configurable via GPTME_TTS_TIMEOUT.
 DEFAULT_REQUEST_TIMEOUT = 30.0
+
+# The /health probe runs at startup, so keep it short.
+_HEALTH_TIMEOUT = 1.0
 
 
 def _request_timeout() -> float:
@@ -115,22 +121,162 @@ def _get_openrouter_api_key() -> str | None:
         return None
 
 
-def is_available() -> bool:
-    """Check whether TTS can run with the active backend."""
+def _unavailable_reason() -> str | None:
+    """Why TTS cannot run with the active backend, or None if it can.
+
+    Probes the local server at most once, so callers that need both the verdict
+    and the reason (``init``) do not hit ``/health`` twice.
+    """
     if not has_tts_imports or not is_audio_available():
-        return False
+        return "audio dependencies (numpy/scipy) or audio output unavailable"
 
     if _backend() == "openrouter":
         # No local server needed — just an API key.
-        return bool(_get_openrouter_api_key())
+        if _get_openrouter_api_key():
+            return None
+        return "OPENROUTER_API_KEY not set"
 
-    # server backend: available if a server is running on localhost:8765
+    # No cooldown check here: ``available`` is evaluated when tools load, and a
+    # False there leaves TTS (and its hooks) out for the whole session, while the
+    # retry window is only 60s. The cooldown is enforced per chunk in
+    # ``_synthesize_server`` instead, so a blip never disables the tool.
+    status = _server_status()
+    if status == "ok":
+        return None
+    if status == "not_tts":
+        return f"the service on {host}:{port} is not a TTS server"
+    return "server not available"
+
+
+def is_available() -> bool:
+    """Check whether TTS can run with the active backend."""
+    return _unavailable_reason() is None
+
+
+# After the TTS server fails a request, skip server TTS until this monotonic
+# deadline instead of retrying (and logging) once per queued sentence. Bounded,
+# so a restart or a transient refusal recovers on its own.
+_SERVER_RETRY_SECONDS = 60.0
+_server_failed_until = 0.0
+
+# A single slow chunk (e.g. a chatterbox cold start) is not a wedged server:
+# only this many consecutive /tts timeouts start the cooldown. Only an HTTP
+# answer clears the count, so a server still wedged after the window re-trips
+# the cooldown on its first timeout.
+_SERVER_TIMEOUTS_BEFORE_COOLDOWN = 2
+_server_consecutive_timeouts = 0
+
+
+def _server_in_cooldown() -> bool:
+    return time.monotonic() < _server_failed_until
+
+
+def _mark_server_failed() -> None:
+    global _server_failed_until
+    _server_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
+
+
+# Same bounded back-off for the OpenRouter backend: a bad key, exhausted credits,
+# an unknown voice/model or no network fail every sentence the same way.
+_openrouter_failed_until = 0.0
+
+
+def _mark_openrouter_failed() -> None:
+    global _openrouter_failed_until
+    _openrouter_failed_until = time.monotonic() + _SERVER_RETRY_SECONDS
+
+
+_ERROR_DETAIL_MAX_CHARS = 200
+
+
+# Errors that fail every later request the same way, not just this input.
+_SESSION_WIDE_STATUSES = frozenset({401, 402, 404, 429})
+
+
+def _is_session_wide_error(status: int, detail: str) -> bool:
+    """Whether an OpenRouter error should silence TTS for the retry window.
+
+    A 400/422 is session-wide only when it names the configured voice or model;
+    otherwise it is about this chunk, like a 403 moderation flag or a 413.
+    """
+    if status in _SESSION_WIDE_STATUSES:
+        return True
+    lowered = detail.lower()
+    return status in (400, 422) and ("voice" in lowered or "model" in lowered)
+
+
+def _upstream_reason(content: bytes) -> str:
+    """The upstream provider's reason nested in ``error.metadata.raw``, if any.
+
+    OpenRouter reports a provider rejection as "Provider returned error" and
+    keeps the real reason here. Used only to classify the error, never logged
+    (the raw field can be arbitrarily large).
+    """
+    try:
+        body = json.loads(content.decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    metadata = error.get("metadata") if isinstance(error, dict) else None
+    raw = metadata.get("raw") if isinstance(metadata, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
+def _error_detail(content: bytes) -> str:
+    """One-line, truncated reason from an error response body.
+
+    Prefers the ``error.message`` of an OpenAI-style JSON error; otherwise
+    collapses whitespace, so an HTML page cannot spill across the terminal.
+    """
+    text = content.decode("utf-8", "replace")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        pass
+    else:
+        error = body.get("error") if isinstance(body, dict) else None
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            text = error["message"]
+        elif isinstance(error, str):
+            text = error
+    return " ".join(text.split())[:_ERROR_DETAIL_MAX_CHARS]
+
+
+def _mark_server_ok() -> None:
+    global _server_failed_until, _server_consecutive_timeouts
+    _server_failed_until = 0.0
+    _server_consecutive_timeouts = 0
+
+
+# The server is always local; never route the probe through an env proxy.
+_local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _server_status() -> str:
+    """Classify host:port: 'ok' (tts_server.py), 'absent' or 'not_tts'.
+
+    A TCP connect alone accepts any service on the port, so ask GET /health,
+    which tts_server.py answers with JSON ``{"status": "healthy", ...}``.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        server_available = sock.connect_ex((host, port)) == 0
+        if sock.connect_ex((host, port)) != 0:
+            return "absent"
     finally:
         sock.close()
-    return server_available
+    try:
+        with _local_opener.open(
+            f"http://{host}:{port}/health", timeout=_HEALTH_TIMEOUT
+        ) as resp:
+            body = json.loads(resp.read())
+    except Exception:
+        # Includes a timeout: tts_server.py only listens once its model is loaded
+        # (uvicorn runs the lifespan first) and synthesizes off the event loop, so
+        # a real server answers /health promptly. Silence means another service.
+        return "not_tts"
+    if isinstance(body, dict) and body.get("status") == "healthy":
+        return "ok"
+    return "not_tts"
 
 
 def init() -> ToolSpec:
@@ -149,17 +295,15 @@ def init() -> ToolSpec:
         except ValueError:
             console.log(f"Warning: Invalid GPTME_TTS_SPEED={speed_env}, using default")
 
-    if is_available():
-        backend = _backend()
+    reason = _unavailable_reason()
+    if reason is None:
         suffix = f" (speed: {current_speed:.2f}x)" if speed_env else ""
-        if backend == "openrouter":
+        if _backend() == "openrouter":
             console.log(f"Using TTS via OpenRouter [{_openrouter_model()}]{suffix}")
         else:
             console.log(f"Using TTS{suffix}")
-    elif _backend() == "openrouter":
-        console.log("TTS disabled: OPENROUTER_API_KEY not set")
     else:
-        console.log("TTS disabled: server not available")
+        console.log(f"TTS disabled: {reason}")
     return tool
 
 
@@ -420,6 +564,10 @@ def clean_for_speech(content: str) -> str:
 
 def _synthesize_server(chunk: str):
     """Synthesize a chunk via the local tts_server.py. Returns (sample_rate, data)."""
+    global _server_consecutive_timeouts
+    if _server_in_cooldown():
+        log.debug("Server TTS in retry cooldown; skipping chunk")
+        return None
     try:
         import requests
         import scipy.io.wavfile as wavfile
@@ -435,26 +583,71 @@ def _synthesize_server(chunk: str):
         params["voice"] = voice
 
     try:
-        response = requests.get(url, params=params, timeout=_request_timeout())
+        # The server is always local: like the /health probe, never route /tts
+        # through HTTP_PROXY/ALL_PROXY, or a proxy without a localhost NO_PROXY
+        # entry would fail synthesis while is_available() says yes.
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url, params=params, timeout=_request_timeout())
     except requests.exceptions.Timeout:
-        # Not a dead server — the backend (e.g. chatterbox) was slower than the
-        # request timeout. Raise GPTME_TTS_TIMEOUT for slow backends.
+        # Either a slow backend (e.g. chatterbox cold start) or a listener that
+        # wedged after the /health probe passed. One slow chunk only drops that
+        # chunk; consecutive timeouts back off for the retry window so a wedged
+        # server costs a bounded number of stalls per window, not one per
+        # sentence. Raise GPTME_TTS_TIMEOUT for slow backends.
+        _server_consecutive_timeouts += 1
+        if _server_consecutive_timeouts < _SERVER_TIMEOUTS_BEFORE_COOLDOWN:
+            log.warning(
+                f"TTS request timed out after {_request_timeout():.0f}s "
+                f"(slow backend?); skipping chunk. "
+                f"Set GPTME_TTS_TIMEOUT to increase the limit."
+            )
+            return None
+        _mark_server_failed()
         log.warning(
             f"TTS request timed out after {_request_timeout():.0f}s "
-            f"(slow backend?); skipping chunk. "
+            f"(slow backend?); skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s. "
             f"Set GPTME_TTS_TIMEOUT to increase the limit."
         )
         return None
     except requests.exceptions.ConnectionError:
-        log.warning(f"TTS server unavailable at {url}")
+        # A refused connection means the listener is gone (restart/crash), so
+        # any timeout streak belongs to the old process. Keep it would let a
+        # restart after one timeout carry that stale count forward and turn the
+        # new process's first cold-start timeout into an immediate cooldown.
+        _server_consecutive_timeouts = 0
+        _mark_server_failed()
+        log.warning(
+            f"TTS server unavailable at {url}; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
+        return None
+
+    # Any HTTP answer, even an error status, means the server is not wedged.
+    _server_consecutive_timeouts = 0
+
+    if response.status_code == 404:
+        # The wrong-service signature (#3265): /health said healthy but /tts is
+        # gone, so every later sentence would fail the same way.
+        _mark_server_failed()
+        log.error(
+            "TTS server returned status 404 for /tts; skipping server TTS for "
+            f"{_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code != 200:
-        log.error(f"TTS server returned status {response.status_code}")
-        if response.content:
-            log.error(f"Error content: {response.content.decode()} for {chunk}")
+        # A per-chunk failure (backend exception, bad parameter): skip this chunk
+        # only, and keep the server's reason, truncated so it cannot dump a page.
+        detail = _error_detail(response.content)
+        log.warning(
+            f"TTS server returned status {response.status_code}; skipping chunk"
+            + (f": {detail}" if detail else "")
+        )
         return None
 
+    _mark_server_ok()
     return wavfile.read(io.BytesIO(response.content))
 
 
@@ -464,6 +657,9 @@ def _synthesize_openrouter(chunk: str):
     Uses the ``pcm`` response format (uncompressed 16-bit mono @ 24kHz) so no
     audio decoder is needed and latency stays low.
     """
+    if time.monotonic() < _openrouter_failed_until:
+        log.debug("OpenRouter TTS in retry cooldown; skipping chunk")
+        return None
     try:
         import numpy as np
         import requests
@@ -498,20 +694,42 @@ def _synthesize_openrouter(chunk: str):
             timeout=_request_timeout(),
         )
     except requests.exceptions.Timeout:
+        _mark_openrouter_failed()
         log.warning(
-            f"OpenRouter TTS timed out after {_request_timeout():.0f}s; skipping chunk. "
+            f"OpenRouter TTS timed out after {_request_timeout():.0f}s; skipping "
+            f"OpenRouter TTS for {_SERVER_RETRY_SECONDS:.0f}s. "
             f"Set GPTME_TTS_TIMEOUT to increase the limit."
         )
         return None
     except requests.exceptions.ConnectionError:
-        log.warning("OpenRouter TTS unreachable (connection error); skipping chunk")
+        _mark_openrouter_failed()
+        log.warning(
+            "OpenRouter TTS unreachable (connection error); skipping OpenRouter "
+            f"TTS for {_SERVER_RETRY_SECONDS:.0f}s"
+        )
         return None
 
     if response.status_code != 200:
         # Non-200 responses carry a JSON error body (e.g. invalid voice/model).
-        log.error(f"OpenRouter TTS returned status {response.status_code}")
-        if response.content:
-            log.error(f"Error content: {response.content.decode(errors='replace')}")
+        # A session-wide error (bad key, no credits, unknown voice/model, rate
+        # limit) fails every later sentence too, so back off. A per-input 4xx
+        # (moderation 403, oversized 413, malformed 400) and a 5xx skip only
+        # this chunk. Either way: one line, no full body (#3265).
+        detail = _error_detail(response.content)
+        persistent = _is_session_wide_error(
+            response.status_code, f"{detail} {_upstream_reason(response.content)}"
+        )
+        if persistent:
+            _mark_openrouter_failed()
+        action = (
+            f"skipping OpenRouter TTS for {_SERVER_RETRY_SECONDS:.0f}s"
+            if persistent
+            else "skipping chunk"
+        )
+        log.error(
+            f"OpenRouter TTS returned status {response.status_code}; {action}"
+            + (f": {detail}" if detail else "")
+        )
         return None
 
     data = np.frombuffer(response.content, dtype="<i2")
@@ -653,7 +871,8 @@ def speak(text, block=False, interrupt=True, clean=True):
     if clean:
         text = clean_for_speech(text).strip()
 
-    log.info(f"Speaking text ({len(text)} chars)")
+    # debug, not info: an info line lands inside the streamed CLI response.
+    log.debug(f"Speaking text ({len(text)} chars)")
 
     # Stop current speech if requested
     if interrupt:
@@ -795,7 +1014,7 @@ _TTS_UNAVAILABLE_HINT = (
     "(e.g. `uv run tts_server.py --backend kokoro`); for OpenRouter, set "
     "GPTME_TTS_BACKEND=openrouter and OPENROUTER_API_KEY."
 )
-_hint_kwargs = (
+_hint_kwargs: dict = (  # untyped so it can splat into ToolSpec on any gptme
     {"available_hint": _TTS_UNAVAILABLE_HINT}
     if hasattr(ToolSpec, "available_hint")
     else {}

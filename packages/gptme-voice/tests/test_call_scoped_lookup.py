@@ -734,6 +734,8 @@ def _sse(event: dict) -> bytes:
         "record_cancel",
         "bad_list",
         "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
         "unsafe_dir",
         "transport_drop",
     ],
@@ -790,6 +792,9 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         def get_timings(self) -> list[dict[str, object]]:
             return []
 
+        def get_tool_calls(self) -> list[dict[str, object]]:
+            return []
+
     async def _build(*, caller_id: str, handoff_id: str | None, **_kw) -> str:
         return "You are Bob."
 
@@ -813,9 +818,19 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
     )
     monkeypatch.setattr("gptme_voice.realtime.server.GptmeToolBridge", _RecordingBridge)
     directory = receipt_dir_for(server.state_dir, "webui:conv-1")
-    if fault in {"bad_list", "bad_field"}:
+    if fault in {
+        "bad_list",
+        "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
+    }:
         directory.mkdir(parents=True)
-        payload = [] if fault == "bad_list" else {"turn_boundary": {"invalid": True}}
+        payload = {
+            "bad_list": [],
+            "bad_field": {"turn_boundary": {"invalid": True}},
+            "bad_turn_boundary_infinity": {"turn_boundary": float("inf")},
+            "bad_queue_position_infinity": {"queue_position": float("inf")},
+        }[fault]
         (directory / "req-0001.json").write_text(json.dumps(payload))
     elif fault == "unsafe_dir":
         directory.parent.mkdir(parents=True)
@@ -864,7 +879,13 @@ def test_browser_call_opt_in_uses_call_scoped_adapter(
         asyncio.run(server.handle_browser_websocket(websocket))
     assert bridges  # The provider and tool bridge still start with bad storage.
     runner = bridges[0]["lookup_runner"]
-    if fault in {"bad_list", "bad_field", "unsafe_dir"}:
+    if fault in {
+        "bad_list",
+        "bad_field",
+        "bad_turn_boundary_infinity",
+        "bad_queue_position_infinity",
+        "unsafe_dir",
+    }:
         assert isinstance(runner, ConversationLookup)
         assert not runner._retain_session
         return
@@ -1175,9 +1196,9 @@ def test_receipt_write_error_does_not_wedge_fifo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: int
 ) -> None:
     """Use lookup_runner's real entry point, including retry and FIFO waiters."""
-    import tempfile
+    from gptme_voice.realtime import call_scoped_lookup
 
-    original = tempfile.mkstemp
+    original = call_scoped_lookup.write_receipt
     writes = 0
 
     def fail_once(*args, **kwargs):
@@ -1187,9 +1208,7 @@ def test_receipt_write_error_does_not_wedge_fifo(
             raise OSError(28, "No space left on device")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(
-        "gptme_voice.realtime.call_scoped_lookup.tempfile.mkstemp", fail_once
-    )
+    monkeypatch.setattr(call_scoped_lookup, "write_receipt", fail_once)
 
     async def run() -> None:
         started = asyncio.Event()
@@ -1273,5 +1292,45 @@ def test_inspection_prefers_memory_after_completion_write_failure(
             assert adapter.inspect()[0].result == "answer"
         finally:
             adapter.close()
+
+    asyncio.run(run())
+
+
+def test_cancelled_complete_active_hangup_reraises_after_cancelling_inner(
+    tmp_path: Path,
+) -> None:
+    """Shutdown cancelling the hangup must not be swallowed.
+
+    Only the grace timeout is absorbed; an outer cancel cancels the active
+    lookup and then propagates, so the awaiting handler sees it too.
+    """
+    started = asyncio.Event()
+    inner_cancelled = asyncio.Event()
+
+    async def inner(
+        task, mode="fast", on_started=None, on_progress=None, on_completed=None
+    ):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            inner_cancelled.set()
+            raise
+        return ToolResult(success=True, output="never")  # pragma: no cover
+
+    adapter = _adapter(
+        tmp_path, inner, policy=HangupPolicy.COMPLETE_ACTIVE, hangup_grace_s=30.0
+    )
+
+    async def run():
+        active = asyncio.create_task(adapter("long"))
+        await started.wait()
+        hangup = asyncio.create_task(adapter.hangup())
+        await asyncio.sleep(0.01)
+        hangup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hangup
+        await asyncio.wait_for(inner_cancelled.wait(), 1)
+        await asyncio.gather(active, return_exceptions=True)
 
     asyncio.run(run())

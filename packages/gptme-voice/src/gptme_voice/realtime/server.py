@@ -36,9 +36,15 @@ from starlette.websockets import WebSocketDisconnect
 
 from ..body import body_adapter_from_env, body_tool_schemas
 from ..handoff import HandoffWriter, get_valid_agents
-from ..rag import VoiceRag, rag_instruction_preamble, rag_tool_schema
+from ..rag import (
+    VoiceRag,
+    rag_instruction_preamble,
+    rag_tool_schema,
+    read_tool_schema,
+)
 from ..vision import VisionSessionBridge, vision_tool_schema
-from . import browser_call
+from . import browser_call, sounds
+from . import gateway as _gw
 from .audio import AudioConverter
 from .browser_call import (  # noqa: F401 - re-exported: /local and tests use them
     _is_probe_call,
@@ -82,14 +88,7 @@ from .planned_calls import (
 )
 from .playback import TwilioPlayback
 from .resumable import ResumableSocket
-from .sounds import (
-    CANCEL_CUE_MULAW,
-    DISPATCH_CUE_MULAW,
-    PCM_CUES,
-    READ_CUE_MULAW,
-    SAMPLE_RATE,
-    TIMEOUT_CUE_MULAW,
-)
+from .session_brief import record_session_brief
 from .tool_bridge import GptmeToolBridge
 from .twilio_integration import (
     STREAM_TOKEN_TTL_SECONDS,
@@ -289,6 +288,8 @@ class RecentCallRecord:
     call_group_id: str | None = None
     # Wall-clock time the call began; None for records written before it was tracked.
     started_at: float | None = None
+    # What the realtime session started with (session_brief.py).
+    session: dict[str, object] | None = None
 
 
 @dataclass
@@ -296,6 +297,7 @@ class SessionBootstrap:
     instructions: str
     should_greet_first: bool = False
     initial_response_instructions: str = ""
+    context_sources: list[str] = field(default_factory=list)
 
 
 def _extract_people_field(text: str, field: str) -> str | None:
@@ -955,6 +957,15 @@ class VoiceServer:
         self.gateway_token = _get_config_env("GPTME_VOICE_GATEWAY_TOKEN") or ""
         # Where each reply's provider usage is reported for billing.
         self.gateway_usage_url = _get_config_env("GPTME_VOICE_GATEWAY_USAGE_URL") or ""
+        # Where a call's credit hold is released when it ends (gateway.py).
+        self.gateway_end_url = _gw.end_url_for(
+            _get_config_env("GPTME_VOICE_GATEWAY_END_URL") or "",
+            self.gateway_usage_url,
+        )
+        # Longest reply a gateway call may stream before it is cancelled.
+        self.gateway_max_reply_ms = _gw.max_reply_ms(
+            _get_config_env("GPTME_VOICE_GATEWAY_MAX_REPLY_MS")
+        )
         # Resume token -> the gateway call it rejoins (see resumable.py).
         self.gateway_resumes: dict[str, ResumableSocket] = {}
         self.state_dir = Path(
@@ -1056,6 +1067,7 @@ class VoiceServer:
         # from the same number are serialized via `_call_end_locks` so a
         # last-writer cannot drop a sibling archive path.
         self._pending_call_groups: dict[str, str] = {}
+        self._active_call_group_legs: dict[str, int] = {}
         self._call_end_locks: dict[str, asyncio.Lock] = {}
         # Caller-scoped prior-leg subagent timings, filled when a resume
         # record is consumed and taken when that caller's ToolBridge is built.
@@ -1116,6 +1128,9 @@ class VoiceServer:
 
     @contextlib.asynccontextmanager
     async def _lifespan(self, _app):
+        from .call_group import recover_interrupted_call_groups
+
+        recover_interrupted_call_groups(self)
         try:
             if (
                 self.body_adapter is not None
@@ -1455,6 +1470,8 @@ class VoiceServer:
             payload["subagent_timings"] = record.subagent_timings
         if record.tool_calls:
             payload["tool_calls"] = record.tool_calls
+        if record.session:
+            payload["session"] = record.session
         if include_pending_state and record.archive_record_paths:
             payload["archive_record_paths"] = record.archive_record_paths
         if record.call_group_id:
@@ -1534,6 +1551,11 @@ class VoiceServer:
                     },
                     subagent_timings=subagent_timings,
                     tool_calls=tool_calls,
+                    session=(
+                        dict(payload["session"])
+                        if isinstance(payload.get("session"), dict)
+                        else None
+                    ),
                     archive_record_paths=[
                         str(path)
                         for path in raw_archive_paths
@@ -1671,7 +1693,9 @@ class VoiceServer:
                 else caller_id
             ),
             "archive_record_paths": [str(path) for path in merged_paths],
-            "closes_at": closes_at,
+            "closes_at": (
+                None if self._active_call_group_legs.get(call_group_id) else closes_at
+            ),
             "updated_at": now,
         }
         if status == "closed":
@@ -1876,7 +1900,9 @@ class VoiceServer:
             return SessionBootstrap(
                 instructions=f"{handoff_resume_context}\n\n{instructions}",
                 should_greet_first=False,
+                context_sources=["handoff"],
             )
+        sources: list[str] = []
 
         # Inject the pre-computed voice activity digest for inbound calls when no
         # explicit standup_brief was provided.  This ensures Erik's "what did you
@@ -1904,6 +1930,7 @@ class VoiceServer:
         )
         if activity_digest and not standup_brief:
             instructions = _prepend_activity_digest(activity_digest, instructions)
+            sources.append("activity_digest")
 
         # Inject the compact call history index for operator inbound calls.
         # CALLBACK_WINDOW no longer gates this — the index covers all recent
@@ -1912,6 +1939,7 @@ class VoiceServer:
             history_index = load_callback_history_index(self.workspace)
             if history_index:
                 instructions = history_index + "\n\n" + instructions
+                sources.append("call_history")
 
         # standup_brief takes priority over recent-call resume: an explicit outbound
         # standup should always deliver the brief, not silently resume a prior session.
@@ -1928,14 +1956,18 @@ class VoiceServer:
                 initial_response_instructions=_build_standup_call_instructions(
                     standup_brief
                 ),
+                context_sources=[*sources, "standup_brief"],
             )
 
         recent_call = await self._consume_recent_call(caller_id, consume=consume_recent)
-        instructions = _build_resume_instructions(
+        resumed = _build_resume_instructions(
             instructions,
             recent_call,
             self.resume_window_seconds,
         )
+        if resumed != instructions:
+            sources.append("prior_leg")
+        instructions = resumed
         # A caller who never spoke still needs a greeting on redial, but keep
         # the prior assistant speech so a partially delivered brief isn't lost.
         if recent_call and any(
@@ -1944,11 +1976,13 @@ class VoiceServer:
             return SessionBootstrap(
                 instructions=instructions,
                 should_greet_first=False,
+                context_sources=sources,
             )
 
         return SessionBootstrap(
             instructions=instructions,
             should_greet_first=True,
+            context_sources=sources,
             initial_response_instructions=_build_fresh_call_greeting_instructions(
                 from_number,
                 self.workspace,
@@ -2003,6 +2037,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
+                context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
             await client.connect()
@@ -2200,6 +2235,48 @@ class VoiceServer:
             )
         ).instructions
 
+    def _start_bridge_call_group(self, caller_id: str) -> str:
+        from .call_group import start_bridge_call_group
+
+        return start_bridge_call_group(self, caller_id)
+
+    async def _start_browser_bridge_call_group(self, caller_id: str) -> str:
+        group = self._start_bridge_call_group(caller_id)
+        pending_unit = self._pending_post_calls.pop(caller_id, None)
+        if pending_unit:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, self._cancel_post_call_schedule, pending_unit
+                )
+            except BaseException:
+                # No bridge exists yet, so teardown will never release this leg.
+                self._release_call_group_leg(group)
+                self._pending_post_calls.setdefault(caller_id, pending_unit)
+                if not self._active_call_group_legs.get(group):
+                    manifest = self._read_call_group_manifest(group)
+                    if (
+                        manifest
+                        and manifest.get("status") == "open"
+                        and manifest.get("closes_at") is None
+                    ):
+                        try:
+                            self._write_call_group_manifest(
+                                caller_id=caller_id,
+                                call_group_id=group,
+                                record_paths=[],
+                            )
+                        except OSError:
+                            logger.exception("Failed to restore call-group expiry")
+                raise
+        return group
+
+    def _release_call_group_leg(self, group: str) -> None:
+        remaining = self._active_call_group_legs.get(group, 0) - 1
+        if remaining > 0:
+            self._active_call_group_legs[group] = remaining
+        else:
+            self._active_call_group_legs.pop(group, None)
+
     async def _consume_recent_call(
         self, caller_id: str | None, *, consume: bool = True
     ) -> RecentCallRecord | None:
@@ -2220,6 +2297,13 @@ class VoiceServer:
 
         age_seconds = time.time() - recent_call.ended_at
         if age_seconds > self.resume_window_seconds:
+            group = self._pending_call_groups.get(caller_id)
+            if consume and not (group and self._active_call_group_legs.get(group)):
+                # A fresh call must not inherit the previous leg's group.
+                # Peeks during instruction building remain side-effect free.
+                self._pending_call_groups.pop(caller_id, None)
+                self._pending_archive_records.pop(caller_id, None)
+                self._pending_post_calls.pop(caller_id, None)
             return None
 
         if not consume:
@@ -2384,6 +2468,8 @@ class VoiceServer:
 
         self._pending_archive_records[caller_id] = deduped_record_paths
         call_group_id = self._open_call_group(caller_id, deduped_record_paths)
+        if call_group_id and self._active_call_group_legs.get(call_group_id):
+            return  # Keep the archive batch; the last active leg schedules it.
         if self._call_group_hold_seconds() == 0 and call_group_id:
             self._close_call_group(caller_id, deduped_record_paths)
 
@@ -2559,6 +2645,7 @@ class VoiceServer:
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
         started_at: float | None = None,
+        session_config: SessionConfig | None = None,
     ) -> None:
         if not caller_id:
             return
@@ -2571,6 +2658,7 @@ class VoiceServer:
                 metadata,
                 tool_bridge=tool_bridge,
                 started_at=started_at,
+                session_config=session_config,
             )
 
     async def _on_call_end_locked(
@@ -2581,6 +2669,7 @@ class VoiceServer:
         metadata: dict[str, str],
         tool_bridge: GptmeToolBridge | None = None,
         started_at: float | None = None,
+        session_config: SessionConfig | None = None,
     ) -> None:
         subagent_timings: list[dict[str, object]] = []
         tool_calls: list[dict[str, object]] = []
@@ -2608,14 +2697,25 @@ class VoiceServer:
             tool_calls=tool_calls,
             started_at=started_at,
         )
-        call_group_id = self._pending_call_groups.get(caller_id)
-        if call_group_id:
-            existing = self._read_call_group_manifest(call_group_id)
-            if existing and self._call_group_is_closed(existing):
-                call_group_id = None
-                pending_record_paths = []
-                self._pending_call_groups.pop(caller_id, None)
-                self._pending_archive_records.pop(caller_id, None)
+        if session_config is not None:
+            try:
+                record.session = record_session_brief(
+                    self.state_dir, session_config, provider=self.provider
+                )
+            except Exception as exc:  # defensive: never block archival on telemetry
+                logger.warning("Failed to record session brief: %s", exc)
+        from .call_group import retain_bridge_call_group
+
+        bridge_group = getattr(tool_bridge, "call_group_id", None)
+        if bridge_group:
+            self._release_call_group_leg(bridge_group)
+        call_group_id, pending_record_paths = retain_bridge_call_group(
+            self,
+            caller_id,
+            getattr(tool_bridge, "call_group_id", None),
+            pending_record_paths,
+        )
+
         if call_group_id is None:
             seed = (
                 pending_record_paths[0]
@@ -3085,6 +3185,8 @@ class VoiceServer:
                                 initial_response_instructions=_build_callback_greeting_instructions(
                                     self.workspace, self._agent_name
                                 ),
+                                context_sources=["callback_brief"]
+                                + (["call_history"] if callback_history else []),
                             )
                         else:
                             bootstrap = await self._build_session_bootstrap(
@@ -3114,6 +3216,8 @@ class VoiceServer:
                             initial_response_instructions=initial_response_instructions,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
+                            context_sources=bootstrap.context_sources
+                            + (["planned_calls"] if pending_plans else []),
                         )
                         if pending_plans:
                             session_cfg.extra_tools.append(fulfillment_tool_schema())
@@ -3129,30 +3233,27 @@ class VoiceServer:
 
                     # Wire tool bridge BEFORE connect/activate so on_function_call
                     # is set when the initial greeting response fires.
-                    def _make_twilio_cue_callback(_ws, _sid: str, _mulaw: bytes):
-                        async def _cb() -> None:
-                            assert playback is not None
-                            async with playback.send_lock:
-                                playback.audio_sent()
-                                await self._send_to_twilio(_ws, _sid, _mulaw)
+                    def _make_twilio_cue_callback(
+                        stream: TwilioPlayback,
+                    ) -> Callable[[str], Awaitable[None]]:
+                        async def _cb(cue: str) -> None:
+                            async with stream.send_lock:
+                                if stream.stopped:
+                                    return
+                                stream.audio_sent()
+                                await self._send_to_twilio(
+                                    stream.websocket,
+                                    stream.stream_sid,
+                                    sounds.MULAW_CUES[cue],
+                                )
 
                         return _cb
 
                     tool_bridge = GptmeToolBridge(
+                        call_group_id=self._start_bridge_call_group(caller_id),
                         workspace=self.workspace,
                         on_result=realtime_client.inject_message,
-                        on_dispatch=_make_twilio_cue_callback(
-                            websocket, stream_sid, DISPATCH_CUE_MULAW
-                        ),
-                        on_timeout=_make_twilio_cue_callback(
-                            websocket, stream_sid, TIMEOUT_CUE_MULAW
-                        ),
-                        on_cancel=_make_twilio_cue_callback(
-                            websocket, stream_sid, CANCEL_CUE_MULAW
-                        ),
-                        on_activity=_make_twilio_cue_callback(
-                            websocket, stream_sid, READ_CUE_MULAW
-                        ),
+                        on_cue=_make_twilio_cue_callback(playback),
                         on_hangup=_twilio_hangup,
                         on_handoff=self._make_handoff_callback([caller_id], transcript),
                         transcript_provider=lambda: transcript,
@@ -3278,6 +3379,7 @@ class VoiceServer:
                 metadata,
                 tool_bridge=tool_bridge,
                 started_at=started_at,
+                session_config=getattr(realtime_client, "session_config", None),
             )
 
     async def _send_to_twilio(self, websocket, stream_sid: str, audio_data: bytes):
@@ -3306,12 +3408,14 @@ class VoiceServer:
         include_body_tools: bool = True,
         include_vision_tools: bool = False,
         include_rag_tools: bool = True,
+        context_sources: list[str] | None = None,
     ) -> SessionConfig:
         """Build a SessionConfig with optional runtime overrides."""
         kwargs: dict = dict(
             instructions=instructions,
             initial_response_instructions=initial_response_instructions,
             available_agents=self._available_agents,
+            context_sources=list(context_sources or []),
         )
         if self.model:
             kwargs["model"] = self.model
@@ -3330,7 +3434,9 @@ class VoiceServer:
             extra_tools.append(vision_tool_schema())
         if include_rag_tools and self._rag.enabled:
             extra_tools.append(rag_tool_schema())
+            extra_tools.append(read_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
+            kwargs["context_sources"].append("rag")
         if extra_tools:
             kwargs["extra_tools"] = extra_tools
         return SessionConfig(**kwargs)
@@ -3447,15 +3553,15 @@ class VoiceServer:
         return _on_ai_transcript, _on_user_transcript, _on_hangup
 
     @staticmethod
-    def _make_sound_cue_callback(websocket, cue: str):
-        async def _send_cue() -> None:
+    def _make_sound_cue_callback(websocket) -> Callable[[str], Awaitable[None]]:
+        async def _send_cue(cue: str) -> None:
             await websocket.send_text(
                 json.dumps(
                     {
                         "type": "sound_cue",
                         "cue": cue,
-                        "sample_rate": SAMPLE_RATE,
-                        "audio": base64.b64encode(PCM_CUES[cue]).decode("ascii"),
+                        "sample_rate": sounds.SAMPLE_RATE,
+                        "audio": base64.b64encode(sounds.PCM_CUES[cue]).decode("ascii"),
                     }
                 )
             )
@@ -3533,16 +3639,18 @@ class VoiceServer:
             )
 
             tool_bridge = GptmeToolBridge(
+                call_group_id=(
+                    f"probe-{time.time_ns()}"
+                    if probe
+                    else self._start_bridge_call_group(caller_id)
+                ),
                 workspace=self.workspace,
                 on_result=(
                     wrap_result(realtime_client.inject_message)
                     if wrap_result
                     else realtime_client.inject_message
                 ),
-                on_dispatch=self._make_sound_cue_callback(websocket, "dispatch"),
-                on_timeout=self._make_sound_cue_callback(websocket, "timeout"),
-                on_activity=self._make_sound_cue_callback(websocket, "read"),
-                on_cancel=self._make_sound_cue_callback(websocket, "cancel"),
+                on_cue=self._make_sound_cue_callback(websocket),
                 on_hangup=_local_hangup,
                 on_handoff=self._make_handoff_callback([caller_id], transcript),
                 transcript_provider=lambda: transcript,
@@ -3633,6 +3741,7 @@ class VoiceServer:
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,
+                    session_config=getattr(realtime_client, "session_config", None),
                 )
 
     async def _schedule_hangup(
@@ -3759,14 +3868,16 @@ class VoiceServer:
     async def _disconnect_realtime_client(
         self, realtime_client: OpenAIRealtimeClient
     ) -> None:
-        """Drain late transcript events briefly before closing the provider socket."""
-
-        await realtime_client.disconnect(
-            drain_timeout_seconds=_CALL_END_DRAIN_TIMEOUT_SECONDS,
-            idle_timeout_seconds=_CALL_END_IDLE_TIMEOUT_SECONDS,
-            commit_audio=True,
-            stop_audio_output=True,
-        )
+        """Drain late transcripts without letting provider errors skip archival."""
+        try:
+            await realtime_client.disconnect(
+                drain_timeout_seconds=_CALL_END_DRAIN_TIMEOUT_SECONDS,
+                idle_timeout_seconds=_CALL_END_IDLE_TIMEOUT_SECONDS,
+                commit_audio=True,
+                stop_audio_output=True,
+            )
+        except Exception:
+            logger.exception("Provider disconnect failed; continuing call finalization")
 
     async def _send_local_audio(self, websocket, audio_data: bytes):
         """Send audio to local client."""

@@ -288,6 +288,7 @@ emits one JSONL `utterance_trace` with `asr_ms` (speech stopped → transcript),
 | `GPTME_VOICE_SUBAGENT_MODEL_FAST` / `_SMART` | `openrouter/anthropic/claude-haiku-4.5` / gptme default | Subagent models (`GPTME_VOICE_SUBAGENT_MODEL` sets both) |
 | `GPTME_VOICE_SUBAGENT_TIMEOUT_FAST_SECONDS` / `_SMART_SECONDS` | `60` / `120` | Subagent timeouts |
 | `GPTME_VOICE_SUBAGENT_PATH` | `gptme` on `PATH` | gptme binary used for subagents |
+| `GPTME_VOICE_SUBAGENT_LOG_NAME_MODE` | automatic for `gptme`, off for custom paths | Set `flags` for a custom binary/wrapper that accepts and forwards `--name`. This enables recorded subagent log links; otherwise custom wrappers keep their existing argv and records omit the uncreated log link |
 | `GPTME_VOICE_LOOKUP_MODE` | `conversation` | Webui calls bound to a conversation run lookups as steps of that conversation (visible in the chat, its model, tools and workspace); `subagent` uses the separate gptme subprocess instead; `call_scoped` is an opt-in experiment that reuses the server session, owns a 1-active + 2-waiting FIFO, and writes durable hangup/result receipts. Phone, local, probe, and gateway calls do not use `call_scoped` (gateway lookups stay conversation-bound with no host receipts) |
 | `GPTME_VOICE_COMPANION_HANGUP_POLICY` | `complete_active` | With `call_scoped`: `complete_active` finishes the running request and defers the queue; `wrap_up` cancels the running request with a partial receipt. With `?resumable=1`, transient socket drops are not hangup |
 | `GPTME_VOICE_GATEWAY_REDEEM_URL` | unset | Gateway mode (gptme-cloud's shared voice gateway): `/voice` requires a single-use `?ticket=`, redeemed here for the call's instance URL, token and conversation. Other query parameters are ignored, lookups always run in the conversation, and the gateway's own workspace prompt, call history, handoffs, body/search tools and call records are off. Calls end when the instance answers 401/403/404 to the 30 s heartbeat. A browser that connects with `&resumable=1` can rejoin after losing its connection: its `ready` message carries a single-use `resume_token`, and opening `/voice?resume=<token>` within `resume_grace_seconds` (30) carries on the same provider session and returns the next token. It must hang up with close code 1000; any other close holds the call for the grace period. A refused token closes with 1008 |
@@ -304,7 +305,25 @@ Call-scoped receipt storage is best-effort: write failures are logged without
 stalling lookup admission or completion. If the adapter cannot initialize its
 receipt directory or recover its receipts, the call falls back to ordinary
 conversation lookup without retained-session mode. Unsafe receipt directories
-are still rejected; the fallback does not write into them.
+are still rejected; the fallback does not write into them. Receipt storage walks
+ancestors without following symlinks and requires root/current-user ownership
+with no group/other write permission (root-owned sticky `/tmp` is allowed).
+Ancestors are never chmodded; newly created directories and the final owned
+receipt directory are 0700. Reads and atomic 0600 writes stay anchored to the
+opened directory even if its pathname changes. Recovery ignores symlink,
+special, multiply linked, foreign-owned, or group/other-writable receipt files.
+The post-call inspector snapshots same-call receipts (including rejected and
+sibling requests) before releasing its directory fd; after release the view is
+frozen, not a live reader of later sibling writes.
+
+Symlinked ancestors are intentionally unsupported, including root-owned aliases.
+For this experiment, configure `GPTME_VOICE_STATE_DIR` to a canonical directory
+with trusted ancestors: on macOS use `/private/tmp/gptme-voice-call-state`
+instead of the default `/tmp/gptme-voice-call-state` (`/tmp` is a symlink there).
+Linux installations with symlinked home/data paths likewise need the canonical
+path. Otherwise initialization warns and falls back to conversation lookup.
+The adapter does not resolve symlinks before validation, because that would hide
+replaceable ancestors from its trust check.
 
 Authenticated sidecar browsers using `call_scoped` can opt into the existing
 resume-token protocol with `?resumable=1`: retain the token from `ready`, reconnect
@@ -373,31 +392,36 @@ change system timers or infer fulfillment from call duration or a hangup.
 
 ### Tool activity sounds
 
-Voice transports share short, quiet cues (PCM for local/browser clients and
-μ-law for Twilio):
+Felt uses the same sounds as gptme's desktop tools. Local and browser
+clients receive an 8 kHz mono PCM16 clip in each `sound_cue` message. Twilio
+gets the same clip encoded as G.711 μ-law.
 
-| Cue | Meaning |
-| --- | --- |
-| Rising pair, 190 ms | A subagent was dispatched, or a direct tool operation was attempted. This is not a success signal. |
-| Single low tone, 200 ms | A subagent hit its timeout. Other failures are reported through the tool result/spoken response. |
-| Falling pair, 160 ms | An explicit cancellation request successfully cancelled at least one pending subagent. Cancel-all produces one tone. |
+| Cue | Sound | Event |
+| --- | --- | --- |
+| `read` | Paper turning | Workspace search |
+| `camera` | Light shutter release, then a springy mirror snap | Camera look |
+| `action` | Short upward pluck | Handoff, planned-call fulfillment or body action |
+| `dispatch` | Rising pair | A subagent started |
+| `success` | Warm chord | The subagent returned successfully |
+| `error` | Three low knocks | The subagent reported a failure |
+| `timeout` | Single low sigh | The subagent timed out |
+| `cancel` | Falling pair | An explicit request cancelled one or more subagents |
 
-Direct activity includes workspace search, camera look, handoff, planned-call
-fulfillment and body actuators. Status polling (`subagent_status`,
-`body_status`), unknown functions and hangup are silent. Success arrives through
-the ordinary result/spoken response; it has no separate tone, avoiding two
-sounds for a fast lookup. Validation failures and "not available on this
-session" results (for example a body actuator with no adapter) can follow an
-activity tone because it acknowledges an attempt. No polling loop or
-per-progress-line tones are added.
+Direct tools get one cue for the attempt, even if unavailable. Status checks,
+unknown tools, hangup and intermediate progress stay silent. A subagent's
+return cue signals the outcome of the work, before delivery of the spoken
+result. Cancel-all sounds once. Missing or completed tasks, repeat requests
+and connection cleanup do not signal cancellation.
 
-Cancellation sound follows confirmed cancellation, not merely a request: already
-finished/missing tasks, concurrent repeat requests (reported as `cancelling`),
-suppressed cancellation and connection cleanup stay silent. A task whose work
-finished while its result is still being delivered is reported as `not_pending`
-with a message and stays listed by `subagent_status`; cancelling it would discard
-a real result and announce a cancellation that never happened. Result delivery is
-bounded, so a stalled provider socket cannot leave that task alive indefinitely.
+Embedders can pass an async `on_cue(name)` callback to `GptmeToolBridge`.
+Without it the existing callbacks keep their original signatures and events,
+including the `on_activity` fallback to `on_dispatch`.
+
+The bundled WAVs are original MIT-licensed renders of gptme's
+`scripts/generate_sounds.py` score. From a sibling gptme checkout, run
+`python3 scripts/generate_sounds.py --voice-dir ../gptme-contrib/packages/gptme-voice/src/gptme_voice/realtime/cues`.
+The voice wheel includes its own assets and works with older gptme installations.
+
 Cues are best-effort, bounded and do not block
 tool execution, clear speech buffers, close sockets or start replacement lookups.
 They are queued through the existing audio transport; local tests establish

@@ -12,6 +12,7 @@ conversation when ready.
 """
 
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -55,26 +56,56 @@ _T = TypeVar("_T")
 _MAX_TASK_PREVIEW = 120
 
 
-# Tools that do real work for the caller, so an attempt deserves the rising
-# activity cue. Observation/status tools stay silent (they are not attempts),
-# and ``subagent`` keeps its own dispatch lifecycle cue. One frozenset so a new
-# direct tool (e.g. another body_* verb) cannot silently stay silent.
-DIRECT_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "workspace_search",
-        "look",
-        "handoff_to_agent",
-        "fulfill_planned_call",
-        "body_takeoff",
-        "body_land",
-        "body_move",
-        "body_goto",
-        "body_stop",
-        "body_return_home",
-        "body_turn",
-        "body_interact",
-    }
-)
+# Direct cues acknowledge attempts. Polling, hangup and unknown tools stay
+# silent. Subagents have their own dispatch and completion lifecycle below.
+_DIRECT_TOOL_CUES = {
+    "workspace_search": "read",
+    "workspace_read": "read",
+    "look": "camera",
+    "handoff_to_agent": "action",
+    "fulfill_planned_call": "action",
+    "body_takeoff": "action",
+    "body_land": "action",
+    "body_move": "action",
+    "body_goto": "action",
+    "body_stop": "action",
+    "body_return_home": "action",
+    "body_turn": "action",
+    "body_interact": "action",
+}
+DIRECT_TOOL_NAMES = frozenset(_DIRECT_TOOL_CUES)
+
+# Receipts for these tools omit queries, paths and file content.
+_REDACTED_TOOL_NAMES = frozenset({"workspace_search", "workspace_read"})
+# subagent_status carries subagent answers and child stdout, which is workspace
+# content the subagent read. The archive keeps its status metadata only, as the
+# per-call timing record already does ("output text is not in the timing record").
+_SUBAGENT_OUTPUT_FIELDS = ("output", "last_output", "progress")
+
+
+def _archived_result(name: str, result: object) -> object:
+    """The tool result as the call archive may persist it."""
+    if name in _REDACTED_TOOL_NAMES:
+        return {"redacted": True}
+    if name != "subagent_status" or not isinstance(result, dict):
+        return result
+
+    def _strip(rows: object) -> object:
+        if not isinstance(rows, list):
+            return rows
+        return [
+            {k: v for k, v in row.items() if k not in _SUBAGENT_OUTPUT_FIELDS}
+            if isinstance(row, dict)
+            else row
+            for row in rows
+        ]
+
+    archived = dict(result)
+    for key in ("pending", "recent_completions"):
+        if key in archived:
+            archived[key] = _strip(archived[key])
+    return archived
+
 
 # Max output to return (avoid overwhelming the realtime API)
 _MAX_OUTPUT_LEN = 2000
@@ -323,11 +354,25 @@ class GptmeToolBridge:
         on_cancel: Callable[[], Awaitable[None]] | None = None,
         on_activity: Callable[[], Awaitable[None]] | None = None,
         lookup_runner: Callable[..., Awaitable[ToolResult]] | None = None,
+        call_group_id: str | None = None,
+        on_tool_calls_changed: Callable[[], None] | None = None,
+        on_cue: Callable[[str], Awaitable[None]] | None = None,
     ):
+        self.on_tool_calls_changed = on_tool_calls_changed
         self.gptme_path = os.environ.get("GPTME_VOICE_SUBAGENT_PATH") or gptme_path
+        # Custom wrappers keep their existing argv unless they explicitly
+        # declare support for forwarding gptme's --name option.
+        self._subagent_takes_log_name = (
+            self.gptme_path == "gptme"
+            or os.environ.get("GPTME_VOICE_SUBAGENT_LOG_NAME_MODE", "").strip().lower()
+            == "flags"
+        )
         # Runs lookups instead of a gptme subprocess, with _execute's signature
         # (e.g. conversation_link.ConversationLookup for webui calls).
         self.lookup_runner = lookup_runner
+        self.call_group_id = call_group_id or os.urandom(16).hex()
+        self._log_leg_id = os.urandom(8).hex()
+
         # How the call's transcript tail reaches the subagent. "prompt" (the
         # default) inlines it into the task, which works for any subagent.
         # "flags" passes --transcript-tail-file/--transcript-tail-turns, which
@@ -343,6 +388,9 @@ class GptmeToolBridge:
         self.timeout = timeout
         self.workspace = workspace
         self.on_result = on_result
+        # A transport can handle all cue names in one callback. Embedders
+        # without it keep their original, argument-free callbacks.
+        self.on_cue = on_cue
         self.on_dispatch = on_dispatch
         self.on_timeout = on_timeout
         self.on_cancel = on_cancel
@@ -356,6 +404,9 @@ class GptmeToolBridge:
         self.body_adapter = body_adapter
         self.vision_bridge = vision_bridge
         self.rag = rag
+        # Sources workspace_search returned in this call: the only files
+        # workspace_read may open (search first, then read).
+        self._searched_sources: dict[str, bool] = {}
         self.body_max_altitude_m = self._parse_env_float(
             "GPTME_VOICE_BODY_MAX_ALT_M", default=30.0, minimum=1.0
         )
@@ -692,9 +743,16 @@ class GptmeToolBridge:
             entry.last_meaningful_at = emitted_at
 
     def _dispatch_cue(
-        self, callback: Callable[[], Awaitable[None]], *, cue_name: str
+        self, cue_name: str, fallback: Callable[[], Awaitable[None]] | None = None
     ) -> None:
-        """Send an optional cue without blocking the subagent lifecycle."""
+        """Send at most one cue without blocking the tool lifecycle."""
+        callback: Callable[[], Awaitable[None]]
+        if self.on_cue is not None:
+            callback = partial(self.on_cue, cue_name)
+        elif fallback is not None:
+            callback = fallback
+        else:
+            return
 
         async def _send() -> None:
             try:
@@ -724,6 +782,12 @@ class GptmeToolBridge:
             return "conversation"  # the conversation's own model runs it
         return self.model_fast if mode == "fast" else self.model_smart
 
+    def subagent_log_name(self, task_id: str) -> str:
+        group = hashlib.sha256(self.call_group_id.encode()).hexdigest()[:16]
+        # Task counters restart on resumed legs. Include a leg identity so a
+        # later task-1 cannot overwrite the first leg's gptme conversation.
+        return f"voice-{group}-{self._log_leg_id}-{task_id}"
+
     async def _run_subagent(self, task_id: str, task: str, mode: str = "fast") -> None:
         """Run a subagent in the background and inject result when done."""
         pending = self._pending_tasks.get(task_id)
@@ -751,6 +815,7 @@ class GptmeToolBridge:
                 on_started=_on_started,
                 on_progress=_on_progress,
                 on_completed=_on_completed,
+                log_name=self.subagent_log_name(task_id),
             )
         except asyncio.CancelledError:
             logger.info(f"Task {task_id} cancelled")
@@ -800,6 +865,11 @@ class GptmeToolBridge:
             response_text = f"Subagent error: {result.error or 'Unknown error'}"
 
         if pending is not None:
+            # Some lookup runners return without calling on_completed.
+            # Once we announce the result, cancellation must not also sound
+            # while the provider is still receiving that result.
+            if pending.completed_at is None:
+                pending.completed_at = time.monotonic()
             self._log_timing_summary(task_id, pending)
 
         logger.info(f"Task {task_id} complete: {response_text[:100]}...")
@@ -836,12 +906,12 @@ class GptmeToolBridge:
             }
         )
 
-        # Fire timeout cue before injecting the error so the caller hears a
-        # distinct signal rather than just dead air followed by an error message.
-        # The cue is best-effort: transport failure must not suppress the result
-        # or leave a completed task in the pending map.
-        if completion_status == "timed_out" and self.on_timeout:
-            self._dispatch_cue(self.on_timeout, cue_name="timeout")
+        # Announce the same outcome reported by subagent_status exactly once,
+        # before result delivery. Explicit cancellation has its own receipt.
+        if completion_status == "timed_out":
+            self._dispatch_cue("timeout", self.on_timeout)
+        else:
+            self._dispatch_cue(completion_status)
 
         # Inject result into conversation. Bound the delivery so a stalled
         # provider socket cannot leave this task (and its pending entry) alive
@@ -871,6 +941,7 @@ class GptmeToolBridge:
         on_started: Callable[[float], None] | None = None,
         on_progress: Callable[[str, float], None] | None = None,
         on_completed: Callable[[int, float], None] | None = None,
+        log_name: str | None = None,
     ) -> ToolResult:
         """Execute a gptme subagent and return the result."""
         if self.lookup_runner is not None:
@@ -947,6 +1018,8 @@ class GptmeToolBridge:
                 "--transcript-tail-file",
                 str(transcript_tail_file),
             ]
+        if log_name and self._subagent_takes_log_name:
+            cmd.extend(["--name", log_name])
         cmd.append(augmented_task)
 
         process: _SubagentProcess | None = None
@@ -1246,7 +1319,9 @@ class GptmeToolBridge:
         self._pending_tasks.pop(task_id, None)
         return {"task_id": task_id, "cancelled": entry.task.cancelled()}
 
-    async def handle_function_call(self, name: str, arguments: dict) -> dict:
+    async def handle_function_call(
+        self, name: str, arguments: dict, *, call_id: str | None = None
+    ) -> dict:
         """Handle an OpenAI function call and record it for the call archive.
 
         Each call becomes one bounded ``tool_calls`` item (time, name,
@@ -1259,40 +1334,57 @@ class GptmeToolBridge:
             "name": name,
             # Search receipts deliberately exclude queries, paths and excerpts.
             "arguments": bounded_json(
-                {"redacted": True} if name == "workspace_search" else arguments,
+                {"redacted": True} if name in _REDACTED_TOOL_NAMES else arguments,
                 MAX_TOOL_ARGUMENTS_CHARS,
             ),
         }
+        if call_id is not None:
+            item["call_id"] = call_id
         self._tool_calls.append(item)
+        self._tool_calls_changed()
         try:
             result = await self._dispatch_function_call(name, arguments)
         except asyncio.CancelledError:
             item["status"] = "cancelled"
             raise
-        except Exception:
+        except BaseException:
+            # Not only Exception: a KeyboardInterrupt/SystemExit must not leave
+            # the record reporting the call as still in_progress.
             item["status"] = "error"
             raise
+        else:
+            is_error = isinstance(result, dict) and (
+                "error" in result
+                or result.get("status") in ("error", "not_found", "not_supported")
+            )
+            item["status"] = "error" if is_error else "ok"
+            item["result"] = bounded_json(
+                _archived_result(name, result), MAX_TOOL_RESULT_CHARS
+            )
+            if name == "subagent" and isinstance(result, dict):
+                task_id = result.get("task_id")
+                if task_id is not None:
+                    item["task_id"] = task_id
+                    if self.lookup_runner is None and self._subagent_takes_log_name:
+                        item["log"] = self.subagent_log_name(task_id)
+                    pending = self._pending_tasks.get(task_id)
+                    if pending is not None:
+                        item["mode"] = pending.mode
+                        if pending.model is not None:
+                            item["model"] = pending.model
+            return result
         finally:
             item["duration_s"] = round(time.monotonic() - started, 3)
-        is_error = isinstance(result, dict) and (
-            "error" in result
-            or result.get("status") in ("error", "not_found", "not_supported")
-        )
-        item["status"] = "error" if is_error else "ok"
-        item["result"] = bounded_json(
-            {"redacted": True} if name == "workspace_search" else result,
-            MAX_TOOL_RESULT_CHARS,
-        )
-        if name == "subagent" and isinstance(result, dict):
-            task_id = result.get("task_id")
-            if task_id is not None:
-                item["task_id"] = task_id
-                pending = self._pending_tasks.get(task_id)
-                if pending is not None:
-                    item["mode"] = pending.mode
-                    if pending.model is not None:
-                        item["model"] = pending.model
-        return result
+            self._tool_calls_changed()
+
+    def _tool_calls_changed(self) -> None:
+        """Tell the live transcript sink; its failure must not fail the tool call."""
+        if self.on_tool_calls_changed is None:
+            return
+        try:
+            self.on_tool_calls_changed()
+        except Exception:
+            logger.warning("on_tool_calls_changed failed", exc_info=True)
 
     def get_tool_calls(self) -> list[dict[str, object]]:
         """Return a copy of this call's recorded tool-call items.
@@ -1313,9 +1405,8 @@ class GptmeToolBridge:
         """
         # Activity means an attempt, not success. Keep polling and hangup
         # silent, and leave subagent dispatch to its existing lifecycle cue.
-        activity_cue = self.on_activity or self.on_dispatch
-        if name in DIRECT_TOOL_NAMES and activity_cue:
-            self._dispatch_cue(activity_cue, cue_name="activity")
+        if cue := _DIRECT_TOOL_CUES.get(name):
+            self._dispatch_cue(cue, self.on_activity or self.on_dispatch)
 
         if name == "subagent":
             task = arguments.get("task", "")
@@ -1344,8 +1435,7 @@ class GptmeToolBridge:
 
             # The cue is best-effort: the subagent is already running, so a
             # transport failure must not hide its dispatch receipt.
-            if self.on_dispatch:
-                self._dispatch_cue(self.on_dispatch, cue_name="dispatch")
+            self._dispatch_cue("dispatch", self.on_dispatch)
 
             return {
                 "status": "dispatched",
@@ -1391,8 +1481,7 @@ class GptmeToolBridge:
                 result = await self._cancel_task(task_id_arg, entry)
                 if result["cancelled"]:
                     status = "cancelled"
-                    if self.on_cancel:
-                        self._dispatch_cue(self.on_cancel, cue_name="cancel")
+                    self._dispatch_cue("cancel", self.on_cancel)
                 elif result.get("cancelling"):
                     status = "cancelling"
                 else:
@@ -1420,8 +1509,8 @@ class GptmeToolBridge:
             cancelled = [result for result in results if result["cancelled"]]
             cancelling = [r["task_id"] for r in results if r.get("cancelling")]
             completed = [r["task_id"] for r in results if r.get("completed")]
-            if cancelled and self.on_cancel:
-                self._dispatch_cue(self.on_cancel, cue_name="cancel")
+            if cancelled:
+                self._dispatch_cue("cancel", self.on_cancel)
             all_response: dict = {
                 "status": "cancelled_all",
                 "cancelled_count": len(cancelled),
@@ -1574,7 +1663,37 @@ class GptmeToolBridge:
             self._log_workspace_search(
                 result, filters, (time.monotonic() - started) * 1000.0
             )
+            if isinstance(result, dict):
+                for hit in result.get("results") or []:
+                    if isinstance(hit, dict) and hit.get("source"):
+                        source = str(hit["source"])
+                        recent_journal = (
+                            result.get("coverage", {}).get("mode") == "recent_journals"
+                            and result.get("backend") != "injected"
+                        )
+                        self._searched_sources[source] = (
+                            self._searched_sources.get(source, False) or recent_journal
+                        )
             return result
+
+        if name == "workspace_read":
+            if self.rag is None or not self.rag.enabled:
+                return {"error": "workspace_read is not enabled on this server."}
+            path = arguments.get("path")
+            if not isinstance(path, str) or path not in self._searched_sources:
+                return {
+                    "error": (
+                        "Only a source path that workspace_search returned in this "
+                        "call can be read; search for the file first."
+                    )
+                }
+            try:
+                offset = int(arguments.get("offset") or 0)
+            except (TypeError, ValueError):
+                offset = 0
+            return await self.rag.read(
+                path, offset, recent_journal=self._searched_sources[path]
+            )
 
         if name.startswith("body_"):
             return await self._handle_body_call(name, arguments)

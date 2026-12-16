@@ -329,6 +329,19 @@ class SessionConfig:
     # PCM16 ↔ μ-law and 8k ↔ 24k resampling round on the OpenAI branch.
     # Has no effect on the xAI/Grok client (Grok requires PCM).
     g711_passthrough: bool = False
+    # Recorded in the call record's session block only; never sent to the
+    # provider. Names the context blocks injected into ``instructions``.
+    context_sources: list[str] = field(default_factory=list)
+
+    @property
+    def effective_instructions(self) -> str:
+        """The session instructions sent to the provider, including the default."""
+        return self.instructions or _DEFAULT_INSTRUCTIONS
+
+    @property
+    def effective_initial_response_instructions(self) -> str:
+        """The normalized startup-response instructions sent to the provider."""
+        return self.initial_response_instructions.strip()
 
     def __post_init__(self) -> None:
         if self.g711_passthrough:
@@ -522,6 +535,13 @@ class OpenAIRealtimeClient:
         # Metadata tag of the typed reply being waited for, so an injected
         # reply's response.created isn't taken for it. None: accept any.
         self._typed_response_tag: str | None = None
+        # Gateway mode: the most output audio (bytes) one reply may stream
+        # before it is cancelled. It bounds what one reply can bill, which the
+        # credit hold is sized against; xAI has no per-reply output cap of its
+        # own. None: unbounded.
+        self.max_reply_audio_bytes: int | None = None
+        self._reply_audio_bytes = 0
+        self._reply_budget_cancelled = False
 
         # Audio arriving before the session is ready would be forwarded to a
         # session that is not configured yet, causing silent calls (observed on
@@ -864,7 +884,7 @@ class OpenAIRealtimeClient:
             url = self._get_ws_url()
             self._ws = await websockets.connect(url, additional_headers=headers)
 
-        instructions = self.session_config.instructions or _DEFAULT_INSTRUCTIONS
+        instructions = self.session_config.effective_instructions
         logger.info(
             f"Session instructions ({len(instructions)} chars): {instructions[:100]}..."
         )
@@ -1200,6 +1220,25 @@ class OpenAIRealtimeClient:
                     continue
                 return
 
+    async def _enforce_reply_budget(self, nbytes: int) -> None:
+        """Cancel the current reply once its output audio exceeds the budget.
+
+        The cancel makes the provider stop generating and still send
+        response.done with the usage so far, so the reply stays billed.
+        """
+        if self.max_reply_audio_bytes is None or self._reply_budget_cancelled:
+            return
+        self._reply_audio_bytes += nbytes
+        if self._reply_audio_bytes <= self.max_reply_audio_bytes:
+            return
+        self._reply_budget_cancelled = True
+        logger.warning(
+            "Reply exceeded its output budget (%d > %d audio bytes); cancelling",
+            self._reply_audio_bytes,
+            self.max_reply_audio_bytes,
+        )
+        await self._send_event("response.cancel", {})
+
     async def _cancel_unfinished_reply_for_usage(self) -> None:
         """Cancel a reply that is still running when the drain cap is reached.
 
@@ -1302,7 +1341,7 @@ class OpenAIRealtimeClient:
 
     async def _send_initial_response_if_needed(self) -> None:
         """Trigger a one-shot startup response once the provider session is ready."""
-        instructions = self.session_config.initial_response_instructions.strip()
+        instructions = self.session_config.effective_initial_response_instructions
         if (
             self._initial_response_sent
             or not instructions
@@ -1496,7 +1535,9 @@ class OpenAIRealtimeClient:
             item_id = event.get("item_id")
             key = ("user", item_id) if item_id else None
         elif kind == "response.created":
-            response_id = event.get("response", {}).get("id")
+            # A provider may send "response": null; never crash the receive loop.
+            response = event.get("response")
+            response_id = response.get("id") if isinstance(response, dict) else None
             key = ("assistant", response_id) if response_id else None
         if key is not None:
             self._turn_starts[key] = call_record.utc_now_iso()
@@ -1528,9 +1569,11 @@ class OpenAIRealtimeClient:
 
         # Audio output chunk (handle both old and new event names)
         if event_type in ("response.audio.delta", "response.output_audio.delta"):
+            audio_data = base64.b64decode(event.get("delta", ""))
+            # Enforce the budget before delivery, so a slow or blocked audio
+            # sink cannot delay the cancel for the chunk that crosses it.
+            await self._enforce_reply_budget(len(audio_data))
             if self.on_audio:
-                audio_b64 = event.get("delta", "")
-                audio_data = base64.b64decode(audio_b64)
                 await self._call_callback(self.on_audio, audio_data)
 
         # Audio output finished
@@ -1592,6 +1635,8 @@ class OpenAIRealtimeClient:
         # Response lifecycle — mute mic while responding
         elif event_type == "response.created":
             self._responding = True
+            self._reply_audio_bytes = 0
+            self._reply_budget_cancelled = False
             self._response_requested = False
             self._response_idle.clear()
             if self._typed_response_tag in (None, _typed_response_tag(event)):
@@ -1612,7 +1657,7 @@ class OpenAIRealtimeClient:
                 and isinstance(response.get("usage"), dict)
             ):
                 await self._call_callback(self.on_response_usage, response)
-            status = event.get("response", {}).get("status", "")
+            status = response.get("status", "") if isinstance(response, dict) else ""
             logger.debug(f"Response done: {status} (mic unmuted)")
 
         # Function call (handle both old and new event names)
@@ -1626,9 +1671,22 @@ class OpenAIRealtimeClient:
                 try:
                     arguments = json.loads(event.get("arguments", "{}"))
                     logger.info(f"Function call: {name}({arguments})")
-                    result = await self._call_callback(
-                        self.on_function_call, name, arguments
-                    )
+                    callback = self.on_function_call
+                    # Preserve the public two-argument callback contract. The
+                    # recording bridge opts into provider correlation ids.
+                    from .tool_bridge import GptmeToolBridge
+
+                    owner = getattr(callback, "__self__", None)
+                    if (
+                        isinstance(owner, GptmeToolBridge)
+                        and getattr(callback, "__func__", None)
+                        is GptmeToolBridge.handle_function_call
+                    ):
+                        result = await owner.handle_function_call(
+                            name, arguments, call_id=call_id
+                        )
+                    else:
+                        result = await self._call_callback(callback, name, arguments)
                     output = json.dumps(result) if result else ""
                 except asyncio.CancelledError:
                     raise

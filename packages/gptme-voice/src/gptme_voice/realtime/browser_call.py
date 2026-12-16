@@ -32,6 +32,7 @@ from . import gateway as _gw
 from . import server as _srv
 from .call_scoped_lookup import (
     CallScopedLookup,
+    call_scoped_enabled,
     maybe_wrap_lookup_runner,
     receipt_dir_for,
 )
@@ -145,20 +146,50 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     lost its connection rejoins with ``?resume=`` instead; see
     :mod:`gptme_voice.realtime.resumable`.
     """
+    if not server.gateway_redeem_url:
+        await _handle_browser_call(server, websocket, None)
+        return
+    query_params = getattr(websocket, "query_params", {}) or {}
+    if resume_token := str(query_params.get("resume") or ""):
+        await _rejoin(server, websocket, resume_token)
+        return
+    gateway = await _redeem_or_close(server, websocket)
+    if gateway is None:
+        return
+    try:
+        await _handle_browser_call(server, websocket, gateway)
+    finally:
+        # After the call's own teardown (usage flushed): release its hold,
+        # however it ended. Not awaited: the release may retry for a while.
+        _schedule_call_end(server, gateway.call_id)
+
+
+def _schedule_call_end(server: VoiceServer, call_id: str | None) -> None:
+    if not call_id:
+        return
+    if not server.gateway_end_url:
+        if server.gateway_usage_url:  # billed, so the call holds credits
+            _srv.logger.warning(
+                "Gateway call %s: GPTME_VOICE_GATEWAY_END_URL unset, its hold is "
+                "not released",
+                call_id,
+            )
+        return
+    _gw.schedule_call_end(server.gateway_end_url, server.gateway_token, call_id)
+
+
+async def _handle_browser_call(
+    server: VoiceServer, websocket, gateway: _gw.GatewayCall | None
+) -> None:
     headers = getattr(websocket, "headers", None) or {}
-    gateway: _gw.GatewayCall | None = None
-    if server.gateway_redeem_url:
-        query_params = getattr(websocket, "query_params", {}) or {}
-        if resume_token := str(query_params.get("resume") or ""):
-            await _rejoin(server, websocket, resume_token)
-            return
-        gateway = await _redeem_or_close(server, websocket)
-        if gateway is None:
-            return
     # Bytes: compare_digest raises TypeError on non-ASCII str arguments.
-    elif server.browser_secret and not hmac.compare_digest(
-        str(headers.get(_srv._BROWSER_SECRET_HEADER, "")).encode(),
-        server.browser_secret.encode(),
+    if (
+        gateway is None
+        and server.browser_secret
+        and not hmac.compare_digest(
+            str(headers.get(_srv._BROWSER_SECRET_HEADER, "")).encode(),
+            server.browser_secret.encode(),
+        )
     ):
         _srv.logger.warning(
             "Rejecting /voice client %s: missing or wrong sidecar secret",
@@ -171,7 +202,9 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
     call_scoped_browser = (
         gateway is None
         and bool(server.browser_secret)
-        and os.environ.get("GPTME_VOICE_LOOKUP_MODE") == "call_scoped"
+        # Same parsing as the adapter (strip + lower), so a call that gets a
+        # CallScopedLookup also gets the resumable transport that keeps it.
+        and call_scoped_enabled()
     )
     if call_scoped_browser and (resume_token := str(query_params.get("resume") or "")):
         await _rejoin(server, websocket, resume_token)
@@ -340,6 +373,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             instructions=instructions,
             include_body_tools=body_adapter is not None,
             include_rag_tools=rag_for_ws is not None,
+            context_sources=["bound_conversation"] if live_sink else [],
         )
         on_ai_transcript, on_user_transcript, _browser_hangup = (
             server._make_transcript_callbacks(
@@ -377,10 +411,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                 if wrap_result
                 else realtime_client.inject_message
             ),
-            on_dispatch=server._make_sound_cue_callback(websocket, "dispatch"),
-            on_timeout=server._make_sound_cue_callback(websocket, "timeout"),
-            on_cancel=server._make_sound_cue_callback(websocket, "cancel"),
-            on_activity=server._make_sound_cue_callback(websocket, "read"),
+            on_cue=server._make_sound_cue_callback(websocket),
             on_hangup=_browser_hangup,
             # A handoff writes this process's handoff state: not for tenants.
             on_handoff=(
@@ -392,9 +423,17 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             body_adapter=body_adapter,
             rag=rag_for_ws,
             lookup_runner=lookup_runner,
+            call_group_id=(
+                f"ephemeral-{uuid.uuid4().hex}"
+                if gateway is not None or probe or not same_workspace
+                else await server._start_browser_bridge_call_group(caller_id)
+            ),
+            on_tool_calls_changed=live_sink.notify if live_sink is not None else None,
         )
         if gateway is None:
             server._seed_bridge_from_prior_leg(tool_bridge, caller_id)
+        if live_sink is not None:
+            live_sink.tool_calls = tool_bridge.get_tool_calls
         realtime_client.on_function_call = tool_bridge.handle_function_call
         # A rejected session.update must end the call instead of leaving
         # the caller with an unconfigured (or silent) provider session.
@@ -402,6 +441,12 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
             _browser_hangup
         )
 
+        if gateway is not None:
+            realtime_client.max_reply_audio_bytes = _gw.reply_audio_byte_budget(
+                server.gateway_max_reply_ms,
+                session_cfg.output_format,
+                session_cfg.output_sample_rate,
+            )
         if gateway is not None and server.gateway_usage_url:
             usage_reporter = _gw.UsageReporter(
                 server.gateway_usage_url,
@@ -555,6 +600,7 @@ async def handle_browser_websocket(server: VoiceServer, websocket):
                     },
                     tool_bridge=tool_bridge,
                     started_at=started_at,
+                    session_config=getattr(realtime_client, "session_config", None),
                 )
         finally:
             if hangup_task is not None:
@@ -618,19 +664,28 @@ async def _redeem_or_close(server: VoiceServer, websocket) -> _gw.GatewayCall | 
         await websocket.close(code=1011)
         return None
     query_params = getattr(websocket, "query_params", {}) or {}
+    ticket = str(query_params.get("ticket") or "")
     try:
         return await _gw.redeem_ticket(
             server.gateway_redeem_url,
             server.gateway_token,
-            str(query_params.get("ticket") or ""),
+            ticket,
             require_call_id=bool(server.gateway_usage_url),
         )
+    except asyncio.CancelledError:
+        # Admission may have committed before cancellation lost the response.
+        # Keep cancellation intact, but release the id known before redeem.
+        if ticket:
+            _schedule_call_end(server, _gw.call_id_for_ticket(ticket))
+        raise
     except _gw.TicketRejected as exc:
         _srv.logger.warning(
             "Rejecting /voice client %s: %s",
             _srv._websocket_peer_host(websocket) or "unknown",
             exc,
         )
+        # Redeem may have admitted the call before failing: release it.
+        _schedule_call_end(server, exc.call_id)
         await websocket.close(code=1008)
         return None
 

@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .cc_usage import CCUsage, token_counter as _as_int
 from .deliverables import build_deliverable_detail, project_deliverable_details
 from .gptme_tool_calls import (
     has_tool_format_call,
@@ -666,17 +667,6 @@ def _ordered_deliverable_details(
         detail_by_value,
         fallback_evidence={"source": "projection_fallback"},
     )
-
-
-def _as_int(value: object) -> int | None:
-    """Return integer token counters without accepting bools or lossy floats."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    return None
 
 
 # Regex to extract `--repo OWNER/REPO` from a `gh` command string.
@@ -2550,6 +2540,22 @@ def extract_timings_gptme(msgs: list[dict]) -> dict:
     return result
 
 
+def _add_cc_hour_writes(previous: int | None, usage: dict, writes: int) -> int | None:
+    """Track the one-hour subset only while all positive writes have trustworthy TTLs."""
+    if previous is None or not writes:
+        return previous
+    split = usage.get("cache_creation")
+    if not isinstance(split, dict):
+        return None
+    hour = _as_int(split.get("ephemeral_1h_input_tokens"))
+    if hour is None or not 0 <= hour <= writes:
+        return None
+    if "ephemeral_5m_input_tokens" in split:
+        if _as_int(split["ephemeral_5m_input_tokens"]) != writes - hour:
+            return None
+    return previous + hour
+
+
 def extract_usage_cc(msgs: list[dict]) -> dict:
     """Extract cumulative token usage from a Claude Code trajectory.
 
@@ -2580,6 +2586,8 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
     per_turn_input = 0
     per_turn_output = 0
     per_turn_cache_creation = 0
+    per_turn_hour: int | None = 0
+    result_hour: int | None = 0
     per_turn_cache_read = 0
     model: str | None = None
     sys_prompt_tokens: int | None = None
@@ -2600,37 +2608,28 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
         rec_type = record.get("type")
 
         if rec_type == "assistant":
-            msg = record.get("message", {})
+            msg = record.get("message")
+            if not isinstance(msg, dict):
+                prev_usage_key = None
+                continue
             usage = msg.get("usage") or {}
-            turn_input = _as_int(usage.get("input_tokens")) or 0
-            turn_output = _as_int(usage.get("output_tokens")) or 0
-            turn_cache_create = _as_int(usage.get("cache_creation_input_tokens")) or 0
-            turn_cache_read = _as_int(usage.get("cache_read_input_tokens")) or 0
+            counts = CCUsage.parse(usage)
+            turn_input = counts.input_tokens or 0
+            turn_output = counts.output_tokens or 0
+            turn_cache_create = counts.cache_creation_tokens or 0
+            turn_cache_read = counts.cache_read_tokens or 0
             turn_context = turn_input + turn_cache_create + turn_cache_read
 
-            # A duplicate content block of the same response must not multiply
-            # the token totals, but per-turn metadata (model, stop_reason,
-            # context) is still accumulated so a differing field on a later
-            # block is not silently lost.
-            message_id = msg.get("id")
-            is_duplicate = False
-            if isinstance(message_id, str) and message_id:
-                dedup_key = (
-                    message_id,
-                    turn_input,
-                    turn_output,
-                    turn_cache_create,
-                    turn_cache_read,
-                )
-                is_duplicate = dedup_key == prev_usage_key
-                prev_usage_key = dedup_key
-            else:
-                prev_usage_key = None
+            # Repeated blocks can still supply model or stop metadata.
+            dedup_key = counts.key(msg.get("id"))
+            is_duplicate = dedup_key is not None and dedup_key == prev_usage_key
+            prev_usage_key = dedup_key
 
             if not is_duplicate:
                 per_turn_input += turn_input
                 per_turn_output += turn_output
                 per_turn_cache_creation += turn_cache_create
+                per_turn_hour = _add_cc_hour_writes(per_turn_hour, usage, turn_cache_create)
                 per_turn_cache_read += turn_cache_read
             if usage and sys_prompt_tokens is None:
                 sys_prompt_tokens = turn_context
@@ -2659,36 +2658,34 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
             # stream-json output can contain more than one result record, each
             # representing one sub-session's cumulative totals.
             r_usage = record.get("usage") or {}
-            if r_usage:
-                if result_usage is None:
-                    result_usage = {}
-                for key in (
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_creation_input_tokens",
-                    "cache_read_input_tokens",
-                ):
-                    v = _as_int(r_usage.get(key))
-                    if v is not None:
-                        result_usage[key] = (result_usage.get(key) or 0) + v
+            counters = (
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            )
+            # An aborted stream can end with a placeholder usage object.
+            # Keep assistant evidence when the failed result has no usage.
+            failed = record.get("is_error") or str(record.get("subtype")).startswith("error")
+            if failed and not any(_as_int(r_usage.get(k)) for k in counters):
+                continue
+            if result_usage is None:
+                result_usage = {}
+            for key in counters:
+                v = _as_int(r_usage.get(key))
+                if v is not None:
+                    result_usage[key] = (result_usage.get(key) or 0) + v
+                    if key == "cache_creation_input_tokens":
+                        result_hour = _add_cc_hour_writes(result_hour, r_usage, v)
 
-    # Prefer result-message totals (stream-json) over summed assistant events.
-    # Fall back per-field to assistant-derived sums for absent/invalid counters
-    # so a partial result record doesn't zero out valid counts.
-    if result_usage:
-        input_tokens = _as_int(result_usage.get("input_tokens")) or per_turn_input
-        output_tokens = _as_int(result_usage.get("output_tokens")) or per_turn_output
-        cache_creation_tokens = (
-            _as_int(result_usage.get("cache_creation_input_tokens")) or per_turn_cache_creation
-        )
-        cache_read_tokens = (
-            _as_int(result_usage.get("cache_read_input_tokens")) or per_turn_cache_read
-        )
-    else:
-        input_tokens = per_turn_input
-        output_tokens = per_turn_output
-        cache_creation_tokens = per_turn_cache_creation
-        cache_read_tokens = per_turn_cache_read
+    # Explicit zeros are authoritative. Only missing or invalid fields
+    # fall back to assistant-derived sums.
+    final = result_usage or {}
+    input_tokens = final.get("input_tokens", per_turn_input)
+    output_tokens = final.get("output_tokens", per_turn_output)
+    cache_creation_tokens = final.get("cache_creation_input_tokens", per_turn_cache_creation)
+    cache_read_tokens = final.get("cache_read_input_tokens", per_turn_cache_read)
+    hour = result_hour if "cache_creation_input_tokens" in final else per_turn_hour
 
     total_tokens = input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens
     if total_tokens == 0 and model is None:
@@ -2703,6 +2700,8 @@ def extract_usage_cc(msgs: list[dict]) -> dict:
         "sys_prompt_tokens": sys_prompt_tokens,
         "context_peak_tokens": context_peak_tokens,
     }
+    if cache_creation_tokens and hour is not None:
+        result["cache_creation_1h_tokens"] = hour
     if stop_reason is not None:
         result["stop_reason"] = stop_reason
     cc_effort, cc_thinking = _cc_reasoning_telemetry(msgs)
@@ -2729,6 +2728,11 @@ def _combine_cc_usage(parts: list[dict]) -> dict:
     result = {
         field: sum(_as_int(part.get(field)) or 0 for part in parts) for field in additive_fields
     }
+    writers = [part for part in parts if part.get("cache_creation_tokens")]
+    if writers and all(part.get("cache_creation_1h_tokens") is not None for part in writers):
+        result["cache_creation_1h_tokens"] = sum(
+            part["cache_creation_1h_tokens"] for part in writers
+        )
     # Reasoning tokens are additive too, but only when some part observed them —
     # ``None`` must stay distinguishable from "thought zero tokens".
     if any(part.get("reasoning_tokens") is not None for part in parts):

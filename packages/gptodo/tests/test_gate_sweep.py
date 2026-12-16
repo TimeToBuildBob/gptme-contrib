@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
 from click.testing import CliRunner
 
 from gptodo.cli import cli
@@ -144,6 +145,45 @@ def test_timeout_default_applies_for_reversible_gate(tmp_path: Path) -> None:
     assert "ship on the deadline" in meta["next_action"]
 
 
+@pytest.mark.parametrize(
+    "dependencies",
+    [
+        {"depends": ["prereq"]},
+        {"requires": ["prereq"]},
+        {"requires": "prereq"},
+        {"requires": [], "depends": ["prereq"]},
+        {"requires": ["prereq"], "depends": ["done-task"]},
+    ],
+)
+def test_timeout_default_held_while_a_dependency_is_open(
+    tmp_path: Path, dependencies: dict[str, Any]
+) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "prereq", state="active")
+    _write(tasks, "done-task", state="done")
+    _write(tasks, "d", gate=_decision(), **dependencies)
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "timeout" and r.action is None and not r.applied
+    assert "on_timeout default held: waiting on task(s): prereq=active" in r.detail
+    assert _meta(tasks / "d.md")["state"] == "waiting"
+
+    _write(tasks, "prereq", state="done")
+    [r] = sweep(tasks, apply=True, now=NOW + timedelta(hours=1))
+    assert r.action == "default" and r.applied
+    assert _meta(tasks / "d.md")["state"] == "todo"
+
+
+def test_timeout_default_requires_overrides_stale_depends(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "done-task", state="done")
+    _write(tasks, "open-task", state="active")
+    path = _write(tasks, "d", gate=_decision(), requires=["done-task"], depends=["open-task"])
+    [r] = sweep(tasks, apply=True, now=NOW)
+    assert r.result == "timeout" and r.action == "default" and r.applied
+    assert _meta(path)["state"] == "todo"
+    assert "ship on the deadline" in _meta(path)["next_action"]
+
+
 def test_decision_before_deadline_waits(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "d", gate=_decision(deadline=FUTURE))
@@ -175,6 +215,87 @@ def test_timeout_drop_cancels_with_notice(tmp_path: Path) -> None:
     assert "Dropped by `gptodo gate sweep`" in post.content
 
 
+def test_timeout_action_filter_holds_unlisted_actions(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "d", gate=_decision())
+    _write(tasks, "x", gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"})
+    _write(tasks, "e", gate=_decision(on_timeout="escalate", reversible=False))
+    receipts = {
+        r.task: r
+        for r in sweep(
+            tasks,
+            apply=True,
+            now=NOW,
+            github_fetcher=_fetcher({("o", "r", 9, "pr"): "OPEN"}),
+            timeout_actions=frozenset({"escalate"}),
+        )
+    }
+    for held in ("d", "x"):
+        r = receipts[held]
+        assert r.result == "timeout" and r.action is None and not r.applied
+        assert "held: not enabled for this sweep" in r.detail
+        assert _meta(tasks / f"{held}.md")["state"] == "waiting"
+    assert receipts["e"].action == "escalate" and receipts["e"].applied
+    assert _meta(tasks / "e.md")["gate"]["escalated"] == NOW.isoformat()
+
+
+def test_cli_timeout_action_option_reaches_sweep(tmp_path: Path, monkeypatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_sweep(tasks_dir, **kwargs):
+        seen.update(kwargs)
+        return []
+
+    monkeypatch.setattr("gptodo.gate_sweep.sweep", fake_sweep)
+    (tmp_path / "tasks").mkdir()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(
+        cli, ["gate", "sweep", "--timeout-action", "escalate", "--timeout-action", "default"]
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["timeout_actions"] == frozenset({"escalate", "default"})
+    CliRunner().invoke(cli, ["gate", "sweep"])
+    assert seen["timeout_actions"] is None
+
+
+def test_unparseable_wait_floor_fails_closed(tmp_path: Path) -> None:
+    """A floor the sweep cannot read must not let the gate release or time out."""
+    tasks = tmp_path / "tasks"
+    for name, wait in (("words", "next tuesday"), ("number", 20261220)):
+        _write(
+            tasks,
+            name,
+            wait=wait,
+            gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"},
+        )
+    calls: list = []
+    receipts = {
+        r.task: r
+        for r in sweep(
+            tasks,
+            apply=True,
+            now=NOW,
+            github_fetcher=_fetcher({("o", "r", 9, "pr"): "MERGED"}, calls),
+        )
+    }
+    for name in ("words", "number"):
+        r = receipts[name]
+        assert r.result == "waiting" and r.source == "wait" and r.action is None
+        assert "unparseable wait" in r.detail
+        assert _meta(tasks / f"{name}.md")["state"] == "waiting"
+    assert calls == []  # held tasks are not even queried
+
+
+def test_empty_wait_is_no_floor(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "e", wait="", gate={"kind": "pr", "ref": "o/r#9"})
+    [r] = sweep(
+        tasks, apply=True, now=NOW, github_fetcher=_fetcher({("o", "r", 9, "pr"): "MERGED"})
+    )
+    assert r.result == "resolved" and r.applied
+
+
 def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
     tasks = tmp_path / "tasks"
     _write(tasks, "p", probe="true")
@@ -183,6 +304,41 @@ def test_ungated_task_is_reported_never_released(tmp_path: Path) -> None:
     assert receipts["p"].result == "resolved" and receipts["p"].action is None
     assert receipts["n"].result == "uncheckable"
     assert _meta(tasks / "p.md")["state"] == "waiting"
+
+
+def test_future_wait_floor_defers_probe_and_release(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    marker = tmp_path / "probe-ran"
+    _write(tasks, "g", gate={"kind": "pr", "ref": "o/r#1"}, wait=FUTURE)
+    _write(tasks, "p", probe=f"touch {marker}", wait=FUTURE)
+    # An overdue drop-on-timeout gate must not be cancelled before the floor.
+    _write(
+        tasks,
+        "d",
+        gate={"kind": "pr", "ref": "o/r#9", "deadline": PAST, "on_timeout": "drop"},
+        wait=FUTURE,
+    )
+    merged = _fetcher({("o", "r", 1, "pr"): "MERGED", ("o", "r", 9, "pr"): "OPEN"})
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
+    for name in ("g", "p", "d"):
+        assert receipts[name].result == "waiting", receipts[name]
+        assert receipts[name].source == "wait" and receipts[name].action is None
+        assert receipts[name].next_eligible == FUTURE
+        assert _meta(tasks / f"{name}.md")["state"] == "waiting"
+    assert not marker.exists(), "probe ran before the wait floor"
+
+
+def test_past_or_date_only_wait_floor(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "past", gate={"kind": "pr", "ref": "o/r#1"}, wait=PAST)
+    tomorrow = NOW.astimezone().date() + timedelta(days=1)
+    _write(tasks, "tomorrow", probe="true", wait=tomorrow.isoformat())
+    merged = _fetcher({("o", "r", 1, "pr"): "MERGED"})
+    receipts = {r.task: r for r in sweep(tasks, apply=True, now=NOW, github_fetcher=merged)}
+    assert receipts["past"].applied and _meta(tasks / "past.md")["state"] == "todo"
+    assert receipts["tomorrow"].source == "wait"
+    floor = datetime(tomorrow.year, tomorrow.month, tomorrow.day).astimezone(timezone.utc)
+    assert receipts["tomorrow"].next_eligible == floor.isoformat()
 
 
 def test_non_waiting_tasks_are_ignored(tmp_path: Path) -> None:
@@ -564,3 +720,14 @@ def test_gate_sweep_imports_without_fcntl() -> None:
             [sys.executable, "-c", code], cwd=tmp, env=env, capture_output=True, text=True
         )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_long_prose_wait_does_not_abort_sweep_receipts(tmp_path: Path) -> None:
+    tasks = tmp_path / "tasks"
+    _write(tasks, "a-prose", waiting_for="time_gate: " + "later " * 100)
+    _write(tasks, "z-time", gate={"kind": "time", "deadline": PAST})
+    receipts = sweep(tasks, now=NOW)
+    by_task = {r.task: r for r in receipts}
+    assert by_task["a-prose"].result == "uncheckable"
+    assert by_task["z-time"].result == "resolved"
+    assert set(load_receipts(receipts_path(tasks))) == {"a-prose", "z-time"}

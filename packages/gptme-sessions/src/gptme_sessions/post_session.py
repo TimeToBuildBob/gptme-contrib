@@ -36,12 +36,12 @@ from .deliverables import (
     classify_commit_ownership,
     looks_like_sha,
     native_id_from_trajectory,
-    own_session_ids,
     parse_commit_deliverable,
     project_deliverable_details,
 )
 from .discovery import extract_project, extract_session_name
 from .failure_capture import capture_session_failure
+from .repo_commits import foreign_trailer_traj_deliverables, project_repo_commits
 from .lesson_events import load_gptme_lesson_events, load_lesson_events
 from .record import (
     KNOWN_REASONING_EFFORTS,
@@ -66,39 +66,6 @@ def _extract_traj_sha_prefixes(traj_deliverables: list[str]) -> set[str]:
     against full 40-char SHAs from git-range attribution.
     """
     return {sha for entry in traj_deliverables if (sha := parse_commit_deliverable(entry)[0])}
-
-
-def _foreign_trailer_traj_deliverables(
-    traj_deliverables: list[str],
-    *,
-    session_id: str | None,
-    commit_trailers: Mapping[str, Sequence[str]] | None,
-    session_aliases: Sequence[str | None] = (),
-) -> set[str]:
-    """Trajectory commit entries whose Git-Session-Id names only other sessions.
-
-    A transcript can print another session's commit (a shared-checkout
-    rebase-replay, a serialized commit line from a sibling). An explicit
-    foreign trailer outranks having seen the SHA: the commit is that other
-    session's work even when replayed under a new SHA (gptme/gptme-contrib#3218).
-    Untagged commits and commits without trailer data keep trajectory credit.
-    """
-    if not session_id or not commit_trailers:
-        return set()
-    own = own_session_ids(session_id, session_aliases)
-    foreign: set[str] = set()
-    for entry in traj_deliverables:
-        for prefix in _extract_traj_sha_prefixes([entry]):
-            ids = {
-                str(v).strip().lower()
-                for full, values in commit_trailers.items()
-                if full.lower().startswith(prefix)
-                for v in values or []
-                if str(v).strip()
-            }
-            if ids and not (own & ids):
-                foreign.add(entry)
-    return foreign
 
 
 _SHALESS_PLACEHOLDER_PREFIX = "(commit output truncated) ["
@@ -372,6 +339,7 @@ class PostSessionResult:
         input_tokens:          Input tokens from usage breakdown, or ``None`` if not present.
         output_tokens:         Output tokens from usage breakdown, or ``None`` if not present.
         cache_creation_tokens: Cache-write tokens, or ``None`` if not present.
+        cache_creation_1h_tokens: One-hour subset of writes when observed.
         cache_read_tokens:     Cache-read tokens, or ``None`` if not present.
         sys_prompt_tokens:     First-turn input context size, or ``None`` if not present.
         context_peak_tokens:   Largest per-turn input context size, or ``None`` if not present.
@@ -417,6 +385,7 @@ class PostSessionResult:
     reasoning_profile: str | None = None
     reasoning_tokens: int | None = None
     served_model: str | None = None
+    cache_creation_1h_tokens: int | None = None
 
 
 def post_session(
@@ -564,8 +533,9 @@ def post_session(
     repo_commits:
         Caller-verified trailer-first discoveries, keyed by repository slug.
         Every SHA must have a Git-Session-Id matching this session. These are
-        independent of workspace range SHAs and retain ``repo`` in commit
-        details. Missing/unavailable discovery should be omitted, not guessed.
+        independent of workspace range SHAs. A mirrored SHA is one commit.
+        Without a unique repo match its detail has sorted ``repo_candidates``
+        instead of a ``repo``. Omit missing or unavailable discovery.
     journal_path:
         Path to the journal entry written during the session, if any.
         When ``None`` and a trajectory is available, auto-detected from
@@ -672,6 +642,7 @@ def post_session(
     cost_usd: float | None = None
     served_model: str | None = None
     served_models: list[str] | None = None
+    cache_creation_1h_tokens: int | None = None
     token_count: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
@@ -763,6 +734,7 @@ def post_session(
                 _in = usage.get("input_tokens")
                 _out = usage.get("output_tokens")
                 _cc = usage.get("cache_creation_tokens")
+                cache_creation_1h_tokens = usage.get("cache_creation_1h_tokens")
                 _cr = usage.get("cache_read_tokens")
                 _sys = usage.get("sys_prompt_tokens")
                 _peak = usage.get("context_peak_tokens")
@@ -822,9 +794,10 @@ def post_session(
     # normalize once so a mixed-case key cannot hide a foreign trailer (which
     # would let a sibling's commit keep credit) or a discovered one.
     if commit_trailers:
-        commit_trailers = {
-            str(key).strip().lower(): values for key, values in commit_trailers.items()
-        }
+        normalized: dict[str, list[str]] = {}
+        for key, values in commit_trailers.items():
+            normalized.setdefault(str(key).strip().lower(), []).extend(values or [])
+        commit_trailers = normalized
 
     # --- Resolve deliverables ---
     # Trajectory is the authoritative source when available.  Git-range commits
@@ -885,18 +858,28 @@ def post_session(
 
     # Caller-verified Git-Session-Id discoveries, separate from workspace SHAs.
     # Repository identity is retained explicitly, never inferred from SHA alone.
-    discovered_repos: dict[str, str] = {}
-    for repo, shas in (repo_commits or {}).items():
-        if not session_id or not isinstance(repo, str) or not repo:
-            continue
-        for sha in shas:
+    sources = (repo_commits or {}) if session_id else {}
+    spellings: dict[str, str] = {}
+    objects: dict[str, set[str]] = {}
+    # Stabilize repository order while retaining each caller's Git log order.
+    for repo in sorted(r for r in sources if isinstance(r, str) and r):
+        slug = repo.lower()
+        for sha in sources[repo]:
             if isinstance(sha, str) and len(sha) == 40 and looks_like_sha(sha):
-                discovered_repos.setdefault(sha.lower(), repo)
+                # Preserve a single spelling. Conflicting aliases have no
+                # preferred display name, so use their case-insensitive key.
+                if spellings.setdefault(slug, repo) != repo:
+                    spellings[slug] = slug
+                objects.setdefault(sha.lower(), set()).add(slug)
+    discovered_repos = {
+        sha: sorted(spellings[slug] for slug in slugs) for sha, slugs in objects.items()
+    }
+    repo_candidates = discovered_repos
     if discovered_repos and session_id:
         # An explicit contradictory trailer is stronger than caller discovery.
         discovered_repos = {
-            sha: repo
-            for sha, repo in discovered_repos.items()
+            sha: repos
+            for sha, repos in discovered_repos.items()
             if classify_commit_ownership(
                 sha,
                 session_id=session_id,
@@ -915,11 +898,13 @@ def post_session(
     # Set when a foreign-trailer exclusion changed what the reward may credit;
     # keeps the raw ``signals`` dict untouched for ``PostSessionResult.signals``.
     signals_after_exclusion: dict[str, Any] | None = None
-    foreign_traj = _foreign_trailer_traj_deliverables(
+    foreign_traj = foreign_trailer_traj_deliverables(
         traj_deliverables,
         session_id=session_id,
         commit_trailers=commit_trailers,
         session_aliases=own_aliases,
+        repo_candidates=repo_candidates,
+        trajectory_details=traj_deliverable_details or [],
     )
     if foreign_traj:
         logger.warning(
@@ -1177,16 +1162,6 @@ def post_session(
     if retired_placeholders:
         deliverables = [d for d in deliverables or [] if d not in retired_placeholders]
 
-    # A discovered full SHA and a scraped subject(short-SHA) are one product.
-    observed_prefixes = _extract_traj_sha_prefixes(
-        [value for value in (deliverables or []) if value not in discovered_repos]
-    )
-    deliverables = [
-        value
-        for value in (deliverables or [])
-        if value not in discovered_repos
-        or not any(value.startswith(prefix) for prefix in observed_prefixes)
-    ]
     deliverable_details = _merge_deliverable_details(
         deliverables=deliverables or [],
         trajectory_details=traj_deliverable_details
@@ -1195,18 +1170,37 @@ def post_session(
         extra_details=extra_deliverable_details,
     )
 
-    for detail in deliverable_details:
-        detail_sha = detail.get("sha")
-        if isinstance(detail_sha, str):
-            matches = [full for full in discovered_repos if full.startswith(detail_sha.lower())]
-            if len(matches) == 1:
-                detail["sha"] = matches[0]
-                detail["repo"] = discovered_repos[matches[0]]
-                detail["provenance_class"] = "session_trailer_owned"
+    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
+    if discovered_repos:
+        deliverable_details = project_repo_commits(
+            deliverable_details, discovered_repos, commit_trailers, repo_candidates
+        )
+        deliverables = [d["value"] for d in deliverable_details]
+        if grading_signals is not None and grade is not None:
+            # Prefix validation can match two SHAs to one observation or two
+            # observations to one SHA. Grade each resolved object exactly once.
+            # Unseen trailers still enter through the recovery path below.
+            commits = grading_signals.get("git_commits") or []
+            verified = discovered_repos.keys() - set(trailer_owned_missed)
+            # A different checkout prevents relabeling the evidence, but an
+            # abbreviation alone cannot establish an additional Git object.
+            retained = []
+            for entry in commits:
+                prefix, _ = parse_commit_deliverable(entry)
+                if not prefix or not any(sha.startswith(prefix) for sha in verified):
+                    retained.append(entry)
+            resolved = retained + [f"(trailer-owned) ({sha})" for sha in sorted(verified)]
+            grading_signals = {**grading_signals, "git_commits": resolved}
+            if len(resolved) != len(commits):
+                grade = round(
+                    grade_signals(
+                        grading_signals, category=grading_signals.get("inferred_category")
+                    ),
+                    4,
+                )
 
     # Bookkeeping-only commits (journal entries, task-file edits) grade as file
     # writes, not commits. No-op unless the caller passes prefixes + file info.
-    grading_signals = signals_after_exclusion if signals_after_exclusion is not None else signals
     bookkeeping_reclassified = 0
     if grading_signals is not None and grade is not None:
         grading_signals, bookkeeping_reclassified = reclassify_bookkeeping_commits(
@@ -1230,7 +1224,7 @@ def post_session(
         with_trailer = dict(grading_signals)
         with_trailer["git_commits"] = [
             c for c in grading_signals.get("git_commits") or [] if c not in retired_placeholders
-        ] + [f"(trailer-owned) ({sha[:12]})" for sha in trailer_owned_missed]
+        ] + [f"(trailer-owned) ({sha})" for sha in trailer_owned_missed]
         adjusted, trailer_bookkeeping = reclassify_bookkeeping_commits(
             with_trailer, commit_files, bookkeeping_path_prefixes
         )
@@ -1503,6 +1497,8 @@ def post_session(
         record_kwargs["output_tokens"] = output_tokens
     if cache_creation_tokens is not None:
         record_kwargs["cache_creation_tokens"] = cache_creation_tokens
+    if cache_creation_1h_tokens is not None:
+        record_kwargs["cache_creation_1h_tokens"] = cache_creation_1h_tokens
     if cache_read_tokens is not None:
         record_kwargs["cache_read_tokens"] = cache_read_tokens
     if sys_prompt_tokens is not None:
@@ -1640,6 +1636,7 @@ def post_session(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_1h_tokens=cache_creation_1h_tokens,
         cache_read_tokens=cache_read_tokens,
         sys_prompt_tokens=sys_prompt_tokens,
         context_peak_tokens=context_peak_tokens,

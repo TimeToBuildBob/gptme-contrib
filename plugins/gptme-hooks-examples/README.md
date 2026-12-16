@@ -52,7 +52,7 @@ plugins: src-layout plugins found that way only contribute tools.
 ## Writing a hook
 
 ```python
-from gptme.hooks import HookType, StopPropagation, register_hook
+from gptme.hooks import HookType, register_hook
 from gptme.message import Message
 
 
@@ -62,9 +62,10 @@ def session_start_hook(logdir, workspace, initial_msgs):
 
 def warn_rm_rf(data):  # TOOL_EXECUTE_PRE: data is a ToolExecutePreData
     tool_use = data.tool_use
-    if tool_use and tool_use.tool == "shell" and "rm -rf" in (tool_use.content or ""):
+    # preview_content, not content: tool-format calls (@shell(id): {...}) carry
+    # the command in kwargs and have no content.
+    if tool_use and tool_use.tool == "shell" and "rm -rf" in (tool_use.preview_content or ""):
         yield Message("system", "Warning: destructive command about to run")
-        yield StopPropagation()  # skip lower-priority TOOL_EXECUTE_PRE hooks
 
 
 def register():
@@ -77,7 +78,9 @@ def register():
 Hooks are generators; a hook that only observes can `return` without yielding.
 Yielded `Message`s are added to the conversation. `StopPropagation()` (no
 arguments) stops lower-priority hooks of the same type; it does **not** cancel
-the tool call itself. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
+the tool call itself. Don't yield it from a `TOOL_EXECUTE_PRE` hook: it also
+skips lower-priority policy hooks there, such as the action-receipts scope gate
+(priority -50), so the call runs with no receipt and no scope check. To deny execution from a `TOOL_EXECUTE_PRE` hook, call
 `data.deny(reason)` on current gptme master (this API is not available in the
 0.35.1 release). Interactive confirmation goes through `TOOL_CONFIRM` hooks
 returning a `ConfirmationResult`.
@@ -87,20 +90,24 @@ returning a `ConfirmationResult`.
 | Hook type(s) | Called with |
 |--------------|-------------|
 | `SESSION_START` | `(logdir, workspace, initial_msgs)` |
-| `SESSION_END`, `STEP_PRE`, `TURN_POST`, `MESSAGE_TRANSFORM` | `(manager)` — a `LogManager` |
+| `SESSION_END`, `STEP_PRE`, `TURN_POST` | `(manager)` — a `LogManager` |
 | `TOOL_EXECUTE_PRE` / `TOOL_EXECUTE_POST` | `(data)` — `ToolExecutePreData` / `ToolExecutePostData` with `.log`, `.workspace`, `.tool_use` (and `.result_msgs` for post) |
 | `GENERATION_PRE` | `(messages, **kwargs)` — kwargs include `workspace`, `model` |
 | `GENERATION_POST` | `(message, **kwargs)` |
 | `CACHE_INVALIDATED` | `(manager, reason, tokens_before, tokens_after)` |
 
 All hook types (`gptme.hooks.HookType`): `STEP_PRE`, `STEP_POST`,
-`TURN_PRE`, `TURN_POST`, `MESSAGE_TRANSFORM`, `TOOL_EXECUTE_PRE`,
-`TOOL_EXECUTE_POST`, `TOOL_TRANSFORM`, `FILE_SAVE_PRE`, `FILE_SAVE_POST`,
-`FILE_PATCH_PRE`, `FILE_PATCH_POST`, `SESSION_START`, `SESSION_END`,
-`GENERATION_PRE`, `GENERATION_POST`, `GENERATION_CHUNK`,
-`GENERATION_INTERRUPT`, `LOOP_CONTINUE`, `CWD_CHANGED`, `CACHE_INVALIDATED`,
-`TOOL_CONFIRM`, `ELICIT`. The authoritative signatures are the Protocol classes
-in [`gptme/hooks/types.py`](https://github.com/gptme/gptme/blob/master/gptme/hooks/types.py).
+`TURN_PRE`, `TURN_POST`, `TOOL_EXECUTE_PRE`, `TOOL_EXECUTE_POST`,
+`FILE_SAVE_PRE`, `FILE_SAVE_POST`, `FILE_PATCH_PRE`, `FILE_PATCH_POST`,
+`SESSION_START`, `SESSION_END`, `GENERATION_PRE`, `GENERATION_POST`,
+`GENERATION_CHUNK`, `LOOP_CONTINUE`, `CWD_CHANGED`, `CACHE_INVALIDATED`,
+`TOOL_CONFIRM`, `ELICIT`, `TURN_BLOCKED`. The authoritative signatures are the
+Protocol classes in [`gptme/hooks/types.py`](https://github.com/gptme/gptme/blob/master/gptme/hooks/types.py).
+
+`MESSAGE_TRANSFORM`, `TOOL_TRANSFORM` and `GENERATION_INTERRUPT` were removed
+on gptme master (gptme/gptme#6361) because nothing ever dispatched them.
+Registering one now logs a warning and skips the hook; see the
+[migration notes](https://gptme.org/docs/hooks.html#unfired-hook-types).
 
 ## Making your own
 

@@ -6,12 +6,13 @@ Token-based estimates require ``gptme-usage`` (optional dependency):
 
 from __future__ import annotations
 
+import inspect
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, cast
 
-from .session_identity import id_format
+from .session_rows import report_rows
 
 if TYPE_CHECKING:
     from .record import SessionRecord
@@ -86,6 +87,14 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
     harness = record.harness or "unknown"
     model = record.model or "unknown"
 
+    # Keep the legacy call shape for records without a write-duration split.
+    hour_writes = record.cache_creation_1h_tokens
+    if (
+        hour_writes
+        and "cache_creation_1h_tokens" not in inspect.signature(estimate_session_cost).parameters
+    ):
+        # Older gptme-usage cannot price this split. Leave the estimate unknown.
+        return None
     result = estimate_session_cost(
         harness,
         model,
@@ -95,36 +104,18 @@ def estimate_record_cost(record: "SessionRecord") -> float | None:
         cache_read_tokens=record.cache_read_tokens,
         token_count=record.token_count,
         config=config,
+        **({"cache_creation_1h_tokens": hour_writes} if hour_writes else {}),
     )
     return float(result) if result is not None else None
 
 
-def _one_record_per_session(records: list["SessionRecord"]) -> list["SessionRecord"]:
-    """Drop ``dedup``-tagged duplicates and all but the last resumed snapshot.
-
-    Same rules as :func:`gptme_sessions.session_rows.load_session_rows`: rows
-    with a truthy ``duplicate_of`` are excluded, and a repeated UUID/8-hex id
-    keeps only its last snapshot (resumed sessions record cumulative usage).
-    Reusable 4-hex labels and other id formats are kept as-is.
-    """
-    records = [r for r in records if not r._legacy_fields.get("duplicate_of")]
-
-    def key(r: "SessionRecord") -> str | None:
-        if id_format(r.session_id) in ("uuid", "hex8"):
-            return str(r.session_id).strip().lower()
-        return None
-
-    last = {k: i for i, r in enumerate(records) if (k := key(r)) is not None}
-    return [r for i, r in enumerate(records) if (k := key(r)) is None or last[k] == i]
-
-
 def analyze_costs(
-    records: list["SessionRecord"],
+    records: Iterable["SessionRecord"],
     days: int | None = None,
 ) -> CostSummary:
     """Analyze costs across a list of session records.
 
-    Each session is counted once: see :func:`_one_record_per_session`.
+    Each execution is counted once: see :func:`gptme_sessions.session_rows.execution_rows`.
 
     Args:
         records: Session records to analyze.
@@ -133,22 +124,9 @@ def analyze_costs(
     Returns:
         CostSummary with total cost, by-model breakdown, and by-day breakdown.
     """
-    records = _one_record_per_session(records)
-    if days is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-        filtered = []
-        for r in records:
-            if not r.timestamp:
-                continue
-            try:
-                ts = datetime.fromisoformat(r.timestamp.replace("Z", "+00:00"))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                if ts >= cutoff:
-                    filtered.append(r)
-            except ValueError:
-                pass
-        records = filtered
+    # Estimates use the original worker's normalized fields.
+    rows = report_rows(records, since_days=days)
+    records = [row["_record"] for row in rows]
 
     by_model: dict[str, ModelCostStats] = defaultdict(ModelCostStats)
     by_day: dict[str, DayCostStats] = defaultdict(DayCostStats)

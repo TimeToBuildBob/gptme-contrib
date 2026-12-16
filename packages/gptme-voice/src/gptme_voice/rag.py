@@ -29,6 +29,9 @@ from typing import Any, Callable, Iterator
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "workspace_search"
+READ_TOOL_NAME = "workspace_read"
+# One read returns at most this much text; the caller pages with ``offset``.
+_MAX_READ_CHARS = 4000
 DEFAULT_TIMEOUT_SECONDS = 8.0
 DEFAULT_RECENCY_HOURS = 24.0
 _MAX_RESULTS = 5
@@ -157,6 +160,38 @@ def rag_tool_schema() -> dict[str, Any]:
     }
 
 
+def read_tool_schema() -> dict[str, Any]:
+    """Realtime function schema for reading a file workspace_search surfaced."""
+    return {
+        "type": "function",
+        "name": READ_TOOL_NAME,
+        "description": (
+            "Read a workspace file directly, in a second or so. Only files that "
+            "workspace_search returned earlier in this call can be read: search "
+            "first, then read the exact `source` path it returned. Use this "
+            "instead of the subagent to open a known file (e.g. a brief the "
+            "search found). Keep the subagent for investigation and reasoning."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "A `source` path from a workspace_search result.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": (
+                        "Character offset to continue a long file from "
+                        "(use next_offset from the previous read). Default 0."
+                    ),
+                },
+            },
+            "required": ["path"],
+        },
+    }
+
+
 def rag_instruction_preamble() -> str:
     """Session-instruction block prepended when the tool is advertised."""
     return (
@@ -169,6 +204,8 @@ def rag_instruction_preamble() -> str:
         "- For brief/mechanism lookups use include_paths (exact files or directory "
         "prefixes) and exclude_paths=['journal/']. Filters narrow the declared corpus. "
         "Read coverage; no matches is not proof that a brief/file does not exist.\n"
+        "- To open a file the search returned, call workspace_read with its "
+        "source path; do not dispatch the subagent just to read a file.\n"
         "- Use the subagent only if workspace_search returns empty or the "
         "caller asks for a specific file, PR, or task the snippets do not "
         "cover.\n\n"
@@ -678,7 +715,10 @@ class VoiceRag:
         # Only a sole selected file named exactly by include_paths counts as a
         # read; directory prefixes and multi-file selections keep the anchored
         # snippet so a broad filter cannot inflate the tool output.
-        pinned = set(includes) if filtered and len(paths) == 1 else set()
+        # Keyed on the selected file's own source: a directory prefix that
+        # resolves to one file is not a read of that file.
+        sole = self._relpath(paths[0]) if filtered and len(paths) == 1 else None
+        pinned = {sole} if sole in includes else set()
 
         backend = "recency"
         ranked = list(docs)
@@ -750,6 +790,71 @@ class VoiceRag:
                 "that a file or brief does not exist. Check coverage or use the subagent."
             )
         return payload
+
+    def _read_sync(
+        self, rel: str, offset: int, recent_journal: bool = False
+    ) -> dict[str, Any]:
+        if self.workspace is None:
+            return {"error": "workspace_read has no workspace."}
+        path = self.workspace / rel
+        if recent_journal:
+            # Preserve the branch that surfaced this hit; recency/date cutoffs
+            # can move between search and read, including between pages.
+            try:
+                with path.open("rb") as stream:
+                    data, source = stream.read(_MAX_FILE_BYTES + 1), rel
+            except OSError as exc:
+                return {"status": "not_found", "error": f"{rel}: {exc}"}
+        else:
+            with self._pinned_corpus() as (fd, root):
+                if fd is None or root is None:
+                    return {"error": "workspace_read cannot pin the workspace."}
+                if not self._safe_source(path, root):
+                    return {"status": "not_found", "error": f"{rel} is not readable."}
+                try:
+                    data, _mtime, source = self._read_source(path, fd)
+                except OSError as exc:
+                    return {"status": "not_found", "error": f"{rel}: {exc}"}
+        if len(data) > _MAX_FILE_BYTES:
+            return {"error": f"{rel} is too large to read; use the subagent."}
+        text = data.decode("utf-8", errors="replace")
+        chunk = text[offset : offset + _MAX_READ_CHARS]
+        end = offset + len(chunk)
+        return {
+            "status": "ok",
+            "source": source,
+            "offset": offset,
+            "content": chunk,
+            "total_chars": len(text),
+            **({"next_offset": end} if end < len(text) else {}),
+        }
+
+    async def read(
+        self, path: str, offset: int = 0, *, recent_journal: bool = False
+    ) -> dict[str, Any]:
+        """Read one corpus file below the pinned root, bounded and paged."""
+        if not self.enabled:
+            return {"error": "workspace_read is not enabled on this server."}
+        try:
+            # This is an exact surfaced filename, never a glob to expand.
+            (rel,) = _path_filters([path], globs=True)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        offset = max(0, offset)
+        try:
+            loop = asyncio.get_running_loop()
+            return await asyncio.wait_for(
+                loop.run_in_executor(
+                    _SEARCH_EXECUTOR, self._read_sync, rel, offset, recent_journal
+                ),
+                timeout=self.timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            return {"status": "timeout", "error": "workspace_read timed out."}
+        except Exception as exc:  # noqa: BLE001
+            # Same contract as search(): never propagate into the receive loop.
+            logger.error("workspace_read error: %s", exc, exc_info=True)
+            return {"status": "error", "error": str(exc)}
 
     async def search(
         self,
@@ -851,11 +956,14 @@ def _format_result(
     if max_chars > _MAX_SNIPPET:
         # Keep the head even when descriptive terms match trailing metadata.
         # Reserve a normal passage for a late match rather than losing either.
+        # Each "…" counts against the budget, so the snippet fits max_chars.
         if min(len(content), start + _MAX_SNIPPET) <= max_chars:
             start = 0
+            if len(content) > max_chars:
+                max_chars -= 1
         else:
-            prefix = content[: max_chars - _MAX_SNIPPET] + "…"
-            max_chars = _MAX_SNIPPET
+            prefix = content[: max_chars - _MAX_SNIPPET - 1] + "…"
+            max_chars = _MAX_SNIPPET - 1
     snippet = content[start : start + max_chars]
     if prefix:
         snippet = prefix + snippet

@@ -54,9 +54,9 @@ from typing import Any
 
 from gptodo.frontmatter_compat import frontmatter
 from gptodo.gate import Gate, GateKind, OnTimeout, parse_gate, parse_github_ref, validate_gate
-from gptodo.gate_watch import resolve_watch
+from gptodo.gate_watch import _depends, _tasks_terminal, resolve_watch
 from gptodo.lifecycle import StaleTaskError, TransitionError, mutate_task
-from gptodo.utils import get_task_stores
+from gptodo.utils import get_task_stores, parse_wait
 
 RECEIPTS_ENV = "GPTODO_GATE_RECEIPTS"
 DEFAULT_EVENT_INTERVAL = timedelta(minutes=15)
@@ -93,6 +93,32 @@ class Receipt:
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _wait_floor(value: Any) -> datetime | None:
+    """An aware instant, preserving gptodo's local-time naive/date semantics."""
+    parsed = parse_wait(value)
+    if parsed is None:
+        return None
+    if not isinstance(parsed, datetime):
+        parsed = datetime(parsed.year, parsed.month, parsed.day)
+    # astimezone interprets naive datetimes in the host's local timezone,
+    # using the offset at the floor (not today's offset across a DST change).
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        # Local/UTC conversion can exceed datetime's year bounds, including
+        # libc's intermediate local-time conversion for naive year 1/9999.
+        # Saturate rather than abort the sweep for every other task.
+        bound = datetime.min if parsed.year == 1 else datetime.max
+        return bound.replace(tzinfo=timezone.utc)
+
+
+def _wait_unparseable(value: Any) -> bool:
+    """True when ``wait:`` is set but names no instant the sweep can honour."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+    return parse_wait(value) is None
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -299,7 +325,25 @@ def _evaluate(
     else:
         gate = None
 
+    # ``wait:`` is a floor: nothing probes, releases or times out the task
+    # before it, so a sweep must not act on a task its author deferred.
+    # A floor the sweep cannot read fails closed: releasing early is the
+    # irreversible direction, and lint-frontmatter already flags the value.
+    raw_wait = metadata.get("wait")
+    if _wait_unparseable(raw_wait):
+        return (
+            receipt("waiting", "wait", f"unparseable wait: {raw_wait!r}; holding until fixed"),
+            gate,
+        )
+    floor = _wait_floor(raw_wait)
+    if floor is not None and now < floor:
+        return receipt("waiting", "wait", f"wait floor {_iso(floor)} not reached", floor), gate
+
     def throttled(source: str) -> Receipt | None:
+        # A floor receipt records authored deferral, not an executed probe.
+        # The current metadata above is authoritative after wait edits/removal.
+        if prior and prior.get("source") == "wait":
+            return None
         eligible = _parse_iso((prior or {}).get("next_eligible"))
         if not force and eligible is not None and now < eligible:
             return receipt(
@@ -414,8 +458,15 @@ def sweep(
     force: bool = False,
     github_fetcher: GithubFetcher | None = None,
     write_receipts: bool = True,
+    timeout_actions: frozenset[str] | None = None,
 ) -> list[Receipt]:
-    """Evaluate every waiting task in *tasks_dir*; act on them when *apply*."""
+    """Evaluate every waiting task in *tasks_dir*; act on them when *apply*.
+
+    *timeout_actions* limits which ``on_timeout`` actions (``default``,
+    ``escalate``, ``drop``) this sweep may plan; ``None`` allows all. A held
+    action is reported in the receipt detail and left to the agent's own
+    policy, so an agent can adopt the sweep before it trusts every action.
+    """
     now = now or datetime.now(timezone.utc)
     store = receipts_path(tasks_dir)
     priors = load_receipts(store)
@@ -431,6 +482,11 @@ def sweep(
 
     keys = []
     for _name, _path, metadata in waiting:
+        if _wait_unparseable(metadata.get("wait")):
+            continue
+        floor = _wait_floor(metadata.get("wait"))
+        if floor is not None and now < floor:
+            continue
         gate = parse_gate(metadata)
         key = _github_key(gate) if gate else None
         if key:
@@ -455,7 +511,26 @@ def sweep(
                 result.action = "release"
             elif result.result == "timeout":
                 result.action = _timeout_action(gate)
-                if result.action is None:
+                deps = _depends(metadata)
+                deps_held = False
+                if result.action == "default" and deps:
+                    # A default answer must not release work whose prerequisites
+                    # are still open; the task would be picked up blocked.
+                    deps_done, deps_detail = _tasks_terminal(tasks_dir, deps)
+                    if not deps_done:
+                        result.detail += f"; on_timeout default held: {deps_detail}"
+                        result.action = None
+                        deps_held = True
+                if (
+                    result.action is not None
+                    and timeout_actions is not None
+                    and result.action not in timeout_actions
+                ):
+                    result.detail += (
+                        f"; on_timeout {result.action} held: not enabled for this sweep"
+                    )
+                    result.action = None
+                elif result.action is None and not deps_held:
                     result.detail += (
                         f"; already escalated {_iso(gate.escalated)}, owner decides"
                         if gate.escalated
