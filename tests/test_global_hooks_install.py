@@ -1049,3 +1049,196 @@ def test_checker_flags_an_installed_hook_swapped_for_an_identical_symlink(
         "symlink" in f["message"] and f["level"] == "CRITICAL"
         for f in json.loads(result.stdout)["findings"]
     )
+
+
+def shutil_git() -> str:
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git
+    return real_git
+
+
+def _shim_git(tmp_path: Path, monkeypatch, trigger: str, action: str) -> None:
+    """Put a `git` first on PATH that runs *action* just before any command whose
+    arguments match the case pattern *trigger*, then execs the real git. It
+    simulates a concurrent fetch landing between two lookups the installer makes."""
+    bin_dir = tmp_path / "shim-bin"
+    bin_dir.mkdir()
+    write(
+        bin_dir,
+        "git",
+        f'#!/bin/bash\nfor arg in "$@"; do\n'
+        f'  case "$arg" in {trigger}) {action} ;; esac\n'
+        f'done\nexec "{shutil_git()}" "$@"\n',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+
+def test_path_check_uses_the_frozen_sha_when_the_ref_moves(
+    installation, tmp_path, monkeypatch
+):
+    """#3300.1: a ref that moves to a commit deleting a path must not fail the install."""
+    _, contrib, _, installed, install, _ = installation
+    original = git(contrib, "rev-parse", "origin/master")
+    (contrib / "scripts/git/guard-mass-delete.sh").unlink()
+    later = commit(contrib)
+    _shim_git(
+        tmp_path,
+        monkeypatch,
+        "*:scripts/git/guard-mass-delete.sh",
+        f'"{shutil_git()}" -C "{contrib}" update-ref refs/remotes/origin/master {later}',
+    )
+    result = install()
+    assert result.returncode == 0, result.stderr
+    assert (
+        json.loads((installed / "manifest.json").read_text())["source_sha"] == original
+    )
+    assert (installed / "scripts/git/guard-mass-delete.sh").is_file()
+
+
+def test_pin_bytes_and_mode_come_from_one_commit_when_the_ref_moves(
+    installation, tmp_path, monkeypatch
+):
+    """#3300.6: a pin ref that advances between `git show` and `ls-tree`."""
+    _, contrib, _, installed, install, _ = installation
+    base = git(contrib, "rev-parse", "HEAD")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho pinned-a\n")
+    first = commit(contrib)
+    git(contrib, "update-ref", "refs/heads/pinned", first)
+    (contrib / HOOKS / "pre-push").write_text("#!/bin/sh\necho pinned-b\n")
+    (contrib / HOOKS / "pre-push").chmod(0o644)
+    second = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", base)
+    _shim_git(
+        tmp_path,
+        monkeypatch,
+        "ls-tree",
+        f'"{shutil_git()}" -C "{contrib}" update-ref refs/heads/pinned {second}',
+    )
+
+    result = install("--pin", f"{HOOKS}/pre-push=pinned", "--activate")
+    assert result.returncode == 0, result.stderr
+    hook = installed / HOOKS / "pre-push"
+    assert hook.read_text() == "#!/bin/sh\necho pinned-a\n"
+    assert os.access(hook, os.X_OK)
+
+
+def test_drop_session_hook_refuses_an_unrelated_workspace(installation, tmp_path):
+    """#3300.3: dropping from another repo must not touch refs or the install."""
+    bob, _, sha, installed, install, _ = installation
+    assert install("--session-hook-ref", "HEAD", "--activate").returncode == 0
+    before = (installed / "manifest.json").read_bytes()
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    git(other, "init", "-q")
+    git(other, "config", "user.name", "Fixture")
+    git(other, "config", "user.email", "fixture@example.com")
+    write(other, "file", "unrelated\n")
+    unrelated_sha = commit(other)
+    git(other, "update-ref", RETENTION_REF, unrelated_sha)
+
+    result = install("--drop-session-hook", workspace=other)
+    assert result.returncode != 0
+    assert "different workspace" in result.stderr
+    assert git(bob, "rev-parse", RETENTION_REF) == sha
+    assert git(other, "rev-parse", RETENTION_REF) == unrelated_sha
+    assert (installed / "manifest.json").read_bytes() == before
+
+    # The recording workspace can still drop it.
+    assert install("--drop-session-hook").returncode == 0
+    assert (
+        subprocess.run(
+            ["git", "-C", str(bob), "rev-parse", "--verify", "--quiet", RETENTION_REF]
+        ).returncode
+        != 0
+    )
+
+
+def test_checker_compares_against_the_recorded_source_ref(installation):
+    """#3300.2: an install from a non-default ref is not stale against origin/master."""
+    _, contrib, _, installed, install, checker = installation
+    git(contrib, "branch", "stable")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho newer-master\n")
+    write(contrib, f"{HOOKS}/post-merge", "#!/bin/sh\necho master-only\n")
+    git(contrib, "update-ref", "refs/remotes/origin/master", commit(contrib))
+    assert install("--from-ref", "stable", "--activate").returncode == 0
+
+    findings, _ = checker.check(installed)
+    assert findings == []
+
+    # A real change on the recorded ref is still reported, by that ref's name.
+    git(contrib, "checkout", "-q", "stable")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho newer-stable\n")
+    write(contrib, f"{HOOKS}/post-checkout", "#!/bin/sh\necho stable-only\n")
+    commit(contrib)
+    messages = [m for _, m in checker.check(installed)[0]]
+    assert any("stale vs contrib stable" in m and "pre-push" in m for m in messages)
+    assert any(
+        "added on contrib stable" in m and "post-checkout" in m for m in messages
+    )
+    assert not any("post-merge" in m for m in messages)
+
+
+def test_pin_staleness_is_judged_against_the_recorded_source_ref(installation):
+    """#3300.2: the pin check must not read origin/master for a ref install."""
+    _, contrib, _, installed, install, checker = installation
+    git(contrib, "branch", "stable")
+    write(contrib, f"{HOOKS}/pre-push", "#!/bin/sh\necho pinned\n")
+    pinned = commit(contrib)
+    git(contrib, "update-ref", "refs/remotes/origin/master", pinned)
+    result = install(
+        "--from-ref", "stable", "--pin", f"{HOOKS}/pre-push={pinned}", "--activate"
+    )
+    assert result.returncode == 0, result.stderr
+
+    messages = [m for _, m in checker.check(installed)[0] if "pre-push" in m]
+    assert any("pinned to unmerged" in m for m in messages), messages
+    assert not any("no longer needed" in m for m in messages), messages
+
+
+def test_checker_ignores_an_enclosing_repo_that_does_not_track_the_hooks(
+    installation, tmp_path
+):
+    """#3300.4: a dotfiles repo above an untracked install is not a CRITICAL."""
+    _, _, _, installed, install, checker = installation
+    git(tmp_path, "init", "-q")
+    assert install("--activate").returncode == 0
+
+    findings, info = checker.check(installed)
+    assert findings == []
+    assert info["enclosing_worktree"] is None
+
+    # Once the repo tracks the hooks, a checkout there changes them: CRITICAL.
+    git(tmp_path, "add", "-f", "installed")
+    findings, info = checker.check(installed)
+    assert info["enclosing_worktree"] == str(tmp_path.resolve())
+    assert any(
+        level == "CRITICAL" and "tracked files" in message
+        for level, message in findings
+    )
+
+
+def test_checker_flags_an_installed_directory_swapped_for_a_symlink(
+    installation, tmp_path
+):
+    """#3300.5: a replaced parent directory with identical copies passes file lstat."""
+    import shutil
+
+    bob, contrib, _, installed, install, _ = installation
+    assert install("--activate").returncode == 0
+    guard_dir = installed / "scripts/hooks"
+    external = tmp_path / "external-hooks"
+    shutil.copytree(guard_dir, external)
+    shutil.rmtree(guard_dir)
+    guard_dir.symlink_to(external)
+
+    result = _run_checker(installed, contrib, bob)
+    assert result.returncode == 2, result.stdout
+    messages = [
+        f["message"]
+        for f in json.loads(result.stdout)["findings"]
+        if f["level"] == "CRITICAL"
+    ]
+    assert any("directory is a symlink" in m and "scripts/hooks" in m for m in messages)
+    assert len([m for m in messages if "directory is a symlink" in m]) == 1

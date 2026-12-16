@@ -206,6 +206,10 @@ so the contrib template does not replace your policy.
 `--pin PATH=REF` takes one path from an unmerged ref. A reinstall refuses to
 drop a recorded pin unless `--drop-pins` is passed.
 `check-global-hooks-drift.py [--workspace DIR] [--json]` reports hooks served
-from a working tree, tampered or missing files, and an unreachable guard as
-critical. Stale files, leftover pins and unversioned hooks are warnings. Exit
-0 means clean, 1 warnings, 2 critical. Tests: `tests/test_global_hooks_install.py`.
+from tracked files in a working tree (an enclosing repo that does not track the
+install is fine), tampered or missing files, a symlinked installed file or
+directory, and an unreachable guard as critical. Stale files, leftover pins and
+unversioned hooks are warnings, judged against the ref the manifest records as
+`source_ref` (`origin/master` when none). Exit 0 means clean, 1 warnings, 2
+critical. `--drop-session-hook` is refused from any workspace other than the one
+that recorded the session hook. Tests: `tests/test_global_hooks_install.py`.

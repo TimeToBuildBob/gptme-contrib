@@ -15,7 +15,7 @@ Findings, worst first:
   CRITICAL  hooks are served from inside a git working tree (the original bug)
   CRITICAL  an installed hook's content no longer matches the manifest
   WARN      a hook is active but absent from the manifest
-  WARN      the install is stale vs gptme-contrib origin/master
+  WARN      the install is stale vs the ref it was installed from (default origin/master)
   WARN      a pin is still in place (a fix that has not landed upstream)
   WARN      an active hook exists nowhere in git
 
@@ -36,6 +36,8 @@ from pathlib import Path
 WORKSPACE_DIR: Path | None = None
 CONTRIB_DIR = Path(__file__).resolve().parents[2]
 WORKSPACE_CONFIG = "config/git/global-hooks.json"
+# Used only when the manifest records no usable source_ref.
+DEFAULT_SOURCE_REF = "origin/master"
 DEFAULT_INSTALL_ROOT = Path.home() / ".local/share/git-hooks"
 HOOKS_SUBDIR = "dotfiles/.config/git/hooks"
 SESSION_HOOK_DEST = f"{HOOKS_SUBDIR}/prepare-commit-msg"
@@ -160,6 +162,32 @@ def enclosing_worktree(path: Path) -> Path | None:
     return None
 
 
+def is_tracked(worktree: Path, path: Path) -> bool:
+    """True when git tracks any file at or under *path* (fail closed on git errors).
+
+    A repo that merely sits above the install, such as a dotfiles repo at $HOME
+    that does not track ~/.local/share/git-hooks, cannot change the hooks with a
+    checkout, restore or stash; only a tracked path can.
+    """
+    out = git(worktree, "ls-files", "-z", "--", str(path))
+    return out is None or bool(out)
+
+
+def symlinked_directory(install_root: Path, rel: str) -> str | None:
+    """First directory component of *rel* below *install_root* that is a symlink.
+
+    The final component is checked by the caller; a replaced parent directory
+    redirects every file under it to a location the manifest never hashed.
+    """
+    current = install_root
+    parts = Path(rel).parts
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            return str(current.relative_to(install_root))
+    return None
+
+
 def overlay_provenance(manifest: dict, key: str) -> str | None:
     """Validate a workspace overlay against its committed source, never a working file."""
     source_path, dest, label = overlays()[key]
@@ -230,12 +258,14 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
 
     # 1. The root cause: hooks served out of a live working tree.
     wt = enclosing_worktree(hooks_dir)
+    if wt is not None and not is_tracked(wt, hooks_dir.resolve()):
+        wt = None
     info["enclosing_worktree"] = str(wt) if wt else None
     if wt is not None:
         findings.append(
             (
                 "CRITICAL",
-                f"hooks are served from inside the git working tree {wt} — a checkout, "
+                f"hooks are served from tracked files in the git working tree {wt} — a checkout, "
                 f"restore or stash there silently changes the fleet's hooks",
             )
         )
@@ -300,9 +330,21 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
     }
 
     # 3. Tampering: installed content vs what we recorded installing.
+    linked_dirs: set[str] = set()
     for rel, expected in manifest.get("files", {}).items():
         f = install_root / rel
-        if f.is_symlink():
+        linked = symlinked_directory(install_root, rel)
+        if linked is not None:
+            if linked not in linked_dirs:
+                linked_dirs.add(linked)
+                findings.append(
+                    (
+                        "CRITICAL",
+                        f"installed directory is a symlink, so the files under it are not "
+                        f"the hashed install: {linked}",
+                    )
+                )
+        elif f.is_symlink():
             findings.append(
                 (
                     "CRITICAL",
@@ -348,7 +390,20 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
         if live.name not in known:
             findings.append(("WARN", f"active hook not in the manifest: {live.name}"))
 
-    # 5. Staleness vs upstream, per file — a bumped submodule is not enough.
+    # 5. Staleness vs the ref the installer recorded, per file — a bumped
+    # submodule is not enough. The ref is recorded as --from-ref; assuming
+    # origin/master would flag an install from a branch or tag forever.
+    source_ref = manifest.get("source_ref")
+    if not isinstance(source_ref, str) or not source_ref or source_ref.startswith("-"):
+        source_ref = DEFAULT_SOURCE_REF
+        if "source_ref" in manifest:
+            findings.append(
+                (
+                    "WARN",
+                    f"install manifest has an unusable source_ref; comparing against "
+                    f"{DEFAULT_SOURCE_REF}",
+                )
+            )
     raw_pins = manifest.get("pins") or []
     pins = [p for p in raw_pins if isinstance(p, str) and "=" in p]
     if not isinstance(raw_pins, list) or len(pins) != len(raw_pins):
@@ -390,17 +445,20 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
             continue
         if rel in pinned or Path(rel).name in unversioned:
             continue
-        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"{source_ref}:{rel}")
         if blob_hash is None:
             findings.append(
-                ("WARN", f"{rel} is installed but no longer exists on contrib master")
+                (
+                    "WARN",
+                    f"{rel} is installed but no longer exists on contrib {source_ref}",
+                )
             )
             continue
         if blob_hash != installed_hash:
             findings.append(
                 (
                     "WARN",
-                    f"stale vs contrib origin/master: {rel} — re-run the installer",
+                    f"stale vs contrib {source_ref}: {rel} — re-run the installer",
                 )
             )
 
@@ -417,7 +475,7 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 "-r",
                 "-z",
                 "--name-only",
-                "origin/master",
+                source_ref,
                 "--",
                 source_dir,
             ],
@@ -432,27 +490,27 @@ def check(install_root: Path) -> tuple[list[tuple[str, str]], dict]:
                 findings.append(
                     (
                         "WARN",
-                        f"added on contrib origin/master but not installed: {rel} — re-run the installer",
+                        f"added on contrib {source_ref} but not installed: {rel} — re-run the installer",
                     )
                 )
 
     # 6. Deviations we chose, which should not become permanent.
     for pin in pins:
         rel, ref = pin.split("=", 1)
-        blob_hash = blob_sha256(CONTRIB_DIR, f"origin/master:{rel}")
+        blob_hash = blob_sha256(CONTRIB_DIR, f"{source_ref}:{rel}")
         installed = manifest["files"].get(rel)
         if blob_hash is not None and blob_hash == installed:
             findings.append(
                 (
                     "WARN",
-                    f"pin no longer needed — master now matches: {rel} (drop --pin {pin})",
+                    f"pin no longer needed — {source_ref} now matches: {rel} (drop --pin {pin})",
                 )
             )
         else:
             findings.append(
                 (
                     "WARN",
-                    f"pinned to unmerged {ref}: {rel} — remove once it lands on master",
+                    f"pinned to unmerged {ref}: {rel} — remove once it lands on {source_ref}",
                 )
             )
 
