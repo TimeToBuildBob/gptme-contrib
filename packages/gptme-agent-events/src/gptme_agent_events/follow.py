@@ -317,6 +317,8 @@ class Follower:
         self._git_pending: list[tuple[float, Path, AgentEvent]] = []
         # Resolved commit hashes are immutable; memoized for one _with_git call so
         # the pairwise tip comparison forks `git rev-parse` once per sha, not per pair.
+        # `_push_may_pair` already limits comparisons to the shell push's candidate
+        # refs, so the memo bounds forks at distinct shas, not reflogs x shells.
         self._sha_memo: dict[tuple[Path, str], str] = {}
         # Recently reported commits (time, common dir, full sha), from the
         # reflog or from shell evidence alone: the other side arriving later,

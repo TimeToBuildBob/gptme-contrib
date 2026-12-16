@@ -809,12 +809,14 @@ def test_candidate_ref_shell_push_rejects_reflog_push_of_another_tip(repo, monke
     assert len(pushes) == 2
 
 
-def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
-    """`git push origin a b c d` must not fork rev-parse per reflog x shell pair.
+def test_pending_pushes_resolve_each_sha_once_per_pass(repo, monkeypatch):
+    """The shell push's tip is resolved once per pass, however many candidates compare.
 
-    The shell push has candidate refs (a URL mirror shares) and a printed tip, so
-    every pending reflog push is compared with it; resolving each sha afresh made
-    that O(N^2) forks (gptme/gptme-contrib#3301 review).
+    The shell push updates one branch, so it keeps a printed tip and candidate refs
+    (mirror/b0, origin/b0) a URL mirror shares. Each candidate reflog push is
+    compared with that tip, and resolving it afresh forked rev-parse per
+    comparison (gptme/gptme-contrib#3301 review). Pushes of other branches stay
+    pending in the same batch; `_push_may_pair` rejects them before any compare.
     """
     from gptme_agent_events import follow
     from gptme_agent_events.extractors import landing_detail
@@ -826,14 +828,20 @@ def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
     watcher = GitWatcher()
     watcher.watch(str(repo))
     watcher.poll()
-    branches = [f"b{i}" for i in range(6)]
-    for name in branches:
+    # A new branch prints no `old..new` range, so b0 is pushed once up front and
+    # the pushed update below is the one whose tip the shell event carries.
+    git("checkout", "-q", "-b", "b0", "main", cwd=repo)
+    commit(repo, "b0 first")
+    git("push", "-q", "origin", "b0", cwd=repo)
+    watcher.poll()
+    for name in (f"b{i}" for i in range(1, 6)):
         git("checkout", "-q", "-b", name, "main", cwd=repo)
         commit(repo, name)
-    git("checkout", "-q", "main", cwd=repo)
-    command = "git push origin " + " ".join(branches)
+        git("push", "-q", "origin", name, cwd=repo)
+    git("checkout", "-q", "b0", cwd=repo)
+    commit(repo, "b0 second")
     output = subprocess.run(
-        command.split(),
+        ["git", "push", "origin", "b0"],
         cwd=repo,
         env=ENV,
         capture_output=True,
@@ -845,8 +853,10 @@ def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
         ts=iso(NOW),
         harness="claude-code",
         session="s",
-        detail=landing_detail("push", command, str(repo), output),
+        detail=landing_detail("push", "git push origin b0", str(repo), output),
     )
+    assert shell.detail.get("sha"), "shell push must print its tip"
+    assert " " in shell.detail.get("refs", ""), "shell push must carry candidate refs"
 
     resolved: list[str] = []
     real_git = follow._git
@@ -856,8 +866,16 @@ def test_multi_branch_push_resolves_each_sha_once_per_pass(repo, monkeypatch):
             resolved.append(args[-1])
         return real_git(args, *a, **kw)
 
+    compared: list[int] = []
+    real_same_tip = Follower._same_tip
+
+    def counting_same_tip(self, common, e, s):
+        compared.append(1)
+        return real_same_tip(self, common, e, s)
+
     monkeypatch.setattr(follow, "_git", counting_git)
+    monkeypatch.setattr(Follower, "_same_tip", counting_same_tip)
     follower = Follower([], git=watcher, clock=lambda: 100.0)
     follower._with_git([shell], True)
-    assert resolved, "scenario never reached the tip comparison"
+    assert len(compared) >= 2, "scenario never reached the pairwise tip comparison"
     assert len(resolved) == len(set(resolved))
