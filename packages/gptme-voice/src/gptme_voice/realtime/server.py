@@ -2099,6 +2099,7 @@ class VoiceServer:
                 ),
                 include_body_tools=self._twilio_body_caller_allowed(from_number),
                 include_rag_tools=self._twilio_body_caller_allowed(from_number),
+                include_web_search=self._twilio_body_caller_allowed(from_number),
                 context_sources=bootstrap.context_sources,
             )
             client = self._make_client(session_cfg, hold_initial_response=True)
@@ -3207,13 +3208,13 @@ class VoiceServer:
                         and not callback_brief
                         and not pending_plans
                     )
-                    # A spoofed start event must not steal a body- or rag-capable
+                    # A spoofed start event must not steal a tool-capable
                     # prewarm: the prewarmed session's tool schema was built from
                     # from_number at the signed /incoming webhook, so if this
                     # start event's grant doesn't check out, claiming it would
                     # hand the caller a session that already advertised
-                    # body_* / workspace_search tools with no authorized adapter
-                    # or rag instance behind them (tool_bridge below is wired
+                    # body_* / workspace_search / web_search tools with no authorized
+                    # adapter, rag instance, or search permission (the bridge is wired
                     # using granted_from, which is None here).
                     if (
                         prewarm_eligible
@@ -3222,6 +3223,7 @@ class VoiceServer:
                         and (
                             self.body_adapter is not None
                             or (self._rag is not None and self._rag.enabled)
+                            or web_search_enabled()
                         )
                     ):
                         prewarm_eligible = False
@@ -3299,6 +3301,9 @@ class VoiceServer:
                             initial_response_instructions=initial_response_instructions,
                             include_body_tools=body_adapter is not None,
                             include_rag_tools=rag_for_ws is not None,
+                            include_web_search=self._twilio_body_caller_allowed(
+                                granted_from
+                            ),
                             context_sources=bootstrap.context_sources
                             + (["planned_calls"] if pending_plans else []),
                         )
@@ -3346,6 +3351,9 @@ class VoiceServer:
                         ),
                         body_adapter=body_adapter,
                         rag=rag_for_ws,
+                        web_search_allowed=self._twilio_body_caller_allowed(
+                            granted_from
+                        ),
                     )
                     self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
                     realtime_client.on_function_call = tool_bridge.handle_function_call
@@ -3476,6 +3484,7 @@ class VoiceServer:
         include_body_tools: bool = True,
         include_vision_tools: bool = False,
         include_rag_tools: bool = True,
+        include_web_search: bool = False,
         context_sources: list[str] | None = None,
     ) -> SessionConfig:
         """Build a SessionConfig with optional runtime overrides."""
@@ -3505,7 +3514,7 @@ class VoiceServer:
             extra_tools.append(read_tool_schema())
             kwargs["instructions"] = rag_instruction_preamble() + kwargs["instructions"]
             kwargs["context_sources"].append("rag")
-        if include_rag_tools and web_search_enabled():
+        if include_web_search and web_search_enabled():
             # Same trust boundary as workspace_search: the query leaves the
             # machine and spends the operator's search quota.
             extra_tools.append(web_search_tool_schema())
@@ -3700,6 +3709,7 @@ class VoiceServer:
                 include_body_tools=body_adapter is not None,
                 include_vision_tools=vision_bridge is not None,
                 include_rag_tools=rag_for_ws is not None,
+                include_web_search=_is_loopback_host(_websocket_peer_host(websocket)),
             )
             on_ai_transcript, on_user_transcript, _local_hangup = (
                 self._make_transcript_callbacks(
@@ -3741,6 +3751,7 @@ class VoiceServer:
                 body_adapter=body_adapter,
                 vision_bridge=vision_bridge,
                 rag=rag_for_ws,
+                web_search_allowed=_is_loopback_host(_websocket_peer_host(websocket)),
             )
             self._seed_bridge_from_prior_leg(tool_bridge, caller_id)
             realtime_client.on_function_call = tool_bridge.handle_function_call
