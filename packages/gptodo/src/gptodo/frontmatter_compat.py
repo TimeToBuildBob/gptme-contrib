@@ -172,22 +172,25 @@ def _splice_body(raw_body: str, old: str, new: str, *, in_place: bool) -> str:
     """Put ``new`` where the whitespace-stripped ``old`` sits in ``raw_body``.
 
     python-frontmatter strips the body, so its leading blank lines, first-line indent and
-    trailing whitespace exist only in ``raw_body``. They are kept for an in-place
-    edit, and in a replaced body next to a first or last line that is unchanged.
+    trailing whitespace exist only in ``raw_body``. An in-place edit keeps them all.
+    A replaced body is taken as given: a caller cannot see the old indent or trailing
+    whitespace, so keeping them would stop it from removing them (#3843). Only the
+    blank lines above an unchanged first line and the file's final newline, which
+    change nothing in the rendered Markdown, come from ``raw_body``.
     """
     lead, trail = ("\n" if new.startswith("\n") else "\n\n"), ("" if new.endswith("\n") else "\n")
     core = old.strip()
     if core and raw_body.strip() == core:
         start = raw_body.index(core)
-        # Compare the first and last lines with text: the fallback loader does not
-        # strip old, and new often ends in a newline. An edge taken from raw_body
-        # replaces the one new came with.
-        first = [s.lstrip("\n").split("\n")[0] for s in (old, new)]
-        last = [s.rstrip().split("\n")[-1] for s in (old, new)]
-        if in_place or first[0] == first[1]:
-            lead, new = raw_body[:start], new.lstrip()
-        if in_place or last[0] == last[1]:
-            trail, new = raw_body[start + len(core) :], new.rstrip()
+        edge, end = raw_body[:start], raw_body[start + len(core) :]
+        if in_place:
+            return edge + new.strip() + end
+        # Compare the first line's text without its indent: the fallback loader does
+        # not strip old, python-frontmatter does, and both must give the same body.
+        if old.strip().split("\n")[0] == new.strip().split("\n")[0]:
+            lead, new = edge[: edge.rfind("\n") + 1], new.lstrip("\n")
+        if not end.endswith("\n"):
+            trail = ""
     return lead + new + trail
 
 

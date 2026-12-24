@@ -158,7 +158,7 @@ def test_fallback_loader_keeps_body_edges(body: str) -> None:
         ("    code\n", "\n\n    code\n"),
         ("\n# New\n", "\n\n# New\n"),
         ("    indented code\n\nnew last\n", "\n    indented code\n\nnew last\n"),
-        ("# New\n\nlast line\n", "\n\n# New\n\nlast line   \n\n"),
+        ("# New\n\nlast line\n", "\n\n# New\n\nlast line\n"),
     ],
     ids=["newline", "no-newline", "indent", "leading-newline", "same-first", "same-last"],
 )
@@ -174,4 +174,32 @@ def test_both_loaders_replace_a_body_alike(loads) -> None:
     raw = HEAD + "\n\n\n# Old\n\nlast line   \n\n"
     post = loads(raw)
     post.content = "\n# Old\n\nnew\n\nlast line\n"
-    assert render_update(raw, loads(raw), post) == (HEAD + "\n\n\n# Old\n\nnew\n\nlast line   \n\n")
+    assert render_update(raw, loads(raw), post) == HEAD + "\n\n\n# Old\n\nnew\n\nlast line\n"
+
+
+@pytest.mark.parametrize("loads", [frontmatter.loads, compat_loads], ids=["default", "fallback"])
+@pytest.mark.parametrize(
+    ("body", "new", "expected"),
+    [
+        # An indented code block becomes a paragraph: the old indent is not restored.
+        ("\n    code\n", "code\n\nmore", "\ncode\n\nmore\n"),
+        # Trailing spaces and blank lines after an unchanged last line can be dropped.
+        ("\n# T\n\nlast   \n\n\n", "# T\n\nnew\n\nlast", "\n# T\n\nnew\n\nlast\n"),
+        # A file without a final newline does not get one.
+        ("\n# T\nlast", "# T\nmid\nlast", "\n# T\nmid\nlast"),
+    ],
+    ids=["indent-dropped", "trailing-dropped", "no-final-newline"],
+)
+def test_replaced_body_is_taken_as_given(loads, body: str, new: str, expected: str) -> None:
+    # gptme/gptme-contrib#3843: a set_body replacement keeps only the blank lines above
+    # an unchanged first line and the file's final newline, not the old edge whitespace.
+    raw = HEAD + body
+    post = loads(raw)
+    post.content = new
+    assert render_update(raw, loads(raw), post) == HEAD + expected
+
+
+def test_set_body_can_turn_an_indented_code_block_into_a_paragraph(tmp_path: Path) -> None:
+    path = _write(tmp_path, HEAD + "\n    code\n")
+    mutate_task(path, [("set_body", "", "code\n\nmore")])
+    assert path.read_text(encoding="utf-8") == HEAD + "\ncode\n\nmore\n"
