@@ -664,3 +664,25 @@ class TestFanInDoneGate:
         )
         assert result is not None
         assert post.metadata["state"] == "done"
+
+    def test_recurring_parent_is_exempt_from_unverified_but_not_open_boxes(self, tmp_path):
+        # Same exemption as `edit`: a recurring parent resets to waiting, so an
+        # unverified success_criterion does not hold it; open checkboxes still do.
+        meta = {"recur": "7d", "success_criterion": "p99 below 200ms"}
+        _, post = self._fan_in(tmp_path, meta, "- [x] done\n")
+        assert post.metadata["state"] == "waiting"
+
+    def test_recurring_parent_with_open_checkbox_stays_active(self, tmp_path):
+        with pytest.warns(UserWarning, match="unresolved checkbox"):
+            result, post = self._fan_in(tmp_path, {"recur": "7d"}, "- [ ] write migration\n")
+        assert result is None
+        assert post.metadata["state"] == "active"
+        assert "- [ ] write migration" in post.content
+
+    def test_cron_recur_parent_is_gated_like_a_one_shot(self, tmp_path):
+        # `edit` does not treat a cron recur as a reset, so neither does fan-in.
+        meta = {"recur": "0 9 * * 1", "success_criterion": "p99 below 200ms"}
+        with pytest.warns(UserWarning, match="success_criterion has no `verified` evidence"):
+            result, post = self._fan_in(tmp_path, meta, "- [x] done\n")
+        assert result is None
+        assert post.metadata["state"] == "active"

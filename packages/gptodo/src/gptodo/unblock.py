@@ -238,9 +238,6 @@ def auto_unblock_tasks(
     return unblocked
 
 
-_FAN_IN_GATE_PREFIX = "Parent fails the done gate: "
-
-
 def check_fan_in_completion(
     completed_task: TaskInfo,
     all_tasks: list,
@@ -279,8 +276,13 @@ def check_fan_in_completion(
     if parent_task.state in ["done", "cancelled"]:
         return None
 
-    from gptodo.lifecycle import mutate_task, TransitionError, done_gate_blockers
-    from gptodo.utils import parse_recur_interval
+    from gptodo.lifecycle import (
+        FanInGateHold,
+        TransitionError,
+        done_gate_blockers,
+        mutate_task,
+        will_reset_to_waiting,
+    )
 
     def prepare(post):
         if post.metadata.get("state") in ("done", "cancelled"):
@@ -300,31 +302,29 @@ def check_fan_in_completion(
                 raise TransitionError(f"Unfinished or missing child: {child_id}")
         # Same done gate as `edit --set state done`: a parent with open
         # checkboxes or an unverified success_criterion stays active.
-        recur = post.metadata.get("recur")
         problems, unverified = done_gate_blockers(
             post.metadata,
             str(post.content),
-            will_reset=bool(recur) and parse_recur_interval(str(recur)) is not None,
+            will_reset=will_reset_to_waiting(post.metadata, [("set", "state", "done")]),
         )
         if problems or unverified:
             detail = list(problems)
             if unverified:
                 detail.append("success_criterion has no `verified` evidence")
-            raise TransitionError(_FAN_IN_GATE_PREFIX + "; ".join(detail))
+            raise FanInGateHold("Parent fails the done gate: " + "; ".join(detail))
         return [("set", "state", "done")]
 
     try:
         result = mutate_task(parent_task.path, prepare=prepare, expected_state=parent_task.state)
-    except TransitionError as exc:
+    except FanInGateHold as exc:
         # Nothing re-runs fan-in once the parent is fixed, so a gate hold must be visible.
-        if str(exc).startswith(_FAN_IN_GATE_PREFIX):
-            warnings.warn(
-                f"Fan-in held for parent '{parent_task.id}': {exc}. "
-                "Fix it, then close the parent with `edit --set state done`.",
-                stacklevel=2,
-            )
+        warnings.warn(
+            f"Fan-in held for parent '{parent_task.id}': {exc}. "
+            "Fix it, then close the parent with `edit --set state done`.",
+            stacklevel=2,
+        )
         return None
-    except OSError:
+    except (TransitionError, OSError):
         return None
     if result.effective_state != "done":
         return None

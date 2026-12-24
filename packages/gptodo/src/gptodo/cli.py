@@ -154,7 +154,6 @@ from gptodo.utils import (
     has_new_activity,
     is_task_ready,
     is_valid_recur_value,
-    parse_recur_interval,
     KNOWN_FRONTMATTER_FIELDS,
     lint_frontmatter_fields,
     resolve_known_frontmatter_fields,
@@ -2944,6 +2943,7 @@ def edit(
         TransitionError,
         done_gate_blockers,
         mutate_task,
+        will_reset_to_waiting,
         resolve_subtask_lines,
         set_subtask_line_state,
     )
@@ -2980,17 +2980,7 @@ def edit(
         return "\n".join(lines)
 
     def _will_reset_to_waiting(meta: dict, changes: list) -> bool:
-        """Whether marking done resets the task to waiting instead of closing it.
-
-        Judged on the post-edit recur value, with the same parse that gates the
-        reset in mutate_task: a cron or malformed recur, or one cleared in this
-        edit, leaves the task in done, so the done gates apply to it.
-        """
-        recur = meta.get("recur")
-        for op, field, value in changes:
-            if op == "set" and field == "recur":
-                recur = value
-        return bool(recur) and parse_recur_interval(str(recur)) is not None
+        return will_reset_to_waiting(meta, changes)
 
     pending_done = []
     pending_ids = []

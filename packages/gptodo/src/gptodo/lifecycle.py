@@ -48,6 +48,21 @@ class TransitionError(ValueError):
     """Invalid or unauthorized lifecycle transition."""
 
 
+def will_reset_to_waiting(meta: dict[str, Any], changes: list[Any] | tuple[Any, ...] = ()) -> bool:
+    """Whether marking done resets the task to waiting instead of closing it.
+
+    Judged on the post-edit recur value, with the same parse that gates the
+    reset in ``mutate_task``: a cron or malformed recur, or one cleared in this
+    edit, leaves the task in done, so the done gates apply to it. Shared by
+    ``edit`` and fan-in so both apply the same gate.
+    """
+    recur = meta.get("recur")
+    for op, field, value in changes:
+        if op == "set" and field == "recur":
+            recur = value
+    return bool(recur) and parse_recur_interval(str(recur)) is not None
+
+
 def done_gate_blockers(
     meta: dict[str, Any],
     content: str,
@@ -81,6 +96,10 @@ def done_gate_blockers(
         and not str(verified or "").strip()
     )
     return problems, unverified
+
+
+class FanInGateHold(TransitionError):
+    """The parent fails the done gate, so fan-in leaves it active."""
 
 
 class StaleTaskError(TransitionError):
