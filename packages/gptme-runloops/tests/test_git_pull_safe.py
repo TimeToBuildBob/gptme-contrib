@@ -180,10 +180,18 @@ def _stall_script(path: Path) -> Path:
 def _assert_all_dead(script: Path, expected: int) -> None:
     pids = Path(f"{script}.pids").read_text().split()
     assert len(pids) == expected
-    for pid in pids:
+
+    def dead(pid: str) -> bool:
         stat = Path(f"/proc/{pid}/stat")
         # Gone, or a zombie waiting for init to reap it.
-        assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        return not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+
+    # The pids are grandchildren of git: killpg only queues the signal, so give
+    # them a moment to be scheduled instead of reading their state once.
+    deadline = time.monotonic() + 5
+    while not all(dead(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert all(dead(pid) for pid in pids)
 
 
 def test_real_fast_forward_still_lands(clone_behind: Path) -> None:
@@ -233,3 +241,31 @@ def test_stalled_merge_times_out_without_retry(
     _assert_all_dead(script, expected=1)
     assert lock_held == [True]
     assert not lock.exists()
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        # A descendant that ignores SIGTERM and keeps the pipes open: only the
+        # SIGKILL after the grace period removes it.
+        "trap '' TERM; sleep 30 & sleep 30",
+        # A descendant that left the process group (daemonized helper) and keeps
+        # the pipes open: no signal to the group reaches it.
+        "setsid sleep 30 & sleep 30",
+    ],
+    ids=["term-ignoring-descendant", "detached-descendant"],
+)
+def test_run_git_returns_promptly_when_a_descendant_holds_the_pipes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str
+) -> None:
+    """Killing the group must not leave ``_run_git`` waiting on the pipes."""
+    real_kill = git_utils._kill_process_group
+    monkeypatch.setattr(
+        git_utils, "_kill_process_group", lambda proc: real_kill(proc, grace=0.5)
+    )
+
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        git_utils._run_git(["sh", "-c", script], tmp_path, timeout=0.5)
+
+    assert time.monotonic() - start < 10
