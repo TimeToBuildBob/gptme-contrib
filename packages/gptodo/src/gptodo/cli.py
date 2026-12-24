@@ -7118,6 +7118,13 @@ def subtask_cmd(
     console.print(f"  Isolation: {isolation}")
 
 
+_INVALID_SUBTASK_NAME = (
+    "Invalid subtask name {name!r}: it must be printable, must not contain a slash "
+    "or backslash, must not be a number, and must not start with '-', '_', '.' or "
+    "whitespace, or end with whitespace. No subtasks were created."
+)
+
+
 def _subtask_filename(name: str) -> str:
     """Return the task file name for a ``subtask -n`` name, or raise a usage error.
 
@@ -7125,18 +7132,20 @@ def _subtask_filename(name: str) -> str:
     CLI would read it as an option) or ``.`` (a hidden file), and must not be all
     digits (``show 2`` means the second task, not the task named ``2``).
     """
+    # Judge the name as typed: a leading space or underscore would otherwise only be
+    # caught after it was rewritten to "-", and a tab or control character not at all.
+    if (
+        name != name.strip()
+        or name.startswith("_")
+        or not name.isprintable()
+        or any(char in name for char in "/\\")
+    ):
+        raise click.UsageError(_INVALID_SUBTASK_NAME.format(name=name))
     filename = name.lower().replace(" ", "-").replace("_", "-")
     if not filename.endswith(".md"):
         filename = f"{filename}.md"
-    if (
-        filename.startswith(("-", "."))
-        or filename.removesuffix(".md").isdigit()
-        or any(char in filename for char in "/\\\0")
-    ):
-        raise click.UsageError(
-            f"Invalid subtask name {name!r}: it must not contain a slash, be a "
-            "number, or start with '-', '_', '.' or a space. No subtasks were created."
-        )
+    if filename.startswith(("-", ".")) or filename.removesuffix(".md").isdigit():
+        raise click.UsageError(_INVALID_SUBTASK_NAME.format(name=name))
     return filename
 
 

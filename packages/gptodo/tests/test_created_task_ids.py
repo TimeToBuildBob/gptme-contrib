@@ -23,7 +23,11 @@ def meta(path):
 
 
 @pytest.mark.parametrize(
-    "bad", ["a/b", "../esc", "a\\b", ".hidden", "_x", "", " ", "..", "2", "0123.md"]
+    "bad",
+    [
+        *["a/b", "../esc", "a\\b", ".hidden", "_x", "", " ", "..", "2", "0123.md"],
+        *[" x", "  lead", "\tx", "x ", "x\ty", "x\0y", "-x"],
+    ],
 )
 def test_invalid_subtask_name_writes_nothing(tasks, bad):
     parent = tasks / "parent.md"
@@ -33,6 +37,7 @@ def test_invalid_subtask_name_writes_nothing(tasks, bad):
 
     assert result.exit_code == 2, result.output
     assert "Invalid subtask name" in result.output
+    assert "backslash" in result.output and "whitespace" in result.output
     assert parent.read_text() == TASK
     assert [p.name for p in tasks.parent.rglob("*.md")] == ["parent.md"]
 
