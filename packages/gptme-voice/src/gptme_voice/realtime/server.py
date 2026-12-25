@@ -1158,6 +1158,9 @@ class VoiceServer:
         # into a duplicate cold session (observed 2026-08-27: Twilio's "start"
         # arrived before "Pre-warm ready", leaving an orphaned provider session).
         self._prewarm_tasks: dict[str, asyncio.Task] = {}
+        # Whether each in-flight task will advertise web_search; the start guard
+        # reads it while no session is stored yet. Dropped with the task.
+        self._prewarm_task_web_search: dict[str, bool] = {}
         # Numbers whose pre-warm has connected and is finalizing (consuming
         # resume state). Cancelling in this phase could lose resume context,
         # so _claim_prewarm briefly extends its wait instead.
@@ -2194,12 +2197,36 @@ class VoiceServer:
             self._prewarm_for_inbound(from_number, include_web_search)
         )
         self._prewarm_tasks[from_number] = task
+        self._prewarm_task_web_search[from_number] = include_web_search
 
         def _cleanup(done: asyncio.Task, num: str = from_number) -> None:
             if self._prewarm_tasks.get(num) is done:
                 self._prewarm_tasks.pop(num, None)
+                self._prewarm_task_web_search.pop(num, None)
 
         task.add_done_callback(_cleanup)
+
+    def _prewarm_would_advertise_web_search(self, from_number: str) -> bool:
+        """Whether the stored or still-connecting prewarm offers web_search."""
+        task = self._prewarm_tasks.get(from_number)
+        return _stored_prewarm_web_search(self._prewarm_sessions.get(from_number)) or (
+            task is not None
+            and not task.done()
+            and self._prewarm_task_web_search.get(from_number, False)
+        )
+
+    async def _cancel_unconnected_prewarm(self, from_number: str) -> None:
+        """Cancel a prewarm that has only peeked at the resume record so far.
+
+        Once connected it consumes the record and is never cancelled.
+        """
+        task = self._prewarm_tasks.get(from_number)
+        if task is None or task.done() or from_number in self._prewarm_connected:
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        self._reap_prewarm_entry(from_number)
 
     async def _claim_prewarm(
         self,
@@ -3290,12 +3317,14 @@ class VoiceServer:
                         and self._twilio_body_caller_allowed(from_number)
                         and granted_from is None
                         and self._prewarm_advertises_privileged_tools(
-                            include_web_search=_stored_prewarm_web_search(
-                                self._prewarm_sessions.get(from_number)
+                            include_web_search=self._prewarm_would_advertise_web_search(
+                                from_number
                             )
                         )
                     ):
                         prewarm_eligible = False
+                        # A connecting prewarm would consume the resume record.
+                        await self._cancel_unconnected_prewarm(from_number)
                     prewarm_client = (
                         await self._claim_prewarm(from_number)
                         if prewarm_eligible

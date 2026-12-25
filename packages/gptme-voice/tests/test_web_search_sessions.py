@@ -1,6 +1,7 @@
 """Web search is independent of RAG on the real transport call handlers."""
 
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -443,3 +444,79 @@ def test_no_backend_session_advertises_no_web_search(monkeypatch) -> None:
     )
     assert [t["name"] for t in session.extra_tools] == []
     assert "WEB SEARCH:" not in session.instructions
+
+
+def test_grantless_start_during_connecting_web_search_prewarm_keeps_resume(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A grantless reconnect must not lose the resume greeting to a pending prewarm.
+
+    gptme/gptme-contrib#3876: while a grant-backed prewarm that advertises
+    web_search was still connecting, the start guard saw no stored session, so
+    ``_claim_prewarm`` waited for it. The prewarm then consumed the resume record
+    and the post-claim check dropped it, leaving the cold path nothing to resume.
+    """
+    monkeypatch.setenv("GPTME_VOICE_RAG", "0")
+    monkeypatch.delenv("GPTME_VOICE_BODY_URL", raising=False)
+    _hermetic_web_search_config(monkeypatch, enabled=True)
+    _fake_config_env(monkeypatch, {"TWILIO_CALLER_ALLOWLIST": "+15551212"})
+    monkeypatch.setattr(
+        "gptme_voice.realtime.web_search.web_search_backend_available", lambda: True
+    )
+    cold_instructions: list[str] = []
+    permissions: list = []
+
+    class CapturingBridge(_DummyToolBridge):
+        def __init__(self, *args, **kwargs):
+            permissions.append(kwargs.get("web_search_allowed", False))
+
+    class _HangingClient(_FakeRealtimeClient):
+        async def connect(self) -> None:
+            # Connects a moment later, inside _claim_prewarm's wait, so an
+            # unguarded claim sees the prewarm finish and consume the record.
+            await asyncio.sleep(0.2)
+
+    async def exercise() -> tuple[asyncio.Task, Path, _HangingClient]:
+        server = VoiceServer(workspace=str(tmp_path))
+        server.state_dir = tmp_path / "state"
+        server.state_dir.mkdir()
+        resume_path = server._save_recent_call(
+            RecentCallRecord(
+                caller_id="+15551212",
+                source="twilio",
+                ended_at=time.time(),
+                transcript=[TranscriptTurn(role="user", text="Hello again")],
+                metadata={"from_number": "+15551212"},
+            )
+        )
+        monkeypatch.setattr(server, "_on_call_end", AsyncMock())
+        monkeypatch.setattr(
+            "gptme_voice.realtime.server.GptmeToolBridge", CapturingBridge
+        )
+        warm = _HangingClient()
+        cold = _FakeRealtimeClient()
+
+        def make_client(config, **kwargs):
+            if kwargs.get("hold_initial_response"):
+                return warm
+            cold_instructions.append(config.instructions)
+            return cold
+
+        monkeypatch.setattr(server, "_make_client", make_client)
+        server._register_prewarm_task("+15551212", include_web_search=True)
+        task = server._prewarm_tasks["+15551212"]
+        for _ in range(20):  # let it reach connect()
+            await asyncio.sleep(0)
+        assert not task.done()
+        assert resume_path.exists(), "prewarm only peeks before it connects"
+        await server.handle_twilio_websocket(_twilio_start_without_grant())
+        return task, resume_path, warm
+
+    task, resume_path, warm = asyncio.run(exercise())
+    warm_stored: dict = {}
+    assert task.cancelled(), "the connecting prewarm was left running"
+    assert "+15551212" not in warm_stored, "the prewarm stored a session"
+    assert cold_instructions, "expected a cold session"
+    assert "Hello again" in cold_instructions[0], "the resume greeting was lost"
+    assert permissions == [False]
+    assert not resume_path.exists(), "the cold bootstrap should consume the record"
