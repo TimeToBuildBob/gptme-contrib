@@ -16,6 +16,10 @@ _KINDS = {"@click.command(": "command", "@click.option(": "option"}
 # a hidden one, while the names stay the same.
 _SURFACE_KEYWORDS = ("hidden", "params", "context_settings", "envvar", "aliases")
 _DEF_RE = re.compile(r"\s*(?:async\s+)?def\s+(\w+)")
+# A decorator call that does not close within this many lines is unreadable (a
+# person looks at it). Each extra line re-parses the call, so this also bounds
+# the cost of an unclosed `@click.option(` line to a constant.
+_MAX_CALL_LINES = 40
 
 
 @dataclass(frozen=True)
@@ -41,7 +45,7 @@ def _decorator_kind(line: str) -> str | None:
 def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
     """Read the decorator that starts at `lines[0]`, one side of a hunk.
 
-    Also returns how many lines its call spans.
+    Also returns how many lines its call spans, at most `_MAX_CALL_LINES`.
     """
     source = lines[0][lines[0].index("@click.") + 1 :]
     call: ast.expr | None = None
@@ -51,11 +55,11 @@ def _parse(kind: str, lines: list[str]) -> tuple[_Decorator, int]:
             call = ast.parse(source, mode="eval").body
             break
         except (SyntaxError, ValueError):
-            if end == len(lines):
+            if end == min(len(lines), _MAX_CALL_LINES):
                 break
             source += "\n" + lines[end]
             end += 1
-    if call is None:
+    if call is None and end == len(lines):
         # The hunk ends inside the call. What it cuts off is unchanged.
         try:
             call = ast.parse(source + "\n)", mode="eval").body
@@ -158,12 +162,10 @@ def _hunk_adds_surface(lines: list[str]) -> bool:
                 removed.remove(old)
             removed, added = [], []
             continue
-        if "@click." in line and i not in sides[sign]:
-            # A commented-out decorator is no surface, and bringing one back is
-            # new surface; neither has a call of its own.
-            continue
-        # A changed argument carries no `@click.`; it belongs to the innermost
-        # decorator whose call spans it.
+        # A changed argument belongs to the innermost decorator whose call spans
+        # it, even when the line mentions `@click.` in a comment or a string. A
+        # commented-out decorator is no surface and has no call of its own, and
+        # bringing one back is new surface.
         start = max(
             (s for s, (_, last) in sides[sign].items() if s <= i <= last), default=None
         )

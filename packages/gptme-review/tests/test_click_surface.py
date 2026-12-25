@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from gptme_review.click_surface import adds_click_surface
 
@@ -209,3 +211,57 @@ def test_unrelated_command_below_does_not_mask_renamed_function() -> None:
         " def other():\n"
     )
     assert adds_click_surface(patch)
+
+
+@pytest.mark.parametrize(
+    "comment",
+    ["# like @click.option(", '# see @click.command("x")', "# @click.option("],
+)
+def test_an_alias_added_on_a_line_that_mentions_click_is_new(comment: str) -> None:
+    patch = _patch(
+        " @click.option(  # old",
+        '     "--days",',
+        '+    "-d",  ' + comment,
+        " )",
+    )
+    assert adds_click_surface(patch)
+
+
+def test_a_help_string_that_mentions_click_is_not_new() -> None:
+    patch = _patch(
+        " @click.option(",
+        '     "--days",',
+        '-    help="like @click.option(",',
+        '+    help="like @click.option( but longer",',
+        " )",
+    )
+    assert not adds_click_surface(patch)
+
+
+def test_a_commented_out_decorator_is_still_no_surface() -> None:
+    assert not adds_click_surface(_patch('+# @click.option("--x")'))
+    assert adds_click_surface(
+        _patch('-# @click.option("--x")', '+@click.option("--x")')
+    )
+
+
+def test_many_unclosed_decorator_lines_stay_fast() -> None:
+    patch = _patch(*["+@click.option("] * 2000)
+    start = time.monotonic()
+    assert adds_click_surface(patch)
+    assert time.monotonic() - start < 5
+
+
+def test_prose_that_never_parses_stays_fast() -> None:
+    lines = [
+        f'+    """see @click.option("--x{i}"  not closed""" {i}' for i in range(20)
+    ]
+    lines += [f"+    text {i}" for i in range(3000)]
+    start = time.monotonic()
+    assert not adds_click_surface(_patch(*lines))
+    assert time.monotonic() - start < 5
+
+
+def test_a_call_that_does_not_close_in_time_is_unreadable() -> None:
+    lines = ["+@click.option(", '+    "--x",', *["+    # filler"] * 60, "+)"]
+    assert adds_click_surface(_patch(*lines))
