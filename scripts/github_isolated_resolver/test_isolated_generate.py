@@ -164,6 +164,20 @@ def test_special_or_git_entries_fail_closed_without_hanging(pristine, code):
     assert time.monotonic() - start < 30
 
 
+def test_unreadable_file_is_a_generation_error(pristine):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file modes, so the file stays readable")
+    with pytest.raises(GenerationError, match="unreadable workspace entry: src/a.py"):
+        run_generation(pristine, agent("import os; os.chmod('src/a.py', 0)"))
+
+
+def test_crlf_change_is_a_generation_error_not_a_publish_refusal(pristine):
+    # the gate refuses every CR, so the generator must not produce such a patch
+    code = "open('src/a.py','wb').write(b'x = 1\\r\\ny = 2\\r\\n')"
+    with pytest.raises(GenerationError, match="CR"):
+        run_generation(pristine, agent(code))
+
+
 def test_edit_to_tracked_but_gitignored_file_is_a_change(pristine):
     (pristine / ".gitignore").write_text("*.log\n")
     (pristine / "debug.log").write_text("one\n")

@@ -149,9 +149,15 @@ def _copy_untrusted(src: Path, dst: Path) -> None:
             elif stat.S_ISREG(st.st_mode):
                 if st.st_size > MAX_FILE_BYTES:
                     raise GenerationError(f"file too large: {rel / name}")
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as fh:
-                    out.write_bytes(fh.read(MAX_FILE_BYTES + 1))
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as fh:
+                        data = fh.read(MAX_FILE_BYTES + 1)
+                except OSError as err:
+                    raise GenerationError(
+                        f"unreadable workspace entry: {rel / name}"
+                    ) from err
+                out.write_bytes(data)
                 os.chmod(out, 0o755 if st.st_mode & 0o111 else 0o644)
             else:
                 raise GenerationError(f"special file in workspace: {rel / name}")
@@ -253,4 +259,10 @@ def run_generation(
             patch = raw_patch.decode("utf-8")
         except UnicodeDecodeError:
             raise GenerationError("patch is not valid UTF-8 text") from None
+        # patch_gate refuses every CR, so a CRLF file (diffed as-is under
+        # `* -text -eol`) could never publish: say so before the artifact exists
+        if "\r" in patch:
+            raise GenerationError(
+                "patch contains CR (CRLF line endings are not supported)"
+            )
         return GenerationResult("changed" if patch else "no-change", code, patch)

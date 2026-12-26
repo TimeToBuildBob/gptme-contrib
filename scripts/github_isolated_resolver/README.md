@@ -70,6 +70,9 @@ self-hosted/ARC runners, and a trigger attempt from a non-member account.
 
 ## Limits
 
+- CRLF line endings are not supported: the publish gate refuses any CR in a
+  patch, so a change that touches CR bytes ends the generate job with
+  `refused: patch contains CR` and no artifact. The same goes for non-UTF-8 text.
 - The provider key can still be *used* by the agent, within the proxy's
   model/token/request budget. It cannot be read.
 - The agent can write anything into the patch that the gate accepts, including
