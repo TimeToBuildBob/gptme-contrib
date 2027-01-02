@@ -62,6 +62,7 @@ MOVED = frozenset(
         "signals",
         "smell",
         "spans",
+        "stats_report",
         "store",
         "subagent_summary",
         "thompson_sampling",
