@@ -5870,8 +5870,13 @@ def import_issues(
 
     # Validate source-specific options
     missing = {"github": not repo and "--repo", "linear": not team and "--team"}[source]
-    if missing:
-        message = f"{missing} is required for {source} source"
+    message = f"{missing} is required for {source} source" if missing else ""
+    # gh takes an empty filter as no filter, so an unset variable imported everything.
+    if any(not name.strip() for name in label):
+        message = "--label must not be empty (is a variable unset?)"
+    elif assignee is not None and not assignee.strip():
+        message = "--assignee must not be empty (is a variable unset?)"
+    if message:
         if output_json:
             print(json.dumps({"imported": [], "count": 0, "error": message}))
         else:

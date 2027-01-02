@@ -202,3 +202,16 @@ def test_status_and_import_share_all_named_stores(
 )
 def test_priority_comes_from_whole_words(label: str, priority: str | None) -> None:
     assert map_priority_from_labels(["bug", label]) == priority
+
+
+@pytest.mark.parametrize("option", ["--label", "--assignee"])
+@pytest.mark.parametrize("value", ["", "  "])
+def test_import_refuses_a_blank_filter(repo: Path, option: str, value: str) -> None:
+    args = ["import", "--source", "github", "--repo", "o/r", option, value]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    assert f"{option} must not be empty" in result.output
+    result = CliRunner().invoke(cli, [*args, "--json"])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["error"].startswith(f"{option} must not be empty")
+    assert list((repo / "tasks").glob("*.md")) == []
