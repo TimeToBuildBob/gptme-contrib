@@ -52,6 +52,21 @@ from gptme_agent_utils.frontmatter import split_frontmatter
 _MENTION_RE = re.compile(r"(?<!\w)@(\w+(?:-\w+)*)")
 
 
+# C0 controls except tab and newline, DEL, and the C1 controls. This is text
+# from other people, so it is printed without them.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def printable(text: str) -> str:
+    """Return ``text`` without control characters."""
+    return _CONTROL_RE.sub("", text)
+
+
+def one_line(text: str) -> str:
+    """Like ``printable``, with newlines as spaces so a field can't add lines."""
+    return printable(text.replace("\n", " "))
+
+
 def find_mentions(text: str) -> list[str]:
     """Extract @mentions from body text (e.g. '@Alice' → ['alice']).
 
@@ -371,12 +386,16 @@ class Post:
         comments = []
         for p in paths:
             if not stays_inside(p, self.path.parent):
-                warnings.warn(f"skipping comment outside the forum: {p}", stacklevel=2)
+                warnings.warn(
+                    one_line(f"skipping comment outside the forum: {p}"), stacklevel=2
+                )
                 continue
             try:
                 comments.append(Comment.from_file(p))
             except (OSError, UnicodeDecodeError) as e:
-                warnings.warn(f"skipping unreadable comment {p}: {e}", stacklevel=2)
+                warnings.warn(
+                    one_line(f"skipping unreadable comment {p}: {e}"), stacklevel=2
+                )
         return comments
 
     def next_comment_index(self) -> int:
@@ -498,7 +517,9 @@ class Forum:
             if not p.is_dir():
                 continue
             if not self.contains(p):
-                warnings.warn(f"skipping project outside the forum: {p}", stacklevel=2)
+                warnings.warn(
+                    one_line(f"skipping project outside the forum: {p}"), stacklevel=2
+                )
                 continue
             names.append(p.name)
         return sorted(names)
@@ -513,14 +534,16 @@ class Forum:
             for post_path in sorted(proj_dir.glob("*.md")):
                 if not self.contains(post_path):
                     warnings.warn(
-                        f"skipping post outside the forum: {post_path}", stacklevel=2
+                        one_line(f"skipping post outside the forum: {post_path}"),
+                        stacklevel=2,
                     )
                     continue
                 try:
                     post = Post.from_file(post_path, proj)
                 except (OSError, UnicodeDecodeError) as e:
                     warnings.warn(
-                        f"skipping unreadable post {post_path}: {e}", stacklevel=2
+                        one_line(f"skipping unreadable post {post_path}: {e}"),
+                        stacklevel=2,
                     )
                     continue
                 yield post

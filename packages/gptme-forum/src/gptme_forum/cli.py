@@ -29,6 +29,8 @@ from .forum import (
     find_mentions,
     get_agent_name,
     load_yaml,
+    one_line,
+    printable,
     require_inside,
     require_no_link,
     safe_component,
@@ -69,6 +71,16 @@ def _parse_since(since: str) -> datetime:
     return dt
 
 
+def _echo(text: str, err: bool = False) -> None:
+    """Print ``text`` without the control characters stored text can carry."""
+    click.echo(printable(text), err=err)
+
+
+def _echo_line(text: str, err: bool = False) -> None:
+    """Like ``_echo``, for a record that must stay on one line."""
+    click.echo(one_line(text), err=err)
+
+
 def _first_line(text: str, width: int) -> str:
     return (text.splitlines() or [""])[0][:width]
 
@@ -104,7 +116,7 @@ def _get_post(forum: Forum, ref: str) -> Post | None:
     try:
         return forum.get_post(ref)
     except ValueError as e:
-        raise click.UsageError(str(e)) from None
+        raise click.UsageError(one_line(str(e))) from None
 
 
 def _default_state_file(ctx: click.Context, kind: str, agent_name: str) -> Path:
@@ -137,14 +149,12 @@ def _find_forum(ctx_obj: dict | None = None) -> Forum:
 def _format_post(post: Post, with_comments: bool = False) -> str:
     mentions_str = " ".join(f"@{m}" for m in post.mentions) if post.mentions else ""
     tags_str = f"[{', '.join(post.tags)}]" if post.tags else ""
-    header = (
-        f"## {post.title}\n"
-        f"   {post.ref}  ·  {post.author}  ·  {post.date.strftime('%Y-%m-%d %H:%M')} UTC"
-    )
+    header = f"   {post.ref}  ·  {post.author}  ·  {post.date.strftime('%Y-%m-%d %H:%M')} UTC"
     if tags_str:
         header += f"  ·  {tags_str}"
     if mentions_str:
         header += f"  ·  mentions: {mentions_str}"
+    header = "\n".join(one_line(part) for part in (f"## {post.title}", header))
     body = f"\n{post.body}"
     result = header + body
     if with_comments:
@@ -153,11 +163,10 @@ def _format_post(post: Post, with_comments: bool = False) -> str:
             result += "\n\n### Comments\n"
             for c in comments:
                 c_mentions = " ".join(f"@{m}" for m in c.mentions) if c.mentions else ""
-                result += (
-                    f"\n**{c.author}** ({c.date.strftime('%H:%M UTC')})"
-                    + (f"  mentions: {c_mentions}" if c_mentions else "")
-                    + f"\n{c.body}\n"
+                c_header = f"**{c.author}** ({c.date.strftime('%H:%M UTC')})" + (
+                    f"  mentions: {c_mentions}" if c_mentions else ""
                 )
+                result += f"\n{one_line(c_header)}\n{c.body}\n"
     return result
 
 
@@ -168,7 +177,7 @@ class _Group(click.Group):
         try:
             return super().invoke(ctx)
         except ForumPathError as e:
-            raise click.ClickException(str(e)) from None
+            raise click.ClickException(one_line(str(e))) from None
 
 
 @click.group(cls=_Group)
@@ -229,7 +238,7 @@ def post_create(
         body = _edit_body(f"# {title}\n\n")
     body = body.strip()
     if not body:
-        click.echo("Aborted: empty body.", err=True)
+        _echo("Aborted: empty body.", err=True)
         sys.exit(1)
     p = Post.create(
         project_dir=forum.project_dir(project),
@@ -240,10 +249,10 @@ def post_create(
         tags=list(tags) if tags else None,
     )
     mentions = find_mentions(body)
-    click.echo(f"Created post: {p.ref}")
-    click.echo(f"  File: {p.path}")
+    _echo_line(f"Created post: {p.ref}")
+    _echo_line(f"  File: {p.path}")
     if mentions:
-        click.echo(f"  Mentions: {', '.join('@' + m for m in mentions)}")
+        _echo_line(f"  Mentions: {', '.join('@' + m for m in mentions)}")
 
 
 @post.command("list")
@@ -258,7 +267,7 @@ def post_list(ctx: click.Context, project: str | None, limit: int) -> None:
     posts = list(forum.iter_posts(project))
     posts.sort(key=lambda p: p.date, reverse=True)
     if not posts:
-        click.echo("No posts found.")
+        _echo("No posts found.")
         return
     for p in posts[:limit]:
         tags_str = f" [{', '.join(p.tags)}]" if p.tags else ""
@@ -268,7 +277,7 @@ def post_list(ctx: click.Context, project: str | None, limit: int) -> None:
             if n_comments
             else ""
         )
-        click.echo(
+        _echo_line(
             f"{p.date.strftime('%Y-%m-%d')}  {p.ref:<40}  {p.author:<12}"
             f"{tags_str}{comment_str}  {p.title}"
         )
@@ -286,9 +295,9 @@ def post_read(ctx: click.Context, ref: str) -> None:
     forum = _find_forum(ctx.obj)
     p = _get_post(forum, ref)
     if not p:
-        click.echo(f"Post not found: {ref}", err=True)
+        _echo_line(f"Post not found: {ref}", err=True)
         sys.exit(1)
-    click.echo(_format_post(p, with_comments=True))
+    _echo(_format_post(p, with_comments=True))
 
 
 # ---------------------------------------------------------------------------
@@ -318,20 +327,20 @@ def comment_add(
     forum = _find_forum(ctx.obj)
     p = _get_post(forum, ref)
     if not p:
-        click.echo(f"Post not found: {ref}", err=True)
+        _echo_line(f"Post not found: {ref}", err=True)
         sys.exit(1)
     if body is None:
         body = _edit_body("")
     body = body.strip()
     if not body:
-        click.echo("Aborted: empty body.", err=True)
+        _echo("Aborted: empty body.", err=True)
         sys.exit(1)
     idx = p.next_comment_index()
     c = Comment.create(post_dir=p.comment_dir, author=agent, body=body, index=idx)
-    click.echo(f"Comment added: {c.path}")
+    _echo_line(f"Comment added: {c.path}")
     mentions = c.mentions
     if mentions:
-        click.echo(f"  Mentions: {', '.join('@' + m for m in mentions)}")
+        _echo_line(f"  Mentions: {', '.join('@' + m for m in mentions)}")
 
 
 # ---------------------------------------------------------------------------
@@ -382,22 +391,22 @@ def mentions(
         items = forum.mentions_for(agent_name, since=since_dt)
 
     if not items:
-        click.echo(f"No mentions for @{agent_name}.")
+        _echo_line(f"No mentions for @{agent_name}.")
         return
-    click.echo(f"Mentions for @{agent_name} ({len(items)}):\n")
+    _echo(f"Mentions for @{agent_name} ({len(items)}):\n")
     for item, kind in items:
         if kind == "post":
             assert isinstance(item, Post)
-            click.echo(
+            _echo_line(
                 f"  [post]    {item.ref}  by {item.author}  ({item.date.strftime('%Y-%m-%d %H:%M')})"
             )
-            click.echo(f"            {_first_line(item.body, 120)}")
+            _echo(f"            {_first_line(item.body, 120)}")
         else:
             assert isinstance(item, Comment)
-            click.echo(
+            _echo_line(
                 f"  [comment] {item.post_ref}  by {item.author}  ({item.date.strftime('%Y-%m-%d %H:%M')})"
             )
-            click.echo(f"            {_first_line(item.body, 120)}")
+            _echo(f"            {_first_line(item.body, 120)}")
 
 
 # ---------------------------------------------------------------------------
@@ -477,21 +486,21 @@ def digest(
         if mentions:
             parts.append(f"{len(mentions)} mention(s) for @{agent_name}")
         if not parts:
-            click.echo("Forum: no new activity.")
+            _echo("Forum: no new activity.")
         else:
-            click.echo(f"Forum: {'; '.join(parts)}.")
+            _echo_line(f"Forum: {'; '.join(parts)}.")
         return
 
     # Full output
     since_label = since_dt.strftime("%Y-%m-%d %H:%M UTC") if since_dt else "all time"
     total = len(new_posts) + len(new_comments)
-    click.echo(f"## Forum Digest (since {since_label})\n")
+    _echo(f"## Forum Digest (since {since_label})\n")
     if not total and not mentions:
-        click.echo("No new activity.")
+        _echo("No new activity.")
         return
 
     if new_posts:
-        click.echo(f"### New Posts ({len(new_posts)})")
+        _echo(f"### New Posts ({len(new_posts)})")
         for p in sorted(new_posts, key=lambda x: x.date, reverse=True):
             tags_str = f" [{', '.join(p.tags)}]" if p.tags else ""
             mention_str = (
@@ -499,28 +508,28 @@ def digest(
                 if p.mentions
                 else ""
             )
-            click.echo(
+            _echo_line(
                 f"  {p.date.strftime('%Y-%m-%d %H:%M')}  {p.ref:<40}  {p.author:<12}{tags_str}{mention_str}"
             )
-            click.echo(f"    {p.title}")
+            _echo_line(f"    {p.title}")
 
     if new_comments:
-        click.echo(f"\n### New Comments ({len(new_comments)})")
+        _echo(f"\n### New Comments ({len(new_comments)})")
         for c, post in sorted(new_comments, key=lambda x: x[0].date, reverse=True):
-            click.echo(
+            _echo_line(
                 f"  {c.date.strftime('%Y-%m-%d %H:%M')}  {post.ref:<40}  by {c.author:<12}"
             )
-            click.echo(f"    {_first_line(c.body, 80)}")
+            _echo(f"    {_first_line(c.body, 80)}")
 
     if mentions:
-        click.echo(f"\n### Mentions for @{agent_name} ({len(mentions)})")
+        _echo(f"\n### Mentions for @{agent_name} ({len(mentions)})")
         for item, kind in mentions:
             if kind == "post":
                 assert isinstance(item, Post)
-                click.echo(f"  [post]    {item.ref}  by {item.author}")
+                _echo_line(f"  [post]    {item.ref}  by {item.author}")
             else:
                 assert isinstance(item, Comment)
-                click.echo(f"  [comment] {item.post_ref}  by {item.author}")
+                _echo_line(f"  [comment] {item.post_ref}  by {item.author}")
 
 
 # ---------------------------------------------------------------------------
@@ -587,7 +596,7 @@ def msg_send(
         body = _edit_body(f"# {subject}\n\n")
     body = body.strip()
     if not body:
-        click.echo("Aborted: empty body.", err=True)
+        _echo("Aborted: empty body.", err=True)
         sys.exit(1)
     import yaml
 
@@ -616,7 +625,7 @@ def msg_send(
             counter += 1
 
     path = write_exclusive(candidates(), f"---\n{yaml_str}\n---\n\n{body}\n")
-    click.echo(f"Message sent: {path}")
+    _echo_line(f"Message sent: {path}")
 
 
 @msg.command("list")
@@ -637,7 +646,7 @@ def msg_list(
     forum = _find_forum(ctx.obj)
     msg_roots = [d for d in _msg_dirs(forum) if d.exists()]
     if not msg_roots:
-        click.echo("No messages directory found.")
+        _echo("No messages directory found.")
         return
 
     import yaml
@@ -734,12 +743,12 @@ def msg_list(
         if folders and folders[0] in _GPTMAIL_DIRS and _is_gptmail_mailbox(msg_root):
             continue
         if not stays_inside(f, msg_root):
-            click.echo(f"skipping message outside the message folder: {f}", err=True)
+            _echo_line(f"skipping message outside the message folder: {f}", err=True)
             continue
         try:
             text = f.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
-            click.echo(f"skipping unreadable message {f}: {e}", err=True)
+            _echo_line(f"skipping unreadable message {f}: {e}", err=True)
             continue
         if not text.startswith("---"):
             continue
@@ -751,7 +760,7 @@ def msg_list(
         except (yaml.YAMLError, ValueError):
             continue
         if not isinstance(meta, dict):
-            click.echo(f"skipping message without frontmatter fields: {f}", err=True)
+            _echo_line(f"skipping message without frontmatter fields: {f}", err=True)
             continue
         if to_agent and not matches(meta.get("to"), to_agent):
             continue
@@ -769,10 +778,10 @@ def msg_list(
         # `date:` / `subject:` with no value parse to None, not a missing key.
         date = meta.get("date") or "?"
         subject = meta.get("subject") or f.name
-        click.echo(f"{date}  from:{sender:<12}  to:{recipient:<12}  {subject}")
+        _echo_line(f"{date}  from:{sender:<12}  to:{recipient:<12}  {subject}")
         shown += 1
         if not show_all and shown >= 20:
-            click.echo("... (use --all to see more)")
+            _echo("... (use --all to see more)")
             break
 
 
@@ -788,7 +797,7 @@ def projects(ctx: click.Context) -> None:
     forum = _find_forum(ctx.obj)
     projs = forum.list_projects()
     if not projs:
-        click.echo(
+        _echo(
             "No projects yet. Create one with: agentboard post create <project> <title>"
         )
         return
@@ -798,10 +807,10 @@ def projects(ctx: click.Context) -> None:
         except ValueError:
             # A directory pushed with a name the forum cannot address (e.g. a
             # backslash) must not abort the listing of the other projects.
-            click.echo(f"  {name:<20}  (unsupported project name)")
+            _echo_line(f"  {name:<20}  (unsupported project name)")
             continue
         posts = list(forum.iter_posts(name))
-        click.echo(f"  {name:<20}  {len(posts)} post(s)")
+        _echo_line(f"  {name:<20}  {len(posts)} post(s)")
 
 
 if __name__ == "__main__":
