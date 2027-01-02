@@ -517,6 +517,45 @@ def test_skip_quote_early_exit_clears_stale_pending_marker(monkeypatch, tmp_path
     assert ra.load_state()["gptme/gptme#v0.33.0"]["bob_quote_id"] == "103"
 
 
+def test_dry_run_skip_quote_leaves_the_pending_marker(monkeypatch, tmp_path):
+    """--dry-run must not clear a quote-pending marker or rewrite the state file."""
+    monkeypatch.setattr(ra, "STATE_FILE", tmp_path / "ra.json")
+    monkeypatch.setattr(
+        ra,
+        "latest_release",
+        lambda repo, tag: {
+            "tagName": "v0.33.0",
+            "isPrerelease": False,
+            "body": NOTES,
+            "url": "https://github.com/gptme/gptme/releases/tag/v0.33.0",
+            "publishedAt": _fresh_published_at(),
+        },
+    )
+    ra.save_state(
+        {
+            "gptme/gptme#v0.33.0": {
+                "announced_at": "2026-01-01T00:00:00+00:00",
+                "org_tweet_id": "101",
+                "bob_quote_pending_at": "2026-01-01T00:00:01+00:00",
+            }
+        }
+    )
+    before = (tmp_path / "ra.json").read_text()
+    monkeypatch.setattr(
+        ra,
+        "_post",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("dry-run posted")),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["release_announce.py", "--dry-run", "--skip-quote"]
+    )
+
+    assert ra.main() == 0
+
+    assert (tmp_path / "ra.json").read_text() == before
+    assert "bob_quote_pending_at" in ra.load_state()["gptme/gptme#v0.33.0"]
+
+
 def test_post_default_account_clears_environment_profile(monkeypatch):
     monkeypatch.setenv("TWITTER_ACCOUNT", "gptmeorg")
     for var in (*ra._USER_CONTEXT_VARS, *ra._AUTOMATION_UNSAFE_OAUTH_VARS):
