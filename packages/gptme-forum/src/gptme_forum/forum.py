@@ -52,9 +52,13 @@ from gptme_agent_utils.frontmatter import split_frontmatter
 _MENTION_RE = re.compile(r"(?<!\w)@(\w+(?:-\w+)*)")
 
 
-# C0 controls except tab and newline, DEL, and the C1 controls. This is text
+# C0 controls except tab and newline, DEL, the C1 controls, and the bidi
+# overrides and isolates (they reorder what follows on the line). This is text
 # from other people, so it is printed without them.
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+# Newline and the Unicode line and paragraph separators, which splitlines() and
+# many viewers also treat as the end of a line.
+_LINE_BREAK_RE = re.compile(r"[\n\u2028\u2029]")
 
 
 def printable(text: str) -> str:
@@ -64,7 +68,7 @@ def printable(text: str) -> str:
 
 def one_line(text: str) -> str:
     """Like ``printable``, with newlines as spaces so a field can't add lines."""
-    return printable(text.replace("\n", " "))
+    return printable(_LINE_BREAK_RE.sub(" ", text))
 
 
 def find_mentions(text: str) -> list[str]:

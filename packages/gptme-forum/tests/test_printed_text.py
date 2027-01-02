@@ -15,9 +15,9 @@ pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="file names can't hold control characters"
 )
 
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 # YAML escapes: the decoded fields hold control characters and a newline.
-_BAD = r"\e[2J\e]0;x\a\r\x9b2K\nFORGED"
+_BAD = r"\e[2J\e]0;x\a\r\x9b2K\nFORGED\u2028FORGED\u2029FORGED\u202e"
 _BODY = "@bob hi\x1b]52;c;eA==\x07\x1b[2J\x9b2K\rtail\n\tindented åäö 🎉\n"
 
 
@@ -96,3 +96,8 @@ def test_warning_for_an_unreadable_post_has_no_control_characters(
 def test_helpers_keep_ordinary_text() -> None:
     assert printable("a\tb\nåäö 🎉") == "a\tb\nåäö 🎉"
     assert one_line("  a\nb") == "  a b"
+
+
+def test_helpers_drop_line_separators_and_bidi_overrides() -> None:
+    assert one_line("a\u2028b\u2029c\nd").splitlines() == ["a b c d"]
+    assert printable("alice\u202e\u2066x") == "alicex"
