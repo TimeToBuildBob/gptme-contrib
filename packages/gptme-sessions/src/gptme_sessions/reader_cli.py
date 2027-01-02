@@ -21,6 +21,7 @@ from typing import Any, Iterable
 
 import click
 
+from . import remote
 from .config import ConfigError
 from .discovery import (
     ROOT_ENV_HELP,
@@ -237,6 +238,21 @@ class _SessionsGroup(click.Group):
 
     def invoke(self, ctx: click.Context) -> Any:
         try:
+            # click before 8.2 has the name without the underscore.
+            first = getattr(ctx, "_protected_args", None)
+            args = [*(ctx.protected_args if first is None else first), *ctx.args]
+            chosen = ctx.params.get("host")
+            sessions_dir = ctx.params.get("sessions_dir")
+            options = args[: args.index("--")] if "--" in args else args
+            host = None
+            if chosen is not None or "--help" not in options:  # a default is not needed for help
+                host = remote.choose_host(chosen, args[0] if args else None, sessions_dir)
+            if host:
+                if chosen is None:
+                    remote.note_default(host)
+                if sessions_dir is not None:
+                    args = ["--sessions-dir", str(sessions_dir), *args]
+                ctx.exit(remote.run_on(host, args))
             return super().invoke(ctx)
         except ConfigError as exc:
             raise click.ClickException(str(exc)) from exc
@@ -285,8 +301,13 @@ class _SessionsGroup(click.Group):
     default=None,
     help="Path to sessions directory (default: ~/.local/share/gptme-sessions/)",
 )
+@click.option(
+    "--host",
+    help="Run the command on this machine over ssh; 'local' for this one "
+    "(default: remote.host in the config file, for commands that only read)",
+)
 @click.pass_context
-def cli(ctx: click.Context, sessions_dir: Path | None) -> None:
+def cli(ctx: click.Context, sessions_dir: Path | None, host: str | None) -> None:
     """Session tracking and analytics for agents. Supports trajectories from gptme, Claude Code, Codex, and Copilot."""
     ctx.ensure_object(dict)
     ctx.obj["sessions_dir"] = sessions_dir

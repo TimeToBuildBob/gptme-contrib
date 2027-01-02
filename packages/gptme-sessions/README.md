@@ -900,11 +900,28 @@ harness = "codex"
 path = "~/agent-archive/raw/laptop/.codex/sessions"
 ```
 
+To ask that machine from another one, name it for one command (`gptme-sessions --host hub stats`), or
+make it the default in the other machine's config file:
+
+```toml
+[remote]
+host = "hub"   # an ssh destination; gptme-sessions must be installed there
+```
+
+The default applies to the commands that only read the index or the records: `stats`, `runs`, `query`,
+`show`, `cost`, `compare`, `search`, `read`, `sql`, `schema`, `refs`, `thread`, `threads` and the summary
+without a command. All others work on this machine's sessions, and so do these when `--sessions-dir`,
+`GPTME_SESSIONS_DIR` or `GPTME_SESSIONS_INDEX` names a local store. `--host local` or
+`GPTME_SESSIONS_HOST=local` reads this machine's own. The variable overrides the config file for the same
+commands; only an explicit `--host` works for any command, including those that write.
+Paths in options, such as `--pricing FILE`, are read on the other machine. When ssh fails, so does the
+command; it does not fall back to local data, which would look like an answer.
+
 `discover`, `sync`, `search`, `index` and `seal` all use these roots. `--root` replaces them, like
 the defaults, for its harness. `index` refuses to run while a listed root is missing or empty, whatever
 `--root` says: the sessions in it would look deleted and be dropped from the index. It also stops on
 a mistake in the file, such as an unknown key or harness; the other commands log a warning and use
-the defaults.
+the defaults. If the file sets `remote`, the commands it applies to stop as well.
 
 Grok Build trajectories are parsed by the signal/transcript extractors but are not auto-discovered.
 

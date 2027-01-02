@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,6 +49,7 @@ def _reader_cli_modules() -> set[str]:
             return layer | {
                 "reader_cli",
                 "index_cli",
+                "remote",
                 "active",
                 "active_cli",
                 "archive",
@@ -75,7 +77,8 @@ def _run_reader_cli(
         + f"sys.argv = ['gptme-sessions', *{args!r}]\n"
         + "raise SystemExit(main())\n"
     )
-    run_env = {"PATH": ""}
+    # Without HOME, ~ is still the developer's own; keep their config file out.
+    run_env = {"PATH": "", "GPTME_SESSIONS_CONFIG": os.environ["GPTME_SESSIONS_CONFIG"]}
     if home is not None:
         run_env["HOME"] = str(home)
         run_env["XDG_DATA_HOME"] = str(home)

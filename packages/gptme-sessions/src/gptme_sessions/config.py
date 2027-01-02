@@ -51,6 +51,8 @@ class Config:
     # The machine that the sessions in a root came from, where the file says so.
     hosts: dict[Path, str] = field(default_factory=dict)
     archives: list[Path] = field(default_factory=list)
+    # Where reads of the index and the records run, as an ssh destination.
+    remote_host: str | None = None
     # Configured directories that are not available now, such as an unmounted disk.
     missing: list[Path] = field(default_factory=list)
     behavior: BehaviorConfig = field(default_factory=BehaviorConfig)
@@ -67,10 +69,14 @@ def config_path() -> Path:
 def load_config() -> Config:
     """The parsed configuration; an empty one if there is no file."""
     path = config_path()
+    return _parse(_read(path), path)
+
+
+def _read(path: Path) -> dict[str, Any]:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return Config()
+        return {}
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
     try:
@@ -78,17 +84,20 @@ def load_config() -> Config:
     except ModuleNotFoundError:
         import tomli as tomllib  # type: ignore[no-redef]
     try:
-        data = tomllib.loads(raw.decode("utf-8"))
+        data: dict[str, Any] = tomllib.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
-    return _parse(data, path)
+    return data
 
 
 def _parse(data: dict[str, Any], path: Path) -> Config:
     # A misspelled key would silently leave a host's sessions out.
-    if unknown := sorted(data.keys() - {"roots", "archives", "behavior"}):
+    if unknown := sorted(data.keys() - {"roots", "archives", "behavior", "remote"}):
         raise ConfigError(f"{path}: unknown key {', '.join(unknown)}")
-    config = Config(behavior=_behavior(data.get("behavior", {}), path))
+    config = Config(
+        behavior=_behavior(data.get("behavior", {}), path),
+        remote_host=_remote_host(data.get("remote", {}), path),
+    )
     entries = data.get("roots", [])
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
         raise ConfigError(f"{path}: roots must be written as [[roots]] tables")
@@ -122,6 +131,19 @@ def _parse(data: dict[str, Any], path: Path) -> Config:
         directory = _directory(value, path)
         (config.archives if _is_dir(directory) else config.missing).append(directory)
     return config
+
+
+def _remote_host(data: object, path: Path) -> str | None:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: remote must be written as a [remote] table")
+    if unknown := sorted(data.keys() - {"host"}):
+        raise ConfigError(f"{path}: unknown key in [remote]: {', '.join(unknown)}")
+    host = data.get("host")
+    if host is None:
+        return None
+    if not isinstance(host, str) or not host.strip() or host.strip().startswith("-"):
+        raise ConfigError(f"{path}: remote.host must be a host name, got {host!r}")
+    return host.strip()
 
 
 def _behavior(data: object, path: Path) -> BehaviorConfig:
@@ -190,6 +212,36 @@ def _load_or_warn() -> Config:
 def configured_roots(harness: str) -> list[Path]:
     """Extra roots for *harness* that are available now."""
     return _load_or_warn().roots.get(harness, [])
+
+
+def configured_remote_host() -> str | None:
+    """Where reads of the index and the records run, as an ssh destination.
+
+    A mistake anywhere in a file that has a ``[remote]`` table is an error here:
+    with the defaults, the data of this machine would pass for the other one's.
+    """
+    try:
+        return load_config().remote_host
+    except ConfigError as exc:
+        if _names_remote(config_path()):
+            raise
+        logger.warning("Ignoring the gptme-sessions config file: %s", exc)
+        return None
+
+
+def _names_remote(path: Path) -> bool:
+    """Whether the file sets ``remote``, even if it has a mistake.
+
+    In a file that is not TOML any mention counts: stopping without need shows
+    the syntax error, and going on without need shows the wrong data.
+    """
+    try:
+        return "remote" in _read(path)
+    except ConfigError:
+        try:
+            return b"remote" in path.read_bytes()
+        except OSError:
+            return False
 
 
 def configured_hosts() -> dict[Path, str]:
