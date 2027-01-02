@@ -451,8 +451,9 @@ check_repo() {
 }
 
 # The user's recently pushed source repos, as [{nameWithOwner, pushedAt}].
+# Exit status 3 means the listing is usable but known to be incomplete.
 _personal_repos() {
-    local user="$1" repos auth_user public_repos
+    local user="$1" repos auth_user public_repos incomplete=0
     if repos=$(gh repo list "$user" --no-archived --source --json nameWithOwner,pushedAt --limit 10 2>/dev/null); then
         printf '%s' "$repos"
         return
@@ -468,6 +469,7 @@ _personal_repos() {
         repos=$(gh api --paginate 'user/repos?affiliation=owner,collaborator&sort=pushed&per_page=100' \
             | jq -s 'add') || {
             echo "Warning: authenticated listing failed; personal repository list may be incomplete" >&2
+            incomplete=1
             repos='[]'
         }
         # The authenticated listing need not contain all of the target's public
@@ -478,13 +480,97 @@ _personal_repos() {
             repos=$(printf '%s\n' "$repos" "$public_repos" | jq -s 'add') || return
         else
             echo "Warning: public listing failed for $user; personal repository list may be incomplete" >&2
+            incomplete=1
         fi
     fi
     jq --arg user "$user" '[.[]
         | select((.owner.login | ascii_downcase) == ($user | ascii_downcase))
         | select((.archived or .fork) | not)
         | {nameWithOwner: .full_name, pushedAt: (.pushed_at // "")}]
-        | unique_by(.nameWithOwner)' <<< "$repos"
+        | unique_by(.nameWithOwner)' <<< "$repos" || return
+    [ "$incomplete" -eq 0 ] || return 3
+}
+
+# Discovered repository list (gptme org + top 5 recently pushed personal repos).
+# Fetching `orgs/gptme/repos?per_page=100` (--paginate) + `_personal_repos` takes
+# ~1.5s on every invocation, even though new/archived repos change rarely.
+# Cache the combined list per GH_USER and per credential with a 10-minute default
+# TTL: the personal listing includes private repos the token can see, so a list
+# built under one identity must never be served to another.
+_REPO_LIST_CACHE_DIR="${BOB_REPO_LIST_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/repo-status/repo-list}"
+_REPO_LIST_CACHE_TTL="${BOB_REPO_LIST_CACHE_TTL:-600}"  # 10 minutes
+
+_discover_repos() {
+    local user="$1"
+    local work_dir="$2"
+    local cache_key="${user//\//__}"
+    local cache_file="" now mtime age token token_id
+    # `gh auth token` reads local credentials only (no network). Without one we
+    # cannot tell identities apart, so skip the cache rather than share it.
+    token=$(gh auth token 2>/dev/null || true)
+    if [ -n "$token" ]; then
+        token_id=$(printf '%s' "$token" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-16)
+        [ -n "$token_id" ] && cache_file="$_REPO_LIST_CACHE_DIR/${cache_key}.${token_id}"
+    fi
+    if [ -n "$cache_file" ] && [ -s "$cache_file" ]; then
+        now=$(date +%s)
+        mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || printf '0')
+        age=$(( now - mtime ))
+        if [ "$age" -lt "$_REPO_LIST_CACHE_TTL" ]; then
+            cat "$cache_file"
+            return 0
+        fi
+    fi
+
+    # Fetch repo lists in parallel
+    # GitHub lists each security advisory's temporary private fork
+    # (<repo>-ghsa-xxxx-xxxx-xxxx) as an org repo. Those forks run no Actions
+    # (404, shown as Unavailable) and, under a fixed limit, pushed real repos
+    # out of the list, so drop them before the limit applies.
+    #
+    # `gh repo list` is GraphQL. When that quota is spent it lists nothing,
+    # although every CI read below is REST and still works, so the org list is
+    # REST and the personal list falls back to it. For the authenticated user's
+    # repos, use user/repos: users/X/repos leaves out private repos.
+    local org_pid personal_pid complete=1
+    gh api --paginate 'orgs/gptme/repos?per_page=100' \
+        --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$work_dir/org_repos.txt" 2>/dev/null &
+    org_pid=$!
+    _personal_repos "$user" > "$work_dir/personal_repos.json" &
+    personal_pid=$!
+    # A source that failed leaves a partial list: use it for this run, but never cache it.
+    wait "$org_pid" || complete=0
+    wait "$personal_pid" || complete=0
+
+    # Get 5 most recently pushed personal repos
+    python3 -c "
+import json, sys
+try:
+    repos = json.load(open(sys.argv[1]))
+    repos.sort(key=lambda r: r.get('pushedAt') or '', reverse=True)
+    for r in repos[:5]:
+        print(r['nameWithOwner'])
+except Exception:
+    pass
+" "$work_dir/personal_repos.json" > "$work_dir/personal_repos.txt" 2>/dev/null
+
+    # Combine and deduplicate
+    local all_repos
+    all_repos=$(cat "$work_dir/org_repos.txt" "$work_dir/personal_repos.txt" 2>/dev/null | sort -u)
+
+    # Cache only a non-empty list from BOTH sources, so neither a total nor a
+    # partial API failure poisons the cache for the whole TTL.
+    if [ -n "$all_repos" ]; then
+        if [ "$complete" -eq 1 ] && [ -n "$cache_file" ]; then
+            # shellcheck disable=SC2174  # only the leaf directory holding the lists needs 0700
+            mkdir -p -m 700 "$_REPO_LIST_CACHE_DIR" 2>/dev/null || true
+            # Atomic write so concurrent invocations never read a torn file.
+            printf '%s\n' "$all_repos" > "$cache_file.tmp.$$" 2>/dev/null \
+                && mv "$cache_file.tmp.$$" "$cache_file" 2>/dev/null \
+                || rm -f "$cache_file.tmp.$$" 2>/dev/null
+        fi
+        printf '%s\n' "$all_repos"
+    fi
 }
 
 echo "=== Repository CI Status ==="
@@ -516,39 +602,10 @@ if [ $# -gt 0 ]; then
     done
 else
     # Dynamically build repo list: gptme org (non-archived) + recently updated personal repos
-    # Both calls are fast (~1s each) and run in parallel
     TMPDIR=$(mktemp -d)
     trap 'rm -rf "$TMPDIR"' EXIT
 
-    # Fetch repo lists in parallel
-    # GitHub lists each security advisory's temporary private fork
-    # (<repo>-ghsa-xxxx-xxxx-xxxx) as an org repo. Those forks run no Actions
-    # (404, shown as Unavailable) and, under a fixed limit, pushed real repos
-    # out of the list, so drop them before the limit applies.
-    #
-    # `gh repo list` is GraphQL. When that quota is spent it lists nothing,
-    # although every CI read below is REST and still works, so the org list is
-    # REST and the personal list falls back to it. For the authenticated user's
-    # repos, use user/repos: users/X/repos leaves out private repos.
-    gh api --paginate 'orgs/gptme/repos?per_page=100' \
-        --jq '.[] | select(.archived | not) | .full_name | select(test("-ghsa(-[a-z0-9]{4}){3}$") | not)' > "$TMPDIR/org_repos.txt" 2>/dev/null &
-    _personal_repos "${GH_USER:-ErikBjare}" > "$TMPDIR/personal_repos.json" &
-    wait
-
-    # Get 5 most recently pushed personal repos
-    python3 -c "
-import json, sys
-try:
-    repos = json.load(open('$TMPDIR/personal_repos.json'))
-    repos.sort(key=lambda r: r['pushedAt'], reverse=True)
-    for r in repos[:5]:
-        print(r['nameWithOwner'])
-except Exception:
-    pass
-" > "$TMPDIR/personal_repos.txt" 2>/dev/null
-
-    # Combine and deduplicate
-    all_repos=$(cat "$TMPDIR/org_repos.txt" "$TMPDIR/personal_repos.txt" 2>/dev/null | sort -u)
+    all_repos=$(_discover_repos "${GH_USER:-ErikBjare}" "$TMPDIR")
 
     if [ -z "$all_repos" ]; then
         echo "Unable to fetch repo list"

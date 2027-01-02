@@ -261,3 +261,220 @@ def test_rest_fallback_preserves_successful_listing_when_other_endpoint_fails(
     personal = "alice/private-shared" if failed_endpoint == "public" else "alice/public"
     assert checked == {"gptme/gptme", personal}
     assert "personal repository list may be incomplete" in result.stderr
+
+
+FAKE_GH_CACHE = r"""#!/usr/bin/env python3
+import datetime
+import json
+import os
+import sys
+
+argv = sys.argv[1:]
+log_path = os.environ.get("FAKE_GH_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(argv) + "\n")
+
+if argv[:2] == ["auth", "token"]:
+    token = os.environ.get("FAKE_GH_TOKEN", "token-a")
+    if not token:
+        raise SystemExit(1)
+    print(token)
+    raise SystemExit(0)
+
+if argv[:2] == ["api", "user"]:
+    print(os.environ.get("GH_USER", "ErikBjare"))
+    raise SystemExit(0)
+
+if argv[:2] == ["api", "--paginate"] and len(argv) >= 3 and argv[2].startswith("orgs/gptme/repos"):
+    if os.environ.get("FAKE_GH_FAIL_DISCOVERY") == "1" or os.environ.get("FAKE_GH_FAIL_ORG") == "1":
+        raise SystemExit(1)
+    print("gptme/gptme")
+    raise SystemExit(0)
+
+if argv[:2] == ["repo", "list"]:
+    if os.environ.get("FAKE_GH_FAIL_DISCOVERY") == "1":
+        raise SystemExit(1)
+    user = argv[2]
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repos = [{"nameWithOwner": f"{user}/personal-repo", "pushedAt": now_iso}]
+    if os.environ.get("FAKE_GH_NULL_PUSHED_AT") == "1":
+        repos.append({"nameWithOwner": f"{user}/never-pushed", "pushedAt": None})
+    print(json.dumps(repos))
+    raise SystemExit(0)
+
+if len(argv) >= 2 and argv[0] == "api" and argv[1].startswith("repos/"):
+    if argv[1].endswith("/commits"):
+        print("abc1234")
+    else:
+        print("master")
+    raise SystemExit(0)
+
+if argv[:2] == ["run", "list"]:
+    print(
+        json.dumps(
+            [
+                {
+                    "conclusion": "success",
+                    "status": "completed",
+                    "url": "https://example.test/run/1",
+                    "name": "Tests",
+                    "headSha": "abc1234",
+                }
+            ]
+        )
+    )
+    raise SystemExit(0)
+
+if argv[:2] == ["workflow", "list"]:
+    print("[]")
+    raise SystemExit(0)
+
+raise SystemExit(f"unexpected gh invocation: {argv}")
+"""
+
+
+def _run_cache_discovery(
+    tmp: Path,
+    *,
+    gh_user: str = "ErikBjare",
+    extra_env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    if not gh.exists():
+        gh.write_text(FAKE_GH_CACHE)
+        gh.chmod(0o755)
+
+    log_file = tmp / "gh.log"
+    log_file.write_text("")
+
+    env = os.environ.copy()
+    env.pop("GH_FORCE_TTY", None)
+    env.pop("NO_COLOR", None)
+    # Cache behaviour must not depend on the caller's environment.
+    for var in (
+        "BOB_REPO_LIST_CACHE_TTL",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "XDG_CACHE_HOME",
+    ):
+        env.pop(var, None)
+    env["PATH"] = f"{bin_dir}:{env['PATH']}"
+    env["GH_USER"] = gh_user
+    env["FAKE_GH_LOG"] = str(log_file)
+    env["BOB_REPO_LIST_CACHE_DIR"] = str(tmp / "repo-list-cache")
+    env["BOB_DEFAULT_BRANCH_CACHE_DIR"] = str(tmp / "db-cache")
+    env["BOB_DISABLED_WORKFLOW_CACHE_DIR"] = str(tmp / "wf-cache")
+    env["BOB_HEAD_SHA_CACHE_DIR"] = str(tmp / "sha-cache")
+    if extra_env:
+        env.update(extra_env)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    calls = [line for line in log_file.read_text().splitlines() if line]
+    return result, calls
+
+
+def _cache_files(tmp: Path, user: str) -> list[Path]:
+    return sorted((tmp / "repo-list-cache").glob(f"{user}.*"))
+
+
+def test_repo_list_cache_hit_skips_discovery_calls(tmp_path: Path) -> None:
+    res1, calls1 = _run_cache_discovery(tmp_path, gh_user="ErikBjare")
+    assert res1.returncode == 0, res1.stderr
+    assert "gptme/gptme: Passing" in res1.stdout
+    assert "ErikBjare/personal-repo: Passing" in res1.stdout
+    assert any("orgs/gptme/repos" in c for c in calls1)
+    assert any(c.startswith("repo list ErikBjare") for c in calls1)
+
+    res2, calls2 = _run_cache_discovery(tmp_path, gh_user="ErikBjare")
+    assert res2.returncode == 0, res2.stderr
+    assert res2.stdout == res1.stdout
+    assert not any("orgs/gptme/repos" in c for c in calls2)
+    assert not any(c.startswith("repo list ") for c in calls2)
+
+
+def test_repo_list_cache_ttl_expiry_refetches(tmp_path: Path) -> None:
+    res1, _ = _run_cache_discovery(tmp_path, gh_user="ErikBjare")
+    assert res1.returncode == 0, res1.stderr
+
+    cache_file = _cache_files(tmp_path, "ErikBjare")[0]
+    assert cache_file.is_file()
+    old_mtime = cache_file.stat().st_mtime - 1000
+    os.utime(cache_file, (old_mtime, old_mtime))
+
+    res2, calls2 = _run_cache_discovery(tmp_path, gh_user="ErikBjare")
+    assert res2.returncode == 0, res2.stderr
+    assert any("orgs/gptme/repos" in c for c in calls2)
+    assert any(c.startswith("repo list ErikBjare") for c in calls2)
+
+
+def test_repo_list_cache_does_not_cache_empty_result(tmp_path: Path) -> None:
+    res, _ = _run_cache_discovery(
+        tmp_path,
+        gh_user="ErikBjare",
+        extra_env={"FAKE_GH_FAIL_DISCOVERY": "1"},
+    )
+    assert res.returncode == 1
+    assert "Unable to fetch repo list" in res.stdout
+    assert _cache_files(tmp_path, "ErikBjare") == []
+
+
+def test_repo_list_cache_isolates_distinct_gh_users(tmp_path: Path) -> None:
+    res1, calls1 = _run_cache_discovery(tmp_path, gh_user="Alice")
+    assert res1.returncode == 0, res1.stderr
+    assert "Alice/personal-repo: Passing" in res1.stdout
+    assert any(c.startswith("repo list Alice") for c in calls1)
+
+    res2, calls2 = _run_cache_discovery(tmp_path, gh_user="Bob")
+    assert res2.returncode == 0, res2.stderr
+    assert "Bob/personal-repo: Passing" in res2.stdout
+    assert "Alice/personal-repo" not in res2.stdout
+    assert any(c.startswith("repo list Bob") for c in calls2)
+    assert len(_cache_files(tmp_path, "Alice")) == 1
+    assert len(_cache_files(tmp_path, "Bob")) == 1
+
+
+def test_repo_list_cache_skips_partial_discovery(tmp_path: Path) -> None:
+    """One failed source must not pin an incomplete list for the whole TTL."""
+    res1, _ = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_FAIL_ORG": "1"})
+    assert res1.returncode == 0, res1.stderr
+    assert "ErikBjare/personal-repo: Passing" in res1.stdout
+    assert "gptme/gptme" not in res1.stdout
+    assert _cache_files(tmp_path, "ErikBjare") == []
+
+    res2, _ = _run_cache_discovery(tmp_path)
+    assert "gptme/gptme: Passing" in res2.stdout
+
+
+def test_repo_list_cache_is_per_credential(tmp_path: Path) -> None:
+    """A list built under one token (it can include private repos) is not served to another."""
+    _, calls1 = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_TOKEN": "token-a"})
+    assert any("orgs/gptme/repos" in c for c in calls1)
+    _, calls2 = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_TOKEN": "token-b"})
+    assert any("orgs/gptme/repos" in c for c in calls2)
+    assert len(_cache_files(tmp_path, "ErikBjare")) == 2
+    _, calls3 = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_TOKEN": "token-a"})
+    assert not any("orgs/gptme/repos" in c for c in calls3)
+
+
+def test_repo_list_cache_bypassed_without_credential(tmp_path: Path) -> None:
+    res, _ = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_TOKEN": ""})
+    assert res.returncode == 0, res.stderr
+    assert _cache_files(tmp_path, "ErikBjare") == []
+
+
+def test_repo_list_tolerates_null_pushed_at(tmp_path: Path) -> None:
+    """A never-pushed repo (null pushedAt) must not blank the whole personal list."""
+    res, _ = _run_cache_discovery(tmp_path, extra_env={"FAKE_GH_NULL_PUSHED_AT": "1"})
+    assert res.returncode == 0, res.stderr
+    assert "ErikBjare/personal-repo: Passing" in res.stdout
+    assert "ErikBjare/never-pushed" in res.stdout
